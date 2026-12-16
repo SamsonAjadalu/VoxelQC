@@ -1,0 +1,15 @@
+{
+  "dependencies": {
+    "@niivue/niivue": "0.69.0"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.66.0",
+    "esbuild": "0.28.2"
+  },
+  "name": "voxelqc",
+  "private": true,
+  "scripts": {
+    "build": "esbuild voxelqc/static/volume.js --bundle --format=esm --outfile=voxelqc/static/volume.bundle.js",
+    "test": "playwright test"
+  }
+}

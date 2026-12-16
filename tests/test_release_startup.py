@@ -1,0 +1,69 @@
+import os
+from pathlib import Path
+
+import pytest
+from PIL import Image
+
+from voxelqc import __main__ as cli
+from voxelqc.server import create_app
+
+
+@pytest.mark.parametrize("port", ["-1", "65536"])
+def test_cli_reports_invalid_port_before_discovery(monkeypatch, capsys, port):
+    monkeypatch.setattr("sys.argv", ["voxelqc", "workspace.yaml", "--port", port])
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+    assert exc.value.code == 2
+    stdout, stderr = capsys.readouterr()
+    assert "Finding workspace files" not in stdout
+    assert "port must be an integer from 0 to 65535" in stderr
+
+
+def test_docs_prints_one_copyable_path_even_under_a_long_prefix(tmp_path, monkeypatch, capsys):
+    docs = tmp_path / ("long install path " * 5).strip() / "voxelqc" / "docs"
+    docs.mkdir(parents=True)
+    monkeypatch.setattr(cli, "__file__", str(docs.parent / "__main__.py"))
+    monkeypatch.setattr("sys.argv", ["voxelqc", "--docs"])
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+    assert exc.value.code == 0
+    assert capsys.readouterr().out.strip() == str(docs.resolve())
+
+
+def test_relative_cache_serves_mosaic_and_masked_volume(data, tmp_path, monkeypatch):
+    config = Path(__file__).parent / "fixtures" / "workspace.ini"
+    monkeypatch.chdir(tmp_path)
+    client = create_app(config, data, Path("state"), Path("cache")).test_client()
+    tasks = client.get("/api/workspace").json["tasks"]
+    case = next(task for task in tasks if task["name"] == "Statistical map")["cases"][0]["id"]
+    mosaic = client.get(f"/api/mosaic/{case}/underlay.png")
+    volume = client.get(f"/api/volume/{case}/masked.nii.gz")
+    assert mosaic.status_code == 200 and mosaic.data.startswith(b"\x89PNG")
+    assert volume.status_code == 200 and volume.data.startswith(b"\x1f\x8b")
+    assert (tmp_path / "cache").is_dir()
+
+
+def test_updated_figure_invalidates_etag_with_same_size_and_mtime(tmp_path):
+    image = tmp_path / "001.png"
+    Image.new("RGB", (4, 3), "red").save(image, compress_level=0)
+    saved = image.stat()
+    config = tmp_path / "workspace.yaml"
+    config.write_text('tasks:\n  Figures:\n    figures:\n      - path: "{subject}.png"\n')
+
+    def client():
+        return create_app(config, None, tmp_path / "state", tmp_path / "cache").test_client()
+
+    before = client()
+    case = before.get("/api/workspace").json["tasks"][0]["cases"][0]
+    url = f"/api/assets/{case['assets']['figure_1']}/{image.name}"
+    first = before.get(url)
+    etag = {"If-None-Match": first.headers["ETag"]}
+    assert before.get(url, headers=etag).status_code == 304
+
+    replacement = tmp_path / "replacement.png"
+    Image.new("RGB", (4, 3), "blue").save(replacement, compress_level=0)
+    os.utime(replacement, ns=(saved.st_atime_ns, saved.st_mtime_ns))
+    replacement.replace(image)
+    assert image.stat().st_size == saved.st_size and image.stat().st_mtime_ns == saved.st_mtime_ns
+    updated = client().get(url, headers=etag)
+    assert updated.status_code == 200 and updated.data == image.read_bytes() != first.data

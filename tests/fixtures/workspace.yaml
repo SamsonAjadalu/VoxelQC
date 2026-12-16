@@ -1,0 +1,80 @@
+metadata:
+  file: qc/participants.csv
+  subject_column: id
+  columns: [site, expert_rating]
+
+tasks:
+  Anatomy:
+    images:
+      anatomy:
+        name: T1 anatomy
+        path: ["{subject}/anat.nii.gz", "{subject}/{session}/anat.nii.gz"]
+    n_slices: 7
+    dpi: 82
+
+  Statistical map:
+    images:
+      anatomy: {name: T1 anatomy, path: "{subject}/{session}/anat.nii.gz"}
+      map: {name: Signed response, path: "{subject}/{session}/signed.nii"}
+      mask: {name: Brain mask, path: "{subject}/{session}/mask.nii.gz"}
+    default_overlays: [map]
+    default_display: combined
+    signed_overlay: true
+    signed_threshold: 0.2
+    signed_max: 4
+    sagittal_mm: [-7, 3]
+    coronal_mm: [-4, 4]
+    axial_mm: [-4, 6]
+    overlay_alpha: 0.65
+    dpi: 90
+    flag_reasons: [Alignment, Artifacts, Coverage, Other]
+
+  Different grids:
+    images:
+      anatomy: {name: T1 anatomy, path: "{subject}/{session}/anat.nii.gz"}
+      shifted: {name: Shifted image, path: "{subject}/{session}/shifted.nii.gz"}
+      mask: {name: Brain mask, path: "{subject}/{session}/mask.nii.gz"}
+    default_overlays: [shifted]
+    default_display: grid
+    n_slices: 5
+    dpi: 75
+
+  Motion QC:
+    figures:
+      - name: Carpet plot
+        path:
+          - "{subject}/{session}/func/{run}/carpet.png"
+          - "{subject}/func/{run}/carpet.png"
+      - name: Motion trace
+        path: "{subject}/{session}/func/{run}/motion.svg"
+    metadata:
+      file: qc/run_metrics.tsv
+      subject_column: subject
+      session_column: session
+      run_column: run
+      columns: [mean_signal, displacement]
+
+  Group QC:
+    scope: cohort
+    plots:
+      - {column: mean_signal, name: Mean signal}
+      - {column: displacement, name: Mean displacement}
+    case_task: Motion QC
+    metadata:
+      file: qc/run_metrics.tsv
+      subject_column: subject
+      session_column: session
+      run_column: run
+
+  Saved mosaics:
+    figures:
+      - {path: "{subject}/{session}/mosaic.jpg", name: Saved mosaic}
+
+  Group figure:
+    scope: cohort
+    figures:
+      - {path: qc/cohort.svg}
+
+  Unavailable task:
+    images:
+      unavailable: {name: Missing volume, path: "{subject}/unavailable.nii.gz"}

@@ -1,0 +1,24 @@
+tasks:
+  MNI152 2009c asymmetric · 2 mm:
+    images:
+      t1: {name: MNI152 T1, reference: mni152-2009c-asym-2mm}
+      mask: {name: Brain mask, reference: mni152-2009c-asym-2mm-mask}
+    default_underlay: t1
+    default_overlays: [mask]
+    default_mode: interactive
+  Synthetic anatomy review:
+    images:
+      t1: {name: Synthetic anatomy, path: "demo/{subject}/anat.nii.gz"}
+      mask: {name: Synthetic mask, path: "demo/{subject}/mask.nii.gz"}
+    default_underlay: t1
+    default_overlays: [mask]
+    metadata:
+      file: demo/measurements.csv
+      subject_column: subject
+
+group_qc:
+  Demo measurements:
+    case_task: Synthetic anatomy review
+    plots:
+      - {column: mean_signal, name: Mean signal}
+      - {column: mask_coverage, name: Mask coverage}

@@ -1,0 +1,52 @@
+[build-system]
+requires = ["hatchling==1.33.0"]
+build-backend = "hatch_build"
+backend-path = ["."]
+
+[project]
+name = "voxelqc"
+version = "0.1.0"
+description = "Local browser workspace for neuroimaging quality control"
+readme = "README.md"
+requires-python = ">=3.12"
+dynamic = ["license"]
+license-files = ["LICENSE", "THIRD-PARTY-NOTICES.txt", "voxelqc/references/LICENSE-MNI152.txt"]
+classifiers = [
+    "Operating System :: MacOS",
+    "Operating System :: POSIX",
+]
+dependencies = [
+    "Flask~=3.1.3",
+    "PyYAML~=6.0.4",
+    "Werkzeug~=3.1.9",
+    "matplotlib~=3.11.2",
+    "nibabel~=5.5.0",
+    "numpy~=2.5.5",
+]
+
+[project.scripts]
+voxelqc = "voxelqc.__main__:main"
+
+[tool.hatch.metadata.hooks.custom]
+wheel-license = "Apache-2.0 AND (Apache-2.0 WITH LLVM-exception) AND BSD-2-Clause AND BSD-3-Clause AND ISC AND LicenseRef-HPND-MNI AND MIT AND Zlib"
+
+[tool.hatch.build.targets.wheel]
+packages = ["voxelqc"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"docs" = "voxelqc/docs"
+
+[tool.hatch.build.targets.wheel.hooks.custom]
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "/voxelqc",
+    "/docs",
+    "/tests",
+    "/scripts",
+    "/package*.json",
+    "/playwright.config.cjs",
+    "/requirements-voxelqc.lock",
+    "/hatch_build.py",
+]
+exclude = ["/voxelqc/static/volume.bundle.js"]

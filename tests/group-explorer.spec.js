@@ -1,0 +1,542 @@
+const { test: base, expect } = require("@playwright/test");
+const { spawn } = require("node:child_process");
+const { once } = require("node:events");
+const { mkdtemp, writeFile, rm } = require("node:fs/promises");
+const { tmpdir } = require("node:os");
+const path = require("node:path");
+
+// Launch the public CLI with a CSV, just as a reviewer would after installation.
+const test = base.extend({
+  csvURL: [async ({}, use) => {
+    const directory = await mkdtemp(path.join(tmpdir(), "voxelqc-table-"));
+    let server;
+    try {
+      const csv = path.join(directory, "measurements.csv");
+      await writeFile(csv, [
+        "participant_id,pipeline,batch,quality,motion,constant,preview",
+        "001,alpha,10,4.2,1.4,7,alpha.png",
+        "001,beta,20,4.2,1.4,7,beta.png",
+        "002,alpha,10,,2.1,7,",
+        "003,beta,20,6.8,9.2,7,",
+        "004,alpha,10,7.3,2.3,7,",
+        "005,beta,20,8.1,4.5,7,",
+      ].join("\n") + "\n");
+      const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAAAAACMmsGiAAAAEElEQVR4nGMsZWBgYGJAIQAJEwB9CmTLIgAAAABJRU5ErkJggg==", "base64");
+      for (const name of ["alpha.png", "beta.png"]) await writeFile(path.join(directory, name), png);
+      server = spawn(".venv/bin/python", ["-m", "voxelqc", csv, "--port", "0",
+        "--state", path.join(directory, "state"), "--cache", path.join(directory, "cache")],
+      { cwd: path.resolve(__dirname, ".."), stdio: ["ignore", "ignore", "pipe"] });
+      const url = await new Promise((resolve, reject) => {
+        let log = "";
+        server.once("error", reject);
+        server.once("exit", code => reject(new Error("CSV server exited (" + code + "): " + log)));
+        server.stderr.on("data", chunk => {
+          log = (log + chunk.toString()).slice(-4096);
+          const match = log.match(/Running on (http:\/\/127\.0\.0\.1:\d+)/);
+          if (match) resolve(match[1]);
+        });
+      });
+      await use(url);
+    } finally {
+      if (server && server.pid && server.exitCode == null && server.signalCode == null) {
+        const closed = once(server, "exit");
+        server.kill();
+        await closed;
+      }
+      await rm(directory, {recursive:true, force:true});
+    }
+  }, {scope:"worker"}],
+});
+
+async function fitsViewport(page) {
+  const dimensions = await page.evaluate(() => ({
+    viewport: document.documentElement.clientWidth,
+    document: document.documentElement.scrollWidth,
+  }));
+  expect(dimensions.document).toBeLessThanOrEqual(dimensions.viewport + 1);
+}
+
+test("a CSV scatterplot can open the exact overlapping pipeline row and retain its state on return", async ({page, csvURL}) => {
+  await page.setViewportSize({width:390, height:844});
+  await page.goto(csvURL);
+  await expect(page.getByLabel("QC table")).toBeHidden();
+  await page.getByRole("button", {name:"Scatter", exact:true}).click();
+  await page.locator("#x-field").selectOption("quality");
+  await page.locator("#y-field").selectOption("motion");
+  await page.getByLabel("Group by").selectOption("batch");
+  const marks = page.locator("circle[data-row]");
+  await expect(marks).toHaveCount(5);
+  await fitsViewport(page);
+
+  // Click the shared coordinate itself so the browser resolves the overlap.
+  const shared = page.locator('circle[data-row="1"]');
+  const point = await shared.boundingBox();
+  await page.mouse.click(point.x + point.width / 2, point.y + point.height / 2);
+  const candidates = page.locator("#overlap-select");
+  await expect(candidates).toBeVisible();
+  await expect(candidates.locator('option[value="1"]')).toContainText("beta");
+  await candidates.selectOption("1");
+  await page.getByRole("button", {name:"Row details", exact:true}).click();
+  const open = page.locator("#open-case");
+  await expect(open).toBeVisible();
+  const selected = await open.getAttribute("href");
+  await open.click();
+  await expect(page.locator("#source-kind")).toHaveText("Table");
+  await expect(page).toHaveURL(url => url.searchParams.get("case") === new URL(selected, csvURL).searchParams.get("case"));
+  await expect(page.locator("#viewer img").first()).toBeVisible();
+  await expect(page.locator("#metadata dd", {hasText:/^beta$/})).toHaveCount(1);
+  await expect(page.locator("#asset-info")).toContainText("beta.png");
+  await page.getByRole("link", {name:/Back to Group QC/i}).click();
+  await expect(page.locator("#x-field")).toHaveValue("quality");
+  await expect(page.locator("#y-field")).toHaveValue("motion");
+  await expect(page.getByLabel("Group by")).toHaveValue("batch");
+  await expect(page.locator("#row-select")).toHaveValue("1");
+});
+
+test("distribution, heatmap and PCA use the chosen metrics and handle missing rows", async ({page, csvURL}) => {
+  await page.setViewportSize({width:1366, height:768});
+  await page.goto(csvURL);
+  await page.getByRole("button", {name:"Distribution", exact:true}).click();
+  await page.locator("#x-field").selectOption("motion");
+  await expect(page.locator("circle[data-row]")).toHaveCount(6);
+  await page.locator("#x-field").selectOption("quality");
+  await expect(page.locator("circle[data-row]")).toHaveCount(5);
+  await page.getByRole("button", {name:"Heatmap", exact:true}).click();
+  await expect(page.locator("tr[data-row]")).toHaveCount(6);
+  await expect(page.locator("#plot")).toBeHidden();
+  await expect(page.getByRole("img", {name:/relative to the column average/i})).toBeVisible();
+  await expect(page.locator("#heat-legend span").filter({hasText:/\S/})).toHaveText(["Below average", "Average", "Above average"]);
+  await expect(page.locator("#legend")).toBeEmpty();
+  await fitsViewport(page);
+  await page.getByRole("button", {name:"PCA", exact:true}).click();
+  await expect(page.locator("#heat-legend")).toBeHidden();
+  await page.getByText("Metrics", {exact:true}).click();
+  for (const input of await page.locator('input[type="checkbox"]').all()) {
+    const value = await input.inputValue();
+    await input.setChecked(["quality", "motion"].includes(value));
+  }
+  await expect(page.locator("circle[data-row]")).toHaveCount(5);
+  await expect(page.locator("#chart-status")).toContainText(/1/);
+  await page.getByRole("checkbox", {name:"constant", exact:true}).check();
+  await page.getByRole("checkbox", {name:"motion", exact:true}).uncheck();
+  await expect(page.locator("#chart-status")).toContainText(/varying|variance|constant/i);
+  await expect(page.locator("circle[data-row]")).toHaveCount(0);
+  await expect(page.locator("#plot")).toBeHidden();
+  await page.locator("#row-select").selectOption("2");
+  await expect(page.locator("#open-case")).toBeHidden();
+  await page.getByText("Row metadata", {exact:true}).click();
+  await expect(page.locator("#metadata-values")).toContainText("002");
+  await fitsViewport(page);
+});
+
+test("a YAML group can open an exact run with the keyboard and return to that table", async ({page}) => {
+  await page.setViewportSize({width:768, height:600});
+  await page.goto("/");
+  await page.locator("#task").selectOption("Motion QC");
+  const groupLink = page.locator("header").getByRole("link", {name:"Group QC", exact:true});
+  await expect(page.locator('#task option[value="Group QC"]')).toHaveCount(0);
+  await groupLink.click();
+  await expect(page.locator("#table-name")).toHaveText("Group QC");
+  await page.locator("#table-source summary").click();
+  await expect(page.locator("#table-path")).toContainText("qc/run_metrics.tsv");
+  await expect(page.locator("#workspace-path")).toContainText("workspace.yaml");
+  await page.getByRole("button", {name:"Scatter", exact:true}).click();
+  await page.locator("#x-field").selectOption("mean_signal");
+  await page.locator("#y-field").selectOption("displacement");
+  await page.locator("#plot").focus();
+  await page.keyboard.press("Home");
+  await page.keyboard.press("ArrowRight");
+  await page.keyboard.press("Enter");
+  await expect(page.locator("#identity")).toContainText("001 / visit-A / 02");
+  const originalCase = new URL(page.url()).searchParams.get("case");
+  await page.locator("#task").selectOption("Anatomy");
+  await expect(page.locator("#viewer").getByRole("img", {name:"T1 anatomy"})).toBeVisible();
+  await expect(page).toHaveURL(url => Boolean(url.searchParams.get("case")) && url.searchParams.get("case") !== originalCase);
+  await page.reload();
+  await expect(page.locator("#task")).toHaveValue("Anatomy");
+  await expect(page.locator("#identity")).toContainText("001 / visit-A");
+  await page.getByRole("link", {name:/Back to Group QC/i}).click();
+  await expect(page.locator("#row-select")).toHaveValue("1");
+  await fitsViewport(page);
+});
+
+test("the header opens a simplified YAML table using the scan task's metadata", async ({page}) => {
+  await page.setViewportSize({width:320, height:720});
+  await page.goto("/");
+  await page.getByLabel("QC task").selectOption("Motion QC");
+  const actions = page.locator(".header-actions");
+  await expect(actions.getByRole("button", {name:"Cases", exact:true})).toBeVisible();
+  await expect(actions.getByRole("button", {name:"Viewer", exact:true})).toBeVisible();
+  const group = actions.getByRole("link", {name:"Group QC", exact:true});
+  await expect(page.getByRole("link", {name:/Group QC/})).toHaveCount(1);
+  await expect(page.locator('#task option[value="Anatomy measurements"]')).toHaveCount(0);
+  await fitsViewport(page);
+  await group.click();
+  const tables = page.getByLabel("QC table");
+  await expect(tables.locator("option")).toHaveText(["Group QC", "Anatomy measurements"]);
+  await expect(tables).toHaveValue("Group QC");
+  await tables.selectOption("Anatomy measurements");
+  await expect(page.locator("#table-name")).toHaveText("Anatomy measurements");
+  await expect(page.locator("#x-field")).toHaveValue("mask_score");
+  await fitsViewport(page);
+  const plot = page.locator("#plot");
+  await plot.press("Home");
+  await plot.press("ArrowRight");
+  await expect(page.locator("#row-title")).toContainText("002");
+  await plot.press("Enter");
+  await expect(page.getByLabel("QC task")).toHaveValue("Anatomy");
+  await expect(page.locator("#identity")).toHaveText("002");
+  await page.locator(".header-actions").getByRole("link", {name:"Back to Group QC"}).click();
+  await expect(tables).toHaveValue("Anatomy measurements");
+  await expect(page.locator("#row-title")).toContainText("002");
+});
+
+test("closing row details widens the chart and survives scan and table navigation", async ({page}) => {
+  await page.goto("/group?task=Group+QC");
+  const header = page.locator("header");
+  const toggle = header.getByRole("button", {name:"Row details", exact:true});
+  const inspector = page.locator("#row-inspector");
+  const chart = page.locator("#plot");
+  const chartWidth = () => chart.evaluate(node => node.viewBox.baseVal.width);
+  await expect(header.getByRole("link", {name:"Case workspace"})).toBeVisible();
+  await expect(toggle).toHaveAttribute("aria-expanded","true");
+  await expect(inspector).toBeVisible();
+  const openWidth = await chartWidth();
+  await chart.press("Home");
+  await chart.press("ArrowRight");
+  const selected = await page.locator("#row-select").inputValue();
+
+  await toggle.click();
+  await expect(toggle).toHaveAttribute("aria-expanded","false");
+  await expect(inspector).toBeHidden();
+  await expect.poll(chartWidth).toBeGreaterThan(openWidth);
+  await chart.press("Enter");
+  await expect(page.locator("#identity")).toHaveText("001 / visit-A / 02");
+  await page.getByRole("link", {name:"Back to Group QC"}).click();
+  await expect(toggle).toHaveAttribute("aria-expanded","false");
+  await expect(chart).toBeFocused();
+  await expect(page.locator("#row-select")).toHaveValue(selected);
+
+  await page.getByLabel("QC table").selectOption("Anatomy measurements");
+  await expect(page.locator("#table-name")).toHaveText("Anatomy measurements");
+  await expect(inspector).toBeHidden();
+  await toggle.click();
+  await expect(toggle).toHaveAttribute("aria-expanded","true");
+  await expect.poll(chartWidth).toBe(openWidth);
+  await page.reload();
+  await expect(inspector).toBeVisible();
+});
+
+test("narrow screens start with row details collapsed and remember their own choice", async ({page}) => {
+  await page.setViewportSize({width:390,height:844});
+  await page.goto("/group?task=Group+QC");
+  const toggle = page.getByRole("button", {name:"Row details", exact:true});
+  const inspector = page.locator("#row-inspector");
+  await expect(toggle).toHaveAttribute("aria-expanded","false");
+  await expect(inspector).toBeHidden();
+  await page.getByRole("button", {name:"Inspect row", exact:true}).click();
+  await expect(toggle).toHaveAttribute("aria-expanded","true");
+  await expect(page.locator("#row-title")).toBeFocused();
+  await expect(page.getByText("Row metadata", {exact:true})).toBeVisible();
+  expect((await inspector.boundingBox()).y).toBeGreaterThan(
+    (await page.locator("#chart-area").boundingBox()).y,
+  );
+  await fitsViewport(page);
+  await page.reload();
+  await expect(inspector).toBeVisible();
+
+  await page.setViewportSize({width:1280,height:900});
+  await expect(inspector).toBeVisible();
+  await toggle.click();
+  await expect(inspector).toBeHidden();
+  await page.setViewportSize({width:390,height:844});
+  await expect(inspector).toBeVisible();
+  await toggle.click();
+  await expect(inspector).toBeHidden();
+  await toggle.press("Enter");
+  await expect(page.locator("#row-inspector-heading")).toBeFocused();
+});
+
+test("configured metric names explain each chart while links use source columns", async ({page}) => {
+  await page.goto("/group?task=Group+QC");
+  await expect(page.locator("#chart-title")).toHaveText("Distribution of Mean signal");
+  await expect(page.locator('#x-field option[value="mean_signal"]')).toHaveText("Mean signal");
+  await page.getByRole("button", {name:"Scatter", exact:true}).click();
+  await expect(page.locator("#chart-title")).toHaveText("Mean displacement vs. Mean signal");
+  await expect(page.locator("#row-values")).toContainText("Mean signal");
+  await expect(page).toHaveURL(url => url.searchParams.get("x") === "mean_signal" &&
+    url.searchParams.get("y") === "displacement");
+
+  await page.getByRole("button", {name:"Heatmap", exact:true}).click();
+  await expect(page.getByRole("columnheader", {name:"Mean signal"})).toHaveAttribute("title", "Mean signal (mean_signal)");
+  await page.getByRole("button", {name:"PCA", exact:true}).click();
+  await page.locator("#metric-control summary").click();
+  await expect(page.getByRole("checkbox", {name:"Mean displacement"})).toBeChecked();
+  await expect(page).toHaveURL(url => url.searchParams.getAll("metric").includes("displacement"));
+  await expect(page.locator("#chart-status")).toContainText("only one independent component");
+});
+
+test("columns with the same chart name remain distinguishable and cleared axes stay cleared", async ({page}) => {
+  await page.setViewportSize({width:320, height:740});
+  await page.route("**/api/group/table?*", async route => {
+    const response = await route.fetch();
+    const table = await response.json();
+    table.defaults.metric_labels = {mean_signal:"Score", displacement:"Score", run:"Score (mean_signal)"};
+    await route.fulfill({response, json:table});
+  });
+  await page.goto("/group?task=Group+QC&mode=scatter");
+  const x = page.locator("#x-field"), y = page.locator("#y-field");
+  await expect(x.locator('option[value="mean_signal"]')).toHaveText("mean_signal");
+  await expect(y.locator('option[value="displacement"]')).toHaveText("Score (displacement)");
+  await expect(page.locator("#chart-title")).toHaveText("Score (displacement) vs. mean_signal");
+  await x.selectOption("");
+  await y.selectOption("");
+  await expect(page).toHaveURL(url => url.searchParams.get("x") === "" && url.searchParams.get("y") === "");
+  await page.reload();
+  await expect(x).toHaveValue("");
+  await expect(y).toHaveValue("");
+  await expect(page.locator("#chart-title")).toHaveText("Scatter");
+  await fitsViewport(page);
+});
+
+test("metric help and the print report follow the chart and applied review filter", async ({page}) => {
+  await page.addInitScript(() => {
+    window.print = () => window.dispatchEvent(new Event("beforeprint"));
+  });
+  await page.route("**/api/group/table?*", async route => {
+    const response = await route.fetch();
+    const table = await response.json();
+    table.defaults.metric_help = {
+      displacement: {unit:"mm",description:"Distance moved between frames."},
+    };
+    await route.fulfill({response,json:table});
+  });
+  await page.setViewportSize({width:320,height:740});
+  await page.goto("/group?task=Group+QC&mode=scatter&group=run");
+  await expect(page.locator("#chart-title")).toHaveText("Mean displacement (mm) vs. Mean signal");
+  await page.getByText("Metric help", {exact:true}).click();
+  await expect(page.locator("#metric-definitions")).toContainText("Distance moved between frames.");
+  await fitsViewport(page);
+  await page.getByText("Build a review queue", {exact:true}).click();
+  await page.getByRole("combobox", {name:"Column",exact:true}).selectOption("displacement");
+  await page.getByLabel("Minimum", {exact:true}).fill("0.55");
+  await page.getByLabel("Maximum", {exact:true}).fill("0.95");
+  await page.getByRole("button", {name:"Apply filter"}).click();
+  const print = page.getByRole("button", {name:"Print report"});
+  await print.click();
+  await page.emulateMedia({media:"print"});
+  const report = page.locator("#group-report");
+  await expect(page.locator(".group-app")).toBeHidden();
+  await expect(report.getByRole("heading", {name:"Group QC",exact:true})).toBeVisible();
+  await expect(report).toContainText("Mean displacement (mm) ≥ 0.55 and ≤ 0.95 · 2 matching rows");
+  await expect(report).toContainText("4 of 4 rows plotted");
+  await expect(report.locator(".report-plot circle[data-queue-match]")).toHaveCount(2);
+  await page.evaluate(() => window.dispatchEvent(new Event("afterprint")));
+  await page.emulateMedia({media:"screen"});
+  await expect(report).toBeHidden();
+  await page.getByRole("button", {name:"Distribution", exact:true}).click();
+  await expect(page.locator("#metric-help")).toBeHidden();
+  await page.locator("#x-field").selectOption("");
+  await expect(print).toBeDisabled();
+});
+
+test("printing a scatter plot includes the full legend when group choices are paged", async ({page}) => {
+  await page.addInitScript(() => window.print = () => window.dispatchEvent(new Event("beforeprint")));
+  await page.route("**/api/group/table?*", async route => {
+    const response = await route.fetch();
+    const payload = await response.json();
+    const first = payload.rows[0];
+    payload.rows = Array.from({length:72}, (_, i) => ({
+      ...first, values:{...first.values, run:"run-" + String(i + 1).padStart(2, "0"), mean_signal:String(i + 10)},
+    }));
+    await route.fulfill({response, json:payload});
+  });
+  await page.goto("/group?task=Group+QC&mode=scatter&group=run");
+  await expect(page.locator("#legend .legend-key")).toHaveCount(8);
+  await page.getByRole("button", {name:"Print report"}).click();
+  const report = page.locator("#group-report .report-legend");
+  await expect(report.locator(".legend-key")).toHaveCount(72);
+  await expect(report).toContainText("run-72");
+});
+
+test("printing a wide heatmap includes each metric on the current row page", async ({page}) => {
+  await page.addInitScript(() => {
+    window.print = () => window.dispatchEvent(new Event("beforeprint"));
+  });
+  const metrics = Array.from({length:9}, (_, i) => "Metric " + (i+1));
+  await page.route("**/api/group/table?*", route => route.fulfill({json:{
+    name:"Cohort",
+    fields:metrics.map(name => ({name,kind:"metric"})),
+    numeric_fields:metrics,
+    defaults:{metrics},
+    rows:Array.from({length:26}, (_, i) => ({
+      values:Object.fromEntries(metrics.map((column,j) => [column,String(i+j)])),
+    })),
+  }}));
+  const palette = Promise.withResolvers();
+  await page.route("**/api/palette/berlin", async route => {
+    await palette.promise;
+    await route.continue();
+  });
+  await page.goto("/group?task=Group+QC&mode=heatmap");
+  await page.getByRole("button", {name:"Next",exact:true}).click();
+  const print = page.getByRole("button", {name:"Print report"});
+  await expect(print).toBeDisabled();
+  await expect(page.locator("#heat-legend")).toBeHidden();
+  palette.resolve();
+  await print.click();
+  await page.emulateMedia({media:"print"});
+  const report = page.locator("#group-report");
+  await expect(report).toContainText("Rows 25–26 of 26");
+  await expect(report.locator(".report-heat-legend")).toContainText("Below average");
+  await expect(report.locator("[data-heat-fraction]").first()).toHaveCSS("background-color", /^rgb\(/);
+  await expect(report.locator("table")).toHaveCount(2);
+  for (const table of await report.locator("table").all()) {
+    await expect(table.locator("tbody tr")).toHaveCount(2);
+    await expect(table.locator("tbody tr:first-child th")).toHaveText("Row 25");
+  }
+  await expect(report.getByRole("columnheader", {name:"Metric 9"})).toBeVisible();
+});
+
+test("a heatmap can print its cell values when the color request fails", async ({page}) => {
+  await page.addInitScript(() => {
+    window.print = () => window.dispatchEvent(new Event("beforeprint"));
+  });
+  await page.route("**/api/palette/berlin", route => route.fulfill({status:503}));
+  await page.goto("/group?task=Group+QC&mode=heatmap");
+  await expect(page.locator("#chart-status")).toContainText("Heatmap colors unavailable");
+  await expect(page.locator("#heat-legend")).toBeHidden();
+  await page.getByRole("button", {name:"Print report"}).click();
+  await page.emulateMedia({media:"print"});
+  const report = page.locator("#group-report");
+  await expect(report).toContainText("Heatmap colors unavailable");
+  await expect(report.locator("td[data-heat-fraction]").first()).toBeVisible();
+  await expect(report.locator(".report-heat-legend")).toHaveCount(0);
+});
+
+test("find a row by ID, pipeline or row number without filtering cohort charts", async ({page, csvURL}) => {
+  await page.setViewportSize({width:360, height:740});
+  await page.goto(csvURL);
+  await page.getByRole("button", {name:"Row details", exact:true}).click();
+  await page.locator("#row-search-tools summary").click();
+  const search = page.getByRole("searchbox", {name:"Search rows"});
+  const picker = page.getByLabel("Table row", {exact:true});
+  await search.fill("001 beta");
+  await expect(page.locator("#row-matches")).toHaveText("1 of 6 rows");
+  await search.press("Enter");
+  await expect(picker).toHaveValue("1");
+  await expect(page.locator("#row-title")).toContainText("beta");
+  const points = await page.locator("circle[data-row]").count();
+  await search.fill("#6");
+  await search.press("Enter");
+  await expect(picker).toHaveValue("5");
+  await expect(page.locator("#open-case")).toBeHidden();
+  await search.fill("");
+  await page.getByLabel("Only rows with a linked case").check();
+  await expect(page.locator("#row-matches")).toHaveText("2 of 6 rows");
+  await expect(page.locator("circle[data-row]")).toHaveCount(points);
+  await picker.selectOption("0");
+  await page.locator("#open-case").click();
+  await page.getByRole("link",{name:"Back to Group QC"}).click();
+  await expect(page.getByLabel("Only rows with a linked case")).toBeChecked();
+  await expect(search).toBeVisible();
+  await expect(picker).toHaveValue("0");
+  await search.fill("not in this table");
+  await expect(picker).toBeDisabled();
+  await expect(page.locator("#row-matches")).toHaveText("0 of 6 rows");
+  await fitsViewport(page);
+});
+
+test("a stale table bookmark provides a route back to the workspace", async ({page}) => {
+  await page.goto("/group?task=retired");
+  await expect(page.locator("#load-status")).toContainText("Could not load");
+  await page.getByRole("link", {name:"Return to workspace"}).click();
+  await expect(page.getByLabel("QC task", {exact:true})).toBeVisible();
+});
+
+test("an unlinked YAML table explains the identifier mismatch before row details are opened", async ({page}) => {
+  await page.setViewportSize({width:320,height:680});
+  await page.route("**/api/group/table?*", async route => {
+    const response = await route.fetch();
+    const table = await response.json();
+    for (const row of table.rows) row.case_id = null;
+    await route.fulfill({response,json:table});
+  });
+  await page.goto("/group?task=Group+QC");
+  await expect(page.locator("#table-size")).toContainText("0 linked cases");
+  await expect(page.locator("#table-messages")).toContainText("identifiers in the CSV");
+  await expect(page.locator("#row-inspector")).toBeHidden();
+  await expect(page.locator("#plot circle[data-row]").first()).toBeVisible();
+});
+
+test("removed axes and ambiguous rows never open a replacement selection on reload", async ({page}) => {
+  await page.route("**/api/group/table?*", async route => {
+    const response = await route.fetch();
+    const table = await response.json();
+    table.rows[1] = {...table.rows[1], row_key:null, case_id:null};
+    await route.fulfill({response, json:table});
+  });
+  await page.goto("/group?task=Group+QC&mode=scatter&x=renamed&y=displacement");
+  await expect(page.locator("#x-field")).toHaveValue("");
+  await expect(page.locator("#plot")).toBeHidden();
+  await page.locator("#row-select").selectOption("1");
+  await expect(page).toHaveURL(url => url.searchParams.get("row_unavailable") === "1");
+  await page.reload();
+  await expect(page.locator("#bookmark-status")).toContainText("could not be restored uniquely");
+  await expect(page.locator("#open-case")).toBeHidden();
+  await page.locator("#row-select").selectOption("0");
+  await expect(page.locator("#open-case")).toBeVisible();
+  await expect(page.locator("#bookmark-status")).toBeHidden();
+});
+
+
+test("the review queue recognizes the table's missing-value markers", async ({page, csvURL}) => {
+  await page.route("**/api/group/table*", async route => {
+    const response = await route.fetch();
+    const data = await response.json();
+    data.rows[0].values.quality = "None";
+    data.rows[1].values.quality = " -Infinity ";
+    data.rows[3].values.quality = "n/a";
+    await route.fulfill({response, json:data});
+  });
+  await page.goto(csvURL + "/group?mode=heatmap");
+  await page.getByText("Build a review queue", {exact:true}).click();
+  await page.getByRole("combobox", {name:"Column", exact:true}).selectOption("quality");
+  const match = page.getByRole("combobox", {name:"Match", exact:true});
+  await match.selectOption("missing");
+  const apply = page.getByRole("button", {name:"Apply filter", exact:true});
+  await apply.click();
+  await expect(page.locator("#queue-summary")).toContainText("4 matching rows");
+  await expect(page.locator('#heat-table tr[data-queue-match]')).toHaveCount(4);
+
+  await match.selectOption("exact");
+  await page.getByLabel("Value", {exact:true}).fill("None");
+  await apply.click();
+  await expect(page.locator("#queue-summary")).toContainText("1 matching rows");
+  await expect(page.locator('#heat-table tr[data-queue-match]')).toHaveAttribute("data-row", "0");
+});
+
+
+test("a review queue keeps the original whitespace in a table column name", async ({page, csvURL}) => {
+  const name = "  signal with spaces  ";
+  await page.route("**/api/group/table*", async route => {
+    const response = await route.fetch();
+    const data = await response.json();
+    data.fields.push({name, kind:"metric"});
+    data.numeric_fields.push(name);
+    for (const [index, row] of data.rows.entries()) row.values[name] = String(index + 1);
+    await route.fulfill({response, json:data});
+  });
+  await page.goto(csvURL);
+  await page.getByText("Build a review queue", {exact:true}).click();
+  const column = page.getByRole("combobox", {name:"Column", exact:true});
+  await column.selectOption(name);
+  await page.getByLabel("Minimum", {exact:true}).fill("2");
+  await page.getByLabel("Maximum", {exact:true}).fill("3");
+  await page.getByRole("button", {name:"Apply filter", exact:true}).click();
+  await expect(page.locator("#queue-summary")).toContainText("2 matching rows");
+  await expect(page).toHaveURL(url => url.searchParams.get("queue_column") === name);
+  await page.reload();
+  await expect(column).toHaveValue(name);
+  await expect(page.locator("#queue-summary")).toContainText("2 matching rows");
+});

@@ -1,0 +1,369 @@
+"""Discover actual files and join table rows without inferring missing identifiers."""
+import csv
+import hashlib
+import json
+import os
+import re
+from bisect import bisect_left
+from collections import defaultdict
+from glob import escape
+from pathlib import Path
+from functools import lru_cache
+from unicodedata import normalize
+
+from .config import IDS, TOKEN, read_workspace_options, relative
+from .reference_data import REFERENCE_FILES
+
+
+# See the BIDS entity table. Restrict this check to placeholders in filenames
+# starting with sub- so ordinary, non-BIDS directory identifiers stay valid.
+BIDS_PLACEHOLDER = re.compile(r"(?:^|_)(?:sub-(?P<subject>\{subject\})|ses-(?P<session>\{session\})|run-(?P<run>\{run\}))(?=[_.]|$)")
+BIDS_ENTITY = re.compile(r"(?:^|_)((?:ses|task|acq|ce|rec|dir|run|mod|echo|flip|inv|mt|part|proc|hemi|space|"
+                         r"split|recording|chunk|res|den|label|desc)-[A-Za-z0-9+]+)(?=_|$)")
+
+
+def digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+class FileInventory:
+    """An operator-supplied snapshot of verified files, relative to the dataset."""
+    def __init__(self, path):
+        self.path = path
+        paths = set()
+        with path.open(encoding="utf-8-sig") as source:
+            for number, line in enumerate(source, 1):
+                entry = line.rstrip("\r\n")
+                if not entry:
+                    continue
+                if "\0" in entry or entry.endswith("/") or Path(entry) == Path("."):
+                    raise ValueError(f"{path}:{number}: expected a file path")
+                paths.add(Path(relative(entry)).as_posix())
+        self.paths = sorted(paths)
+
+    def candidates(self, pattern, legacy_reference):
+        token = TOKEN.search(pattern)
+        prefix = pattern[:token.start()] if token else pattern
+        i = bisect_left(self.paths, prefix)
+        if token:
+            while i < len(self.paths) and self.paths[i].startswith(prefix):
+                yield self.paths[i]
+                i += 1
+        elif i < len(self.paths) and self.paths[i] == pattern:
+            yield pattern
+        elif legacy_reference:
+            matches = [p for p in self.paths if p.endswith("/" + pattern)]
+            if len(matches) > 1:
+                raise ValueError(f"Ambiguous legacy reference {pattern!r}; specify its relative path")
+            yield from matches
+
+
+def discover(root, pattern, legacy_reference=False, inventory=None):
+    legacy_reference = legacy_reference and Path(pattern).name == pattern
+    pattern = Path(pattern).as_posix()
+    parts, glob_parts, fields = [], [], set()
+    end = 0
+    for token in TOKEN.finditer(pattern):
+        field = token[1]
+        literal = pattern[end:token.start()]
+        parts.append(re.escape(literal))
+        glob_parts.extend((escape(literal), "*"))
+        parts.append(f"(?P={field})" if field in fields else f"(?P<{field}>[^/]+?)")
+        fields.add(field)
+        end = token.end()
+    if inventory is not None:
+        candidates = inventory.candidates(pattern, legacy_reference)
+        if not fields:
+            return {("", "", ""): root / name for name in candidates}
+    elif not fields:
+        path = root / pattern
+        if path.is_file():
+            return {("", "", ""): path} if os.access(path, os.R_OK) else {}
+        if not legacy_reference:
+            return {}
+        matches = [p for p in root.rglob(escape(pattern)) if p.is_file() and os.access(p, os.R_OK)]
+        if len(matches) > 1:
+            raise ValueError(f"Ambiguous legacy reference {pattern!r}; specify its relative path")
+        return {("", "", ""): matches[0]} if matches else {}
+    else:
+        candidates = (p.relative_to(root).as_posix() for p in root.glob("".join(glob_parts) + escape(pattern[end:])))
+    expression = re.compile("".join(parts) + re.escape(pattern[end:]))
+    filename = Path(pattern).name
+    checked_fields = [match.lastgroup for match in BIDS_PLACEHOLDER.finditer(filename)] if filename.startswith("sub-") else []
+    found = {}
+    for name in candidates:
+        match = expression.fullmatch(name)
+        if match:
+            path = root / name
+            if inventory is None and not (path.is_file() and os.access(path, os.R_OK)):
+                continue
+            values = match.groupdict()
+            for field in checked_fields:
+                label, _, remainder = values[field].partition("_")
+                shape = r"[0-9]+" if field == "run" else r"[A-Za-z0-9+]+"
+                entity = BIDS_ENTITY.search(remainder) if re.fullmatch(shape, label) else None
+                if entity is not None:
+                    raise ValueError(f"Pattern {pattern!r} would include BIDS entity {entity[1]!r} in the {field} "
+                                     f"ID for {name!r}. Specify the entity literally in the path, or give each "
+                                     "image a distinct named entry.")
+            key = tuple(values.get(field, "") for field in IDS)
+            if key in found and found[key] != path:
+                raise ValueError(f"Ambiguous path for {key} in {pattern}")
+            found[key] = path
+    return found
+
+
+def subset_keys(key):
+    # At most eight lookups, even for a large dataset.
+    from itertools import product
+    return product(*[(v, "") if v else ("",) for v in key])
+
+
+def discover_slot(scan, patterns, task_name, slot, legacy_reference=False, warnings=None):
+    found = {}
+    for pattern in patterns:
+        for key, path in scan(pattern, legacy_reference).items():
+            if key in found and found[key] != path:
+                raise ValueError(f"[{task_name}] {slot} collision for {key}: {found[key]} and {path}")
+            found[key] = path
+    fixed_paths = [p for p in patterns if not TOKEN.search(p)]
+    if not found and fixed_paths and warnings is not None:
+        paths = ", ".join(map(repr, fixed_paths))
+        warnings.append(f"[{task_name}] {slot}: could not find a readable reference at {paths}. "
+                        "Check the path relative to the dataset root.")
+    return found
+
+
+def unique_columns(fields, reserved, task_name):
+    names = {}
+    originals = set(fields)
+    for column in fields:
+        alias = column
+        if alias in reserved:
+            alias = base = f"{task_name} / {column}"
+            suffix = 2
+            while alias in originals or alias in reserved:
+                alias = f"{base} ({suffix})"
+                suffix += 1
+        names[column] = alias
+        reserved.add(alias)
+    return names
+
+
+def comparable_id(key):
+    return tuple(normalize("NFC", value).casefold() for value in key)
+
+
+def warn_identifier_spelling(warnings, title, cases, table=None):
+    other = cases if table is None else table.rows
+    seen = {}
+    # Matching still uses the original strings. Compare folded keys solely to
+    # report the first near miss without flooding startup output.
+    if table is not None and not (cases := cases - other.keys()):
+        return
+    for key in sorted(cases):
+        folded = comparable_id(key)
+        if table is None and folded in seen:
+            warnings.append(f"[{title}] Image identifiers {seen[folded]!r} and {key!r} differ only in "
+                            "letter case or Unicode spelling. Check that these should be separate cases.")
+            return
+        seen[folded] = key
+    if table is not None:
+        for key in other:
+            if (case := seen.get(comparable_id(key))) is not None:
+                warnings.append(f"[{title}] Image identifier {case!r} and metadata identifier {key!r} "
+                                f"in {table.filename!r} differ only in letter case or Unicode spelling. "
+                                "Use the exact same identifiers in the files and the table.")
+                return
+
+
+def read_table(path):
+    with path.open(encoding="utf-8-sig", newline="") as f:
+        reader = csv.DictReader(f, delimiter="," if path.suffix.lower() == ".csv" else "\t")
+        if not reader.fieldnames or len(set(reader.fieldnames)) != len(reader.fieldnames):
+            raise ValueError("Missing or duplicate table headers")
+        rows = list(reader)
+        if any(None in r or None in r.values() for r in rows):
+            raise ValueError("Table row width differs from its header")
+        return reader.fieldnames, rows
+
+
+class Table:
+    def __init__(self, root, spec, warnings, source):
+        self.indices, self.fields, self.display, self.rows = [], [], [], {}
+        self.filename = spec["file"]
+        try:
+            header, rows = read_table(root / spec["file"])
+            selected_columns = spec.get("columns")
+            if isinstance(selected_columns, str):
+                selected_columns = [s.strip() for s in selected_columns.split(",")]
+            columns = {k: spec[k + "_column"] for k in IDS if k + "_column" in spec}
+            self.indices = [IDS.index(k) for k in columns]
+            self.fields = [h for h in header if h not in columns.values()]
+            self.display = selected_columns if selected_columns is not None else [h for h in header if h not in columns.values()]
+            if set(columns.values()) - set(header) or set(self.display) - set(header):
+                raise ValueError("Configured column missing from table")
+            duplicates = incomplete = 0
+            for row in rows:
+                key = tuple(row[c].strip() for c in columns.values())
+                if not all(key):
+                    incomplete += 1
+                elif key in self.rows:
+                    self.rows[key] = None
+                    duplicates += 1
+                else:
+                    self.rows[key] = {c: row[c] for c in self.fields}
+            if duplicates or incomplete:
+                warnings.append(f"{source}: {duplicates} duplicate and {incomplete} incomplete keys excluded")
+        except (OSError, UnicodeError, csv.Error, ValueError) as exc:
+            self.rows.clear()
+            warnings.append(f"{source}: {exc}")
+
+    def key(self, identity):
+        return tuple(identity[i] for i in self.indices)
+
+    def values(self, identity):
+        return self.rows.get(self.key(identity)) or {}
+
+
+class WorkspaceCatalog:
+    def register_asset(self, path):
+        asset = digest(str(path))[:24]
+        self.assets[asset] = path
+        return asset
+
+    def manifest(self):
+        return dict(dataset=self.root.name, shared_columns=self.shared_columns, warnings=self.warnings, filenames={k: p.name for k, p in self.assets.items()}, tasks=[
+            {k: v for k, v in t.items() if k not in {"paths", "timeline_paths", "references"}} for t in self.tasks.values()])
+
+
+class Catalog(WorkspaceCatalog):
+    def __init__(self, config, root=None, *, progress=None):
+        self.config = Path(config).resolve()
+        dataset, self.tasks, specs = read_workspace_options(self.config)
+        self.table_specs = specs
+        directory = Path(root) if root is not None else self.config.parent / dataset.get("root", ".")
+        self.root = directory.resolve()
+        if not self.root.is_dir():
+            raise ValueError(f"Dataset root must be a directory: {self.root}")
+        self.warnings, self.assets, self.cases = [], {}, {}
+        self.inventory = FileInventory(self.root / dataset["inventory"]) if "inventory" in dataset else None
+        scan = lru_cache(maxsize=None)(lambda p, legacy: discover(self.root, p, legacy, self.inventory))
+        tables = {k: Table(self.root, spec, self.warnings, k) for k, spec in specs.items()}
+        self.shared_columns = tables["metadata"].fields if "metadata" in tables else []
+        file_tasks = sum(bool(task["paths"]) for task in self.tasks.values())
+        file_task = 0
+        for task in self.tasks.values():
+            name = task["name"]
+            if task["paths"]:
+                file_task += 1
+                if progress is not None:
+                    progress(f"Finding files for {name} ({file_task}/{file_tasks})…")
+            named = bool(task.get("images"))
+            direct = task["scope"] == "direct"
+            slots = {}
+            anchors = set()
+            secondary = set() if named else {"output", "mask"}
+            for role, patterns in task["paths"].items():
+                if reference := task.get("references", {}).get(role):
+                    path = REFERENCE_FILES[reference]
+                    if not path.is_file():
+                        raise ValueError(f"[{name}] built-in reference {reference!r} is missing from this installation")
+                    slots[role] = {("", "", ""): path}
+                else:
+                    if not named and role == "output":
+                        patterns = [p if TOKEN.search(p) else "{subject}/" + p for p in patterns]
+                    legacy = not named and not direct and role in {"underlay", "overlay", "mask"}
+                    slots[role] = discover_slot(scan, patterns, name, role, legacy, warnings=self.warnings)
+                if named or role != "mask":
+                    anchors.update(key for key in slots[role] if any(key) or task["scope"] != "case")
+            timelines = {role: discover_slot(scan, patterns, name, role + " timeline")
+                         for role, patterns in task["timeline_paths"].items()}
+            items = task["cases"] = []
+            # A coarser input shared by finer cases is a reference. Do not
+            # create an extra review row for that reference alone.
+            shared = {parent for child in anchors for parent in subset_keys(child) if parent != child}
+            sources = []
+            reserved = set()
+            task["display_columns"] = []
+            for source in (() if direct else ("metadata", name + ".metadata")):
+                if source not in tables:
+                    continue
+                table = tables[source]
+                names = unique_columns(table.fields, reserved, name)
+                task["display_columns"].extend(names[col] for col in table.display if col in names)
+                sources.append((table, names))
+            for key in sorted(anchors):
+                if key in shared and not any(
+                    key in slots[role] and len(patterns) > 1
+                    for role, patterns in task["paths"].items() if role not in secondary
+                ):
+                    continue
+                item_assets = {}
+                for role, found in slots.items():
+                    exact = not named and role == "output"
+                    hits = [(sum(bool(x) for x in k), p) for k in subset_keys(key) if (not exact or k == key) and (p := found.get(k))]
+                    if hits:
+                        best = max(n for n, p in hits)
+                        paths = {p for n, p in hits if n == best}
+                        if len(paths) > 1:
+                            raise ValueError(f"[{name}] ambiguous {role} for {key}")
+                        path = paths.pop()
+                        item_assets[role] = self.register_asset(path)
+                if task["kind"] == "mri" and not named and not direct and not {"underlay", "output"}.intersection(item_assets):
+                    continue
+                if task["scope"] == "case" and not key[0]:
+                    raise ValueError(f"[{name}] missing subject in case pattern")
+                case_id = digest((name, key))[:24]
+                values = {}
+                for table, names in sources:
+                    values.update((names[col], val) for col, val in table.values(key).items())
+                item = dict(id=case_id, key=key, assets=item_assets, meta=values)
+                # A trace belongs to a single exact image case, never a coarser run.
+                item_timelines = {role: self.register_asset(found[key])
+                                  for role, found in timelines.items() if role in item_assets and key in found}
+                if item_timelines:
+                    item["timelines"] = item_timelines
+                self.cases[case_id] = (task, item)
+                items.append(item)
+            if not direct:
+                warn_identifier_spelling(self.warnings, name, {item["key"] for item in items})
+                for table, _ in sources:
+                    warn_identifier_spelling(self.warnings, name, {table.key(item["key"]) for item in items}, table)
+        for task in self.tasks.values():
+            if task["kind"] != "group":
+                continue
+            table = tables[task["name"] + ".metadata"]
+            targets = self.tasks[task["options"]["case_task"]]["cases"]
+            by_key = defaultdict(list)
+            for item in targets:
+                by_key[table.key(item["key"])].append(item)
+            warn_identifier_spelling(self.warnings, task["name"], set(by_key), table)
+            task["points"] = []
+            columns = {task["options"][plot] for plot in task["plots"]}
+            skipped = 0
+            for key, values in table.rows.items():
+                matches = by_key.get(key, [])
+                if len(matches) == 1 and values is not None:
+                    metrics = {col: values[col] for col in columns if col in values}
+                    task["points"].append(dict(id=matches[0]["id"], key=matches[0]["key"], meta=metrics))
+                else:
+                    skipped += 1
+            if skipped:
+                self.warnings.append(f"{task['name']}: {skipped} rows without one exact case")
+        self.namespace = digest(str(self.root))
+
+    def timeline_source(self, task, item, role):
+        if self.inventory is not None:
+            return self.assets.get(item.get("timelines", {}).get(role))
+        identity = {field: value for field, value in zip(IDS, item["key"]) if value}
+        matches = set()
+        for pattern in task["timeline_paths"][role]:
+            if set(TOKEN.findall(pattern)) != identity.keys():
+                continue
+            exact = self.root / TOKEN.sub(lambda token: identity[token[1]], pattern)
+            if exact.is_file() and os.access(exact, os.R_OK):
+                matches.add(exact)
+        if len(matches) > 1:
+            raise ValueError(f"[{task['name']}] multiple {role} timeline files for this exact case")
+        return next(iter(matches), None)

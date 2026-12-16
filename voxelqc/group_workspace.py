@@ -1,0 +1,347 @@
+"""Connect metadata rows to local review assets and existing workspace cases."""
+from collections import Counter, defaultdict
+from functools import cached_property, lru_cache
+from pathlib import Path
+from urllib.parse import quote
+
+from .catalog import WorkspaceCatalog, digest
+from .config import FIGURE_SUFFIXES, IDS, VOLUME_SUFFIXES
+from .group_table import MISSING_CELLS, GroupTable, is_identifier_column
+
+
+def image_path(root, value):
+    value = value.strip()
+    if not value.lower().endswith(FIGURE_SUFFIXES + VOLUME_SUFFIXES):
+        return None
+    try:
+        path = (root / value).resolve()
+        if path.is_relative_to(root) and path.is_file():
+            return path
+    except (ValueError, OSError, RuntimeError):
+        pass
+    return None
+
+
+def normalized_reference(root, value):
+    # Equivalent spellings should identify the same image. Preserve the original
+    # value if it cannot be normalized to a local dataset reference.
+    if root is not None:
+        try:
+            path = (root / value).resolve()
+            if path.is_relative_to(root):
+                return path.relative_to(root).as_posix()
+        except (OSError, RuntimeError, ValueError):
+            pass
+    return value
+
+
+def observation_keys(table, declared=(), root=None, previous=False):
+    """Identify rows independently of their position and ordinary QC scores."""
+    dimensions = {"pipeline", "pipeline_name", "processing", "variant"}
+    names = {f["name"]: f["kind"] for f in table.schema}
+    explicit = next((c for c in table.fields if c.strip().casefold() == "observation_id"), None)
+    identity = set(declared)
+    identity.update(c for c in table.fields if c != explicit and (
+        c.strip().casefold() in dimensions or is_identifier_column(c)
+    ))
+    identity = sorted(identity)
+    paths = [c for c in table.fields if names[c] == "path"]
+    reference = lru_cache(maxsize=None)(lambda value: normalized_reference(root, value))
+    keys, claims = [], []
+    for row in table.rows:
+        value = row[explicit].strip() if explicit else ""
+        labels = {c: row[c].strip() for c in identity if row[c].strip()}
+        assets = {c: reference(row[c].strip()) for c in paths
+                  if row[c].strip().lower().endswith(FIGURE_SUFFIXES + VOLUME_SUFFIXES)}
+        if value:
+            claim = digest(("observation_id", value))
+            key = claim if previous else digest(("observation_id", value, labels, assets))
+        else:
+            key = digest(("observation", labels, assets)) if labels or assets else digest(("row", row))
+            claim = key
+        keys.append(key)
+        claims.append(claim)
+    return keys, claims
+
+
+def bookmark_keys(keys, rows, retired=()):
+    counts = Counter(keys)
+    snapshots = [digest(("row", key, row)) if counts[key] > 1 or key in retired else key
+                 for key, row in zip(keys, rows, strict=True)]
+    counts = Counter(snapshots)
+    return [key[:24] if counts[key] == 1 else None for key in snapshots]
+
+
+class TableCatalog(WorkspaceCatalog):
+    """Build case tasks from image references present in a standalone table."""
+    def __init__(self, path, root):
+        self.config = Path(path).resolve()
+        self.root = Path(root).resolve() if root is not None else self.config.parent
+        if not self.root.is_dir():
+            raise ValueError(f"Image root must be a directory: {self.root}")
+        self.table = GroupTable(self.config)
+        anchors, claims = observation_keys(self.table, root=self.root)
+        self.observation_anchors = anchors
+        claim_counts = Counter(claims)
+        anchor_counts = Counter(anchors)
+        self.colliding_anchors = {anchor for anchor, n in anchor_counts.items() if n > 1}
+        prior_anchors, _ = observation_keys(self.table, previous=True)
+        prior_counts = Counter(prior_anchors)
+        self.row_keys = bookmark_keys(anchors, self.table.rows)
+        self.namespace = digest((str(self.config), str(self.root)))
+        self.assets, self.tasks, self.cases = {}, {}, {}
+        self.shared_columns, self.warnings = self.table.fields, []
+        identifiers = [f["name"] for f in self.table.schema if f["kind"] == "identifier"]
+        path_fields = [f["name"] for f in self.table.schema if f["kind"] == "path"]
+        aliases = {f.strip().lower(): f for f in self.table.fields}
+        keys = [next((aliases[k] for k in names if k in aliases), None) for names in
+                (("subject", "subject_id", "participant_id", "participant", "id"),
+                 ("session", "session_id"), ("run", "run_id"))]
+        if not keys[0]:
+            keys[0] = next((f for f in identifiers if f not in keys[1:]), None)
+        get_path = lru_cache(maxsize=None)(lambda value: image_path(self.root, value))
+        # Retain the former IDs as aliases where a saved review can be attributed
+        # to one observation. The original key/path hash alone cannot distinguish
+        # multiple observations that share the same image.
+        entries = []
+        for i, row in enumerate(self.table.rows):
+            paths = {col: p for col in path_fields if (p := get_path(row[col]))}
+            if not paths:
+                continue
+            key = tuple(row[col].strip() if col else "" for col in keys)
+            signature = digest((key, {c: row[c] for c in path_fields if row[c].strip()}))
+            entries.append((i, key, signature, paths))
+        signatures = Counter(e[2] for e in entries)
+        keys_seen = Counter(e[1] for e in entries)
+        copies = Counter()
+        self.legacy_aliases = {}
+        self.ambiguous_review_ids = set()
+        ambiguous_rows = 0
+        self.links = [(None, None)] * len(self.table.rows)
+        for i, key, signature, paths in entries:
+            row = self.table.rows[i]
+            snapshot = digest((signature, row))
+            copies[snapshot] += 1
+            salted = digest((snapshot, copies[snapshot]))
+            row_key = anchors[i][:24]
+            prior = prior_anchors[i][:24]
+            figures, volumes = {}, {}
+            for col, p in paths.items():
+                (figures if str(p).lower().endswith(FIGURE_SUFFIXES) else volumes)[col] = self.register_asset(p)
+            label = " / ".join(filter(None, key))
+            if not label or keys_seen[key] > 1:
+                label = f"{label} · Row {i + 1}" if label else f"Row {i + 1}"
+            shown_key = (key[0] or f"Row {i + 1}", *key[1:])
+
+            item = dict(key=shown_key, meta=row, label=label, table_row=i + 1)
+            if claim_counts[claims[i]] > 1:
+                ambiguous_rows += 1
+                names = [f"Volume · {col}" for col in volumes]
+                if figures:
+                    names.append("Review images")
+                held_keys = (signature, salted, prior)
+                if anchor_counts[anchors[i]] > 1:
+                    held_keys += (row_key,)
+                for name in names:
+                    self.ambiguous_review_ids.update(digest((name, key))[:24] for key in held_keys)
+                self.links[i] = (None, next(iter(figures.values()), None))
+                continue
+            legacy = (signature, salted) if signatures[signature] == 1 else (None, salted)
+            previous = (prior,) if prior_counts[prior_anchors[i]] == 1 else ()
+            primary = None
+            for col, asset in volumes.items():
+                name = f"Volume · {col}"
+                case_id = self.add_case(item, row_key, name, "mri", {"underlay": asset}, {"underlay_name": col})
+                self.add_legacy_aliases(name, case_id, signature, legacy + previous)
+                primary = primary or case_id
+            if figures:
+                assets = {f"figure_{path_fields.index(col) + 1}": asset for col, asset in figures.items()}
+                options = {role + "_name": col for role, col in zip(assets, figures)}
+                case_id = self.add_case(item, row_key, "Review images", "figure", assets, options)
+                self.add_legacy_aliases("Review images", case_id, signature, legacy + previous)
+                primary = primary or case_id
+            self.links[i] = (primary, next(iter(figures.values()), None))
+
+        if ambiguous_rows:
+            self.warnings.append(
+                f"{ambiguous_rows} image rows share an observation identity. "
+                "Add a unique observation_id for each row to review them separately."
+            )
+
+    def retire_colliding_anchors(self, retired):
+        """Rows may still be inspected after a previously observed collision."""
+        if not retired:
+            return
+        self.row_keys = bookmark_keys(self.observation_anchors, self.table.rows, retired)
+        blocked = {i for i, key in enumerate(self.observation_anchors) if key in retired}
+        for index in blocked:
+            _, preview = self.links[index]
+            self.links[index] = (None, preview)
+        removed = set()
+        for task in self.tasks.values():
+            keep = []
+            for item in task["cases"]:
+                if item["table_row"] - 1 in blocked:
+                    removed.add(item["id"])
+                    self.cases.pop(item["id"])
+                else:
+                    keep.append(item)
+            task["cases"] = keep
+        for alias, case_id in tuple(self.legacy_aliases.items()):
+            if case_id in removed:
+                self.legacy_aliases.pop(alias)
+                self.ambiguous_review_ids.add(alias)
+        self.ambiguous_review_ids.update(removed)
+        past_collisions = sum(1 for i in blocked if self.observation_anchors[i] not in self.colliding_anchors)
+        if past_collisions:
+            self.warnings.append(
+                f"{past_collisions} rows previously shared an observation identity. "
+                "Add a unique observation_id to review them."
+            )
+
+    @cached_property
+    def review_revision(self):
+        # Identical case sets may be reviewed concurrently. Changes in what can
+        # receive a rating supersede the old process for this source.
+        return digest(sorted((case_id, sorted(item["assets"].items()))
+                             for case_id, (_, item) in self.cases.items()))
+
+    def add_legacy_aliases(self, name, case_id, base, aliases):
+        for old in aliases:
+            if old is None:
+                self.ambiguous_review_ids.add(digest((name, base))[:24])
+            else:
+                old_id = digest((name, old))[:24]
+                if old_id != case_id:
+                    self.legacy_aliases[old_id] = case_id
+
+    def add_case(self, row, row_key, name, kind, assets, options):
+        if name not in self.tasks:
+            self.tasks[name] = dict(name=name, kind=kind, scope="case", options={}, settings={},
+                                    cases=[], plots=[], display_columns=self.table.fields)
+        task = self.tasks[name]
+        task["options"].update(options)
+        case_id = digest((name, row_key))[:24]
+        item = dict(row, id=case_id, assets=assets)
+        task["cases"].append(item)
+        self.cases[case_id] = (task, item)
+        return case_id
+
+
+def workspace_key(catalog):
+    return digest((str(catalog.config), str(catalog.root)))[:24]
+
+
+def workspace_tables(catalog):
+    """Prefer a task's own metadata, then dataset metadata at its declared key."""
+    if isinstance(catalog, TableCatalog):
+        return {}
+    sources = {}
+    for name, task in catalog.tasks.items():
+        spec = catalog.table_specs.get(name + ".metadata") or catalog.table_specs.get("metadata")
+        if spec and (task["scope"] == "case" or task["kind"] == "group"):
+            sources[name] = spec
+    return sources
+
+
+def group_table_choices(catalog, sources):
+    """Keep every named preset and one entry for each otherwise unrepresented table."""
+    def priority(name):
+        task = catalog.tasks[name]
+        return task["kind"] != "group", not task["cases"]
+
+    representatives = {}
+    aliases = {}
+    for name in sorted(sources, key=priority):
+        spec = sources[name]
+        key = (Path(spec["file"]),
+               tuple(spec.get(field + "_column") for field in IDS))
+        representative = representatives.setdefault(key, name)
+        aliases[name] = name if catalog.tasks[name]["kind"] == "group" else representative
+    return list(dict.fromkeys(aliases.values())), aliases
+
+
+class GroupExplorer:
+    def __init__(self, catalog, name=None):
+        self.catalog = catalog
+        self.defaults = {}
+        if isinstance(catalog, TableCatalog):
+            self.table = catalog.table
+            self.name = catalog.config.name
+            self.links = catalog.links
+            self.row_keys = catalog.row_keys
+            return
+        spec = workspace_tables(catalog)[name]
+        self.table = GroupTable(catalog.root / spec["file"])
+        self.name = name
+        task = catalog.tasks[name]
+        target = catalog.tasks[task["options"].get("case_task", name)]
+        columns = [(i, spec[key + "_column"]) for i, key in enumerate(IDS) if key + "_column" in spec]
+        if any(c not in self.table.fields for _, c in columns):
+            raise ValueError("Configured identifier column missing from the table")
+        key_fields = {col for _, col in columns}
+        for field in self.table.schema:
+            if field["name"] in key_fields:
+                field["kind"] = "identifier"
+        anchors, _ = observation_keys(self.table, key_fields, root=catalog.root)
+        self.row_keys = bookmark_keys(anchors, self.table.rows)
+        options = task["options"]
+        self.defaults["metrics"] = [options[plot] for plot in task["plots"]]
+        labels, metric_help = {}, {}
+        for plot in task["plots"]:
+            column = options[plot]
+            if label := options.get(f"{plot}_name"):
+                labels.setdefault(column, label)
+            help_fields = {key: options[f"{plot}_{key}"] for key in ("unit", "description") if f"{plot}_{key}" in options}
+            if help_fields:
+                metric_help.setdefault(column, help_fields)
+        if labels:
+            self.defaults["metric_labels"] = labels
+        if metric_help:
+            self.defaults["metric_help"] = metric_help
+        if "group_by" in task["options"]:
+            group_by = task["options"]["group_by"]
+            if group_by not in self.table.fields:
+                raise ValueError(f"Grouping column missing from the table: {group_by}")
+            self.defaults["group_by"] = group_by
+        row_keys = [tuple(row[c].strip() for _, c in columns) for row in self.table.rows]
+        frequency = Counter(row_keys)
+        targets = defaultdict(list)
+        for item in target["cases"]:
+            targets[tuple(item["key"][i] for i, _ in columns)].append(item)
+        self.links = []
+        for key in row_keys:
+            hits = targets.get(key, ())
+            if all(key) and frequency[key] == 1 and len(hits) == 1:
+                item = hits[0]
+                preview = next((a for a in item["assets"].values()
+                                if str(catalog.assets[a]).lower().endswith(FIGURE_SUFFIXES)), None)
+                self.links.append((item["id"], preview))
+            else:
+                self.links.append((None, None))
+
+    @cached_property
+    def table_revision(self):
+        # PCA returns positional row indices. Hash the parsed data so another
+        # server's ordering cannot be applied to this browser's table.
+        return digest((workspace_key(self.catalog), str(self.table.path), self.table.fields,
+                       self.table.rows, self.links))[:24]
+
+    @cached_property
+    def payload(self):
+        rows = []
+        for values, (case_id, preview), key in zip(self.table.rows, self.links, self.row_keys, strict=True):
+            url = f"/api/assets/{preview}/{quote(self.catalog.assets[preview].name, safe='')}" if preview else None
+            rows.append(dict(values=values, case_id=case_id, preview=url, row_key=key))
+        workspace = not isinstance(self.catalog, TableCatalog)
+        scope = workspace_key(self.catalog)
+        table_key = digest((scope, str(self.table.path.resolve()), self.name))[:24]
+        comma_fields = set(self.table.comma_decimal_fields)
+        comma_fields.update(self.table.comma_decimal_candidates.intersection(self.defaults.get("metrics", ())))
+        return dict(name=self.name, fields=self.table.schema, numeric_fields=self.table.numeric_fields,
+                    missing_cells=sorted(MISSING_CELLS),
+                    comma_decimal_fields=[field for field in self.table.fields if field in comma_fields],
+                    rows=rows, defaults=self.defaults, workspace=workspace,
+                    workspace_key=scope, table_key=table_key, table_revision=self.table_revision,
+                    source_file=str(self.table.path), config_file=str(self.catalog.config) if workspace else None,
+                    review_messages=self.catalog.warnings if not workspace else [])

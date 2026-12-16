@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Group QC · VoxelQC</title>
+  <link rel="stylesheet" href="/static/style.css">
+  <link rel="stylesheet" href="/static/group.css">
+</head>
+<body>
+  <div class="group-app">
+    <header class="group-header">
+      <div class="brand"><strong>VoxelQC</strong><span class="muted">Group QC</span></div>
+      <div class="header-actions">
+        <a id="workspace-link" href="/" hidden>Case workspace</a>
+        <button id="row-details-toggle" type="button" aria-controls="row-inspector" aria-expanded="false" hidden>Row details</button>
+      </div>
+    </header>
+    <main>
+      <div class="table-heading"><h1 id="table-name">Group QC</h1><span id="table-size" class="muted"></span></div>
+      <label id="table-choice" hidden>QC table <select id="table-select"></select></label>
+      <details id="table-source" hidden>
+        <summary>Data source</summary>
+        <dl class="metadata">
+          <div><dt>Table file</dt><dd id="table-path"></dd></div>
+          <div id="config-source" hidden><dt>Workspace configuration</dt><dd id="workspace-path"></dd></div>
+        </dl>
+      </details>
+      <p id="load-status" role="status">Loading table…</p>
+      <p id="bookmark-status" role="status" hidden></p>
+      <ul id="table-messages" hidden></ul>
+      <div id="explorer" hidden>
+        <details id="review-queue" class="chart-panel">
+          <summary>Build a review queue</summary>
+          <form id="queue-filter" class="queue-filter">
+            <label>Column<select id="queue-column" required></select></label>
+            <label>Match<select id="queue-match">
+              <option value="exact">Exact value</option>
+              <option value="range">Numeric range</option>
+              <option value="missing">Missing value</option>
+            </select></label>
+            <label id="queue-exact">Value<input id="queue-value" list="queue-values" aria-describedby="queue-whitespace"></label>
+            <small id="queue-whitespace" class="muted" hidden>\n and \r stand for line breaks. Use \\ for a backslash.</small>
+            <datalist id="queue-values"></datalist>
+            <label id="queue-lower" hidden>Minimum<input id="queue-min" inputmode="decimal"></label>
+            <label id="queue-upper" hidden>Maximum<input id="queue-max" inputmode="decimal"></label>
+            <div class="queue-actions">
+              <button type="submit">Apply filter</button>
+              <button id="queue-clear" type="button" disabled>Clear</button>
+            </div>
+          </form>
+          <p id="queue-summary" class="muted" role="status">Choose a column to select runs for review.</p>
+          <div class="queue-actions">
+            <button id="queue-open" type="button" disabled>Start review queue</button>
+            <button id="queue-export" type="button" disabled>Export queue CSV</button>
+            <span id="queue-message" class="muted" role="status"></span>
+          </div>
+        </details>
+        <div class="chart-panel">
+          <nav id="chart-modes" aria-label="Chart type">
+            <button type="button" data-mode="distribution">Distribution</button>
+            <button type="button" data-mode="scatter">Scatter</button>
+            <button type="button" data-mode="heatmap">Heatmap</button>
+            <button type="button" data-mode="pca">PCA</button>
+          </nav>
+          <div class="chart-controls">
+            <label id="x-control"><span id="x-label">Metric</span><select id="x-field"></select></label>
+            <label id="y-control" hidden>Y axis<select id="y-field"></select></label>
+            <details id="metric-control" hidden><summary>Metrics</summary><div id="metric-list"></div></details>
+            <label>Group by<select id="group-field"></select></label>
+          </div>
+          <div class="chart-heading">
+            <h2 id="chart-title"></h2>
+            <button type="button" id="print-report" disabled>Print report</button>
+          </div>
+          <p id="chart-status" role="status"></p>
+          <details id="metric-help" hidden><summary>Metric help</summary><dl id="metric-definitions"></dl></details>
+          <div id="heat-legend" role="img" aria-label="Relative to the column average. Blue is below average, the dark center is average, and warm shades are above average." hidden>
+            <span id="heat-color-band"></span>
+            <span>Below average</span><span class="heat-legend-average">Average</span><span>Above average</span>
+          </div>
+          <div id="chart-area">
+            <svg id="plot" tabindex="0" role="group" aria-label="Chart points" aria-describedby="plot-help"></svg>
+            <div id="heat-scroll" tabindex="0" role="region" aria-label="Heatmap" hidden>
+              <table id="heat-table"></table>
+            </div>
+            <div id="histogram-tooltip" aria-hidden="true" hidden></div>
+          </div>
+          <div id="chart-resizer" class="resize-handle resize-y" role="separator" tabindex="0" aria-orientation="horizontal"
+            aria-label="Resize chart" aria-controls="chart-area" title="Drag to resize the chart. Double-click to restore its default height." hidden></div>
+          <p id="histogram-readout" class="muted" hidden></p>
+          <div id="mobile-selection" hidden><span id="mobile-row"></span><button id="inspect-row" type="button">Inspect row</button></div>
+          <p id="plot-help" class="muted" hidden>Use the arrow keys to inspect points. Press Enter to open a row.</p>
+          <div id="point-announcement" class="sr-only" role="status"></div>
+          <div id="pages" hidden><button id="prev-page" type="button">Previous</button><span id="page-label"></span><button id="next-page" type="button">Next</button></div>
+          <div id="overlap" hidden>
+            <label>Rows at this point<select id="overlap-select"></select></label>
+            <button id="open-overlap" type="button">Open selected row</button>
+          </div>
+          <div id="legend"></div>
+          <details id="statistics" hidden><summary id="statistics-label"></summary><div id="statistics-body"></div></details>
+        </div>
+        <div id="row-inspector-resizer" class="resize-handle resize-x" role="separator" tabindex="0" aria-orientation="vertical"
+          aria-label="Resize row details" aria-controls="row-inspector" title="Drag to resize Row details. Double-click to restore its default width." hidden></div>
+        <aside id="row-inspector" class="row-panel" aria-labelledby="row-inspector-heading" hidden>
+          <h2 id="row-inspector-heading" tabindex="-1">Row details</h2>
+          <details id="row-search-tools">
+            <summary>Find a row</summary>
+            <label for="row-search">Search rows</label>
+            <input id="row-search" type="search" placeholder="ID, category or #row" autocomplete="off" aria-controls="row-select">
+            <label id="linked-filter" hidden><input id="linked-only" type="checkbox"> Only rows with a linked case</label>
+            <small id="row-matches" role="status"></small>
+          </details>
+          <label for="row-select">Table row</label>
+          <select id="row-select" aria-describedby="row-picker-range"></select>
+          <small id="row-picker-range" hidden></small>
+          <h3 id="row-title" tabindex="-1"></h3>
+          <p id="row-values"></p>
+          <a id="open-case" class="action-link" hidden>Open case</a>
+          <figure id="preview" hidden><img id="preview-image" alt="Selected row preview"><figcaption id="preview-error" hidden>Preview unavailable</figcaption></figure>
+          <p id="link-status" class="muted"></p>
+          <details id="row-details"><summary>Row metadata</summary><dl id="metadata-values"></dl></details>
+        </aside>
+      </div>
+    </main>
+  </div>
+  <article id="group-report" hidden></article>
+  <script type="module" src="/static/group.js"></script>
+</body>
+</html>

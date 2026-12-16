@@ -1,0 +1,169 @@
+# Workspace configuration
+
+Save a plain-text file with a `.yaml` or `.yml` extension. Use spaces for indentation and quote paths containing placeholders. Start with the MRI example in the README. The [development guide](development.md) shows how to generate a synthetic workspace with additional examples.
+
+## Dataset paths and case IDs
+
+Set `dataset.root` to an absolute path or a path relative to the YAML file. Its default is the YAML file's directory. `voxelqc workspace.yaml --root /path/to/scans` overrides the configured root. A relative `--root` is resolved from the directory where you run the command. Task file paths are relative to the dataset root. An MRI image can also use a bundled reference. Restart VoxelQC after changing the YAML or the dataset's files.
+
+Each key under `tasks` is a task name shown in the viewer. Path placeholders `{subject}`, `{session}`, and `{run}` capture identifiers from the matching file and folder names. For example, `"sub-{subject}/ses-{session}/anat.nii.gz"` captures subject `001` and session `01` from `sub-001/ses-01/anat.nii.gz`. With `"{subject}/{session}/anat.nii.gz"` the captures include `sub-` and `ses-`. Repeating a placeholder in the same pattern requires the same identifier in each position. A YAML list gives alternate paths for the same image. Each task discovers cases from its files, and matching two files to the same role and identifiers is an error.
+
+A subject-level image can serve multiple runs where the identifiers match. A fixed reference image can be shared across cases. Write the exact dataset-relative path, including ordinary filename characters such as brackets. Cases stay available when optional files are missing. Use **Config** in the viewer to check the active YAML and dataset root when a task has no matching assets.
+
+For BIDS filenames, give entities such as `echo` and `acq` their own literal path components. For example, use `"sub-{subject}_task-rest_run-{run}_echo-2_bold.nii.gz"` for the second echo. Use different named image entries for separate echoes you want to inspect in the same case. Keep ID spelling consistent between paths and tables. VoxelQC reports possible Unicode or letter-case mismatches and joins on the exact original strings. [BIDS entity definitions](https://bids-specification.readthedocs.io/en/stable/appendices/entities.html)
+
+### Inventory for large datasets
+
+Set `dataset.inventory` to a UTF-8 inventory file relative to the dataset root. List one dataset-relative path per line, including fixed references and figures. The workspace uses the same case patterns and metadata joins against this list, and opens images when selected. Regenerate it and restart after adding, removing, or renaming assets. If an inventoried file becomes unavailable, the viewer reports the error when opening it.
+
+## MRI and figures
+
+MRI tasks accept 3D and 4D NIfTI-1/2 (`.nii` or `.nii.gz`), including scalar maps with extra length-one dimensions. FreeSurfer scalar volumes (`.mgh` and `.mgz`) need scanner RAS geometry. A mask is a spatial volume. VoxelQC reads 4D runs one frame at a time and generates and caches mosaics from the configured images. Mosaics omit nonfinite values from slice activity and display ranges. Interactive readouts identify NaNs and infinities at their original coordinates.
+
+Define MRI inputs under `images`. Give each entry a stable ID, a display `name`, and either a `path` or a built-in `reference`. Use the IDs to select which image starts as the underlay and which ones start as overlays.
+
+Combined view requires matching coded coordinate spaces and voxel grids, with spatial units set to millimetres in each image header. Select **View separately** when spatial units are unset or the grids differ.
+
+```yaml
+tasks:
+  Anatomy:
+    images:
+      t1:
+        name: T1
+        path: "{subject}/anat.nii.gz"
+      mask:
+        name: Brain mask
+        path: "{subject}/mask.nii.gz"
+    default_underlay: t1
+    default_overlays: [mask]
+```
+
+When `default_underlay` is omitted, the first declared image starts as the underlay. Set `default_underlay: null` to start without a base. `default_overlays` lists the images checked at startup and defaults to an empty list. Later compatible overlays in YAML draw on top. A task whose images all use fixed paths opens directly without case navigation. Analysis maps and reference images are examples.
+
+To convert an older YAML task, move its former `underlay` path to `images.t1.path` and its former `overlay` path to `images.mask.path` in the example above. If the names describe different images, use IDs and display names that match those sources. Move any separate `mask` field into its own entry, and update timeline keys to refer to their image IDs. Set the starting selections with `default_underlay` and `default_overlays`. The Viewer can reassign the roles. An image entered as a mask is selected as a layer, with its own visibility controls.
+
+### Built-in MNI152 reference
+
+`voxelqc --demo` opens the bundled **ICBM MNI152 nonlinear 2009c asymmetric T1 at 2 mm** and its matching brain mask. It also includes a separate set of synthetic QC cases with linked Group QC. To use the reference in your own workspace, select it with `reference` in an image entry. This example opens a case-specific warped map with the built-in T1 as its starting underlay.
+
+```yaml
+tasks:
+  Registration review:
+    images:
+      template:
+        name: MNI152 2009c asymmetric, 2 mm
+        reference: mni152-2009c-asym-2mm
+      warped:
+        name: Warped image
+        path: "{subject}/warped.nii.gz"
+    default_underlay: template
+    default_overlays: [warped]
+```
+
+Use `mni152-2009c-asym-2mm-mask` to select the matching mask. References are installed with the wheel and resolve independently of `dataset.root` or `dataset.inventory`. Use the same template space as your registration pipeline. Differing grids open separately until they are compatible for stacking. [TemplateFlow source and license](https://www.templateflow.org/templates/MNI152NLin2009cAsym/)
+
+Use a `figures` task to open saved PNG, JPEG, or SVG images. Each entry has a `path` and optional `name`. Each figure can have its own case pattern. Use `scope: cohort` with fixed figure paths for dataset-level figures.
+
+```yaml
+tasks:
+  Motion plots:
+    figures:
+      - name: Estimated motion
+        path: "{subject}/{session}/{run}/motion.svg"
+  Cohort overview:
+    scope: cohort
+    figures:
+      - path: qc/cohort_summary.png
+```
+
+### View and rendering settings
+
+| Setting | Behavior |
+| --- | --- |
+| `default_mode` | `mosaic` (default) or `interactive`. An explicit Mosaic or Interactive choice follows the reviewer across MRI tasks for the current workspace session. |
+| `default_display` | `underlay`, `overlay`, `combined`, or `side_by_side`. Named layers also accept `grid` to start in **View separately**. VoxelQC can combine compatible pairs. Differing grids can be viewed separately. |
+| `n_slices`, `min_active_percent`, `min_active_voxels` | Automatic axial selection defaults to 10 requested slices, 1% minimum relative activity, and 10 minimum mask voxels. The overlay drives activity for a pair. A binary mask uses voxel counts. |
+| `sagittal_mm`, `coronal_mm`, `axial_mm` | Lists of manual positions in millimetres. Labels give the world coordinates of slice centres. An oblique Mosaic follows acquisition planes after canonical orientation. |
+| `underlay_cmap`, `overlay_cmap`, `overlay_alpha` | Default to gray, jet, and 0.5 opacity. Matplotlib colormaps and the renderer's `dark_to_bright_red` colormap are supported. |
+| `underlay_vmin`, `underlay_vmax`, `vmin`, `vmax` | Underlay and overlay contrast limits. Set both overlay limits together. |
+| `signed_overlay`, `signed_threshold`, `signed_max` | `signed_overlay: true` gives negative and positive values separate colors. The threshold hides magnitudes near zero and the optional maximum sets where colors reach full strength. Clear ordinary overlay limits for signed mode. |
+| `title`, `dpi` | Mosaic caption and render resolution. Default resolution is 300 DPI. |
+
+Live settings override task defaults. Use **Reset settings** to return to the configured values. Corrupt images and unreadable figures produce errors in the viewer. The renderer validates slice and image size limits before rendering.
+
+## Metadata and Group QC
+
+Workspace-level `metadata` applies across tasks. Put `metadata` inside a task to add a task-specific table. Set `file`, `subject_column`, and any `session_column` or `run_column` needed to identify the table's rows. CSV separates columns with commas. TSV separates them with tabs. Use the exact header spelling. The IDs join as text, including leading zeros. An unmatched or ambiguous key leaves metadata unattached. The optional `columns` list chooses which metrics initially appear in **QC information**. Other fields remain available for display and sorting.
+
+Under `group_qc`, name each table and set `case_task` to the task a linked point should open. The explorer uses that task's metadata, or the workspace metadata when the task has no table. A Group QC entry can also declare separate `metadata`. Its optional `plots` list selects starting metrics, and `group_by` sets the initial grouping column. Numeric metrics and range bounds use a decimal point, such as `0.25`. In categorical columns, text such as `NA` and `None` is a label that can be filtered like other values. Each plot takes a `column` and optional `name`, `unit`, and `description`. Units appear next to labels, and descriptions appear under **Metric help**.
+
+```yaml
+tasks:
+  Review BOLD:
+    images:
+      bold: {name: BOLD, path: "{subject}/bold.nii.gz"}
+    metadata:
+      file: qc/functional.csv
+      subject_column: participant_id
+      columns: [mean_tsnr, motion]
+
+group_qc:
+  Functional:
+    case_task: Review BOLD
+    plots:
+      - column: motion
+        name: Mean motion
+        unit: mm
+        description: Mean displacement across the run
+      - column: mean_tsnr
+        name: Mean temporal SNR
+```
+
+Give Group QC entries names distinct from task names. Case tasks sharing a source table and identifier columns share one automatic entry. Every table row can be explored. Clicking a point opens the corresponding scan when the identifiers uniquely match a row and a case in the target task.
+
+## Pipeline flags and manual ratings
+
+```yaml
+tasks:
+  Functional review:
+    images:
+      bold: {name: BOLD, path: "{subject}/{session}/{run}/bold.nii.gz"}
+    flag_list: qc/pipeline_flags.csv
+    flag_reasons: [Head motion]
+    ratings:
+      motion:
+        name: Head motion
+        choices: [{score: 0, label: None}, {score: 5, label: Mild}, {score: 10, label: Severe}]
+      coverage:
+        choices: [Complete, Partial]
+```
+
+The optional `flag_reasons` list supplies labels for manual Flag details. `flag_list` accepts a dataset-relative CSV or TSV of cases already identified by a person or pipeline. It requires a `subject` column. Add `session` or `run` to narrow a row to an exact visit or run. Optional `reason` and `note` fields appear under **Pipeline flagged**. A blank session or run leaves that identifier unrestricted. Restart VoxelQC after replacing the source list. Reviewer decisions and notes are saved separately. The export includes `pipeline_flagged` and the matching entries in `pipeline_flags`.
+
+```csv
+subject,session,run,reason,note
+001,visit-A,02,Head motion,Inspect the middle of this run
+002,,,Coverage,Check available runs
+```
+
+**Ratings** appears beside **Pass** and **Flag** only on tasks that define criteria. Use one scale format for each criterion. Choices can be text such as `[Complete, Partial]`, numbers such as `[5, 10]`, or score and label pairs. **Unscored** clears that criterion. Zero is a valid score. Ratings save to the current case independently of review status. Exports include `rating.<criterion>.score` and/or `rating.<criterion>.label`.
+
+## Per-volume QC timelines
+
+```yaml
+tasks:
+  Functional review:
+    images:
+      bold: {name: BOLD, path: "{subject}/{session}/{run}/bold.nii.gz"}
+    default_mode: interactive
+    timeline:
+      bold:
+        file: "{subject}/{session}/{run}/measurements.tsv"
+        frame_column: volume
+        frame_base: 0
+        traces:
+          - {column: displacement, name: Displacement, units: mm}
+          - {column: censored, name: Censored frames, kind: marker}
+```
+
+A timeline path must match the case identifiers. Use the named image ID under `timeline` for tasks with `images`. With `frame_column`, indices must be unique and within the series. The `frame_base` defaults to `1`. Without `frame_column`, supply one row per image frame in order. Blank, `NA`, `N/A`, `NaN`, and `null` appear as gaps. Markers appear for nonzero numbers or `true` values. Use `figures` to show an existing carpet plot. Group QC uses a separate table with one row per cohort observation.

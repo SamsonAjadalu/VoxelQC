@@ -1,0 +1,11 @@
+# Save this file beside the scans folder, or edit root to point to your images.
+dataset:
+  root: ./scans
+
+tasks:
+  Anatomy:
+    images:
+      t1: {name: T1, path: "{subject}/anat.nii.gz"}
+      mask: {name: Brain mask, path: "{subject}/mask.nii.gz"}
+    default_underlay: t1
+    default_overlays: [mask]

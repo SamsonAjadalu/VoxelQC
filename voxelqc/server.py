@@ -1,0 +1,754 @@
+import csv
+import io
+import json
+import sqlite3
+from collections import defaultdict
+from contextlib import closing
+from functools import lru_cache
+from pathlib import Path
+from urllib.parse import urlencode
+from xml.etree import ElementTree
+
+import nibabel
+import numpy as np
+from flask import Flask, Response, abort, jsonify, make_response, redirect, render_template, request, send_file, url_for
+from PIL import Image
+from werkzeug.exceptions import HTTPException
+
+from .catalog import Catalog, digest
+from .config import mosaic
+from .group_workspace import GroupExplorer, TableCatalog, group_table_choices, workspace_key, workspace_tables
+from .imaging import (Cache, geometry, header, named_geometry, series_frame, settings_for, validate_layer_settings,
+                      validate_payload, version)
+from .pipeline_flags import workspace_flags
+from .ratings import rating_export_columns, rating_export_values
+from .ratings import apply_rating_updates
+from .review_evidence import INTERACTIVE_GRID_PAGE_SIZE, validate_evidence
+from .state import create_review_versions, save_review_version
+from .timeline import load_timeline
+
+
+REVIEW_SELECT = """SELECT r.id,r.status,r.reason,r.notes,e.evidence,q.ratings FROM reviews r
+                   LEFT JOIN review_evidence e USING(dataset,id)
+                   LEFT JOIN review_ratings q USING(dataset,id) WHERE r.dataset=?"""
+REVIEW_NOTE_LIMIT = 12_000
+
+
+def source_stamp(path):
+    try:
+        return version(path)
+    except OSError:
+        return (str(path), None)
+
+
+def required_review_role(task, paths):
+    if task["kind"] == "figure":
+        figures = task.get("paths", paths)
+        return min(figures, key=lambda role: int(role.partition("_")[2]), default=None)
+    if task.get("images"):
+        options = task["options"]
+        return (options.get("default_underlay") or
+                next(iter(options.get("default_overlays", [])), task["images"][0]["id"]))
+    return "output" if "underlay" not in paths and "output" in paths else "underlay"
+
+
+def review_coverage(task):
+    roles = set()
+    found = 0
+    for item in task["cases"]:
+        role = required_review_role(task, item["assets"])
+        if role is not None:
+            roles.add(role)
+            found += role in item["assets"]
+    if not roles and (role := required_review_role(task, task.get("paths", {}))) is not None:
+        roles.add(role)
+    return {"required_roles": sorted(roles), "discovered": found}
+
+
+def review_source(task, paths):
+    target = required_review_role(task, paths)
+    return digest((target, sorted((role, source_stamp(path)) for role, path in paths.items())))
+
+
+@lru_cache(maxsize=64)
+def check_review_image(stamp):
+    path = Path(stamp[0])
+    if path.suffix.lower() == ".svg":
+        try:
+            if ElementTree.parse(path).getroot().tag.split("}")[-1] != "svg":
+                raise ValueError("Invalid SVG image")
+        except ElementTree.ParseError as exc:
+            raise ValueError("Invalid SVG image") from exc
+    else:
+        with Image.open(path) as image:
+            image.verify()
+        with Image.open(path) as image:
+            image.load()
+
+
+@lru_cache(maxsize=64)
+def check_review_volume(stamp, frame):
+    path = Path(stamp[0])
+    info = header(stamp, allow_series=True)
+    validate_payload(stamp)
+    if not 1 <= frame <= info["frames"]:
+        raise ValueError("The reviewed frame is outside the image series")
+    proxy = mosaic.load_volume(path).dataobj
+    if proxy.dtype.kind != "f" and (proxy.slope, proxy.inter) == (1, 0):
+        return
+    data = proxy if info["frames"] == 1 else series_frame(path, frame - 1).dataobj
+    with np.errstate(over="ignore", invalid="ignore"):
+        values = np.asarray(data, dtype=np.result_type(data.dtype, np.float32))
+    if not np.isfinite(values).any():
+        raise ValueError("The required review image contains no finite voxels at this frame")
+
+
+def review_record(status="Unreviewed", reason="", notes="", evidence=None, ratings=None):
+    result = dict(status=status, reason=reason, notes=notes)
+    if evidence is not None:
+        result["evidence"] = json.loads(evidence)
+    if ratings is not None:
+        result["ratings"] = json.loads(ratings)
+    return result
+
+
+def migrate_table_reviews(con, catalog):
+    """Move only attributable legacy reviews. Keep held records for recovery."""
+    con.execute("BEGIN IMMEDIATE")
+    con.execute("""CREATE TABLE IF NOT EXISTS held_table_reviews
+                (dataset TEXT, id TEXT, status TEXT, reason TEXT, notes TEXT)""")
+    namespace = catalog.namespace
+    con.execute("""CREATE TABLE IF NOT EXISTS table_review_collisions
+                (dataset TEXT, kind TEXT, key TEXT, PRIMARY KEY(dataset,kind,key))""")
+    con.executemany("INSERT OR IGNORE INTO table_review_collisions VALUES(?,?,?)",
+                    ((namespace, "observation", key) for key in catalog.colliding_anchors))
+    retired = {row[0] for row in con.execute(
+        "SELECT key FROM table_review_collisions WHERE dataset=? AND kind='observation'", (namespace,))}
+    catalog.retire_colliding_anchors(retired)
+    con.executemany("INSERT OR IGNORE INTO table_review_collisions VALUES(?,?,?)",
+                    ((namespace, "case", key) for key in catalog.ambiguous_review_ids))
+    retired_cases = {row[0] for row in con.execute(
+        "SELECT key FROM table_review_collisions WHERE dataset=? AND kind='case'", (namespace,))}
+    con.execute("""CREATE TABLE IF NOT EXISTS table_review_sources
+                (dataset TEXT PRIMARY KEY, revision TEXT, generation INTEGER)""")
+    con.execute("""INSERT INTO table_review_sources VALUES(?,?,1)
+                ON CONFLICT(dataset) DO UPDATE SET revision=excluded.revision, generation=generation+1
+                WHERE revision != excluded.revision""", (namespace, catalog.review_revision))
+    catalog.review_generation, = con.execute(
+        "SELECT generation FROM table_review_sources WHERE dataset=?", (namespace,)).fetchone()
+    records = {row[0]: row[1:] for row in con.execute(
+        REVIEW_SELECT, (namespace,))}
+    held = {row[0] for row in con.execute(
+        "SELECT id FROM held_table_reviews WHERE dataset=?", (namespace,))}
+    withheld = retired_cases & records.keys()
+    candidates = defaultdict(list)
+    for old, current in catalog.legacy_aliases.items():
+        if old in records and old not in held and old not in withheld:
+            candidates[current].append(old)
+
+    for current, aliases in candidates.items():
+        decisions = {records[old] for old in aliases}
+        if current in records:
+            decisions.add(records[current])
+        if len(decisions) != 1:
+            withheld.update(aliases)
+            continue
+        if current not in records:
+            first = aliases.pop()
+            con.execute("UPDATE reviews SET id=? WHERE dataset=? AND id=?", (current, namespace, first))
+            con.execute("UPDATE review_evidence SET id=? WHERE dataset=? AND id=?", (current, namespace, first))
+            records[current] = records.pop(first)
+        for old in aliases:
+            con.execute("DELETE FROM reviews WHERE dataset=? AND id=?", (namespace, old))
+            con.execute("DELETE FROM review_evidence WHERE dataset=? AND id=?", (namespace, old))
+            records.pop(old)
+
+    for old in withheld:
+        con.execute("INSERT INTO held_table_reviews VALUES(?,?,?,?,?)", (namespace, old, *records.pop(old)[:3]))
+        con.execute("""INSERT OR REPLACE INTO held_review_evidence SELECT * FROM review_evidence
+                       WHERE dataset=? AND id=?""", (namespace, old))
+        con.execute("DELETE FROM review_evidence WHERE dataset=? AND id=?", (namespace, old))
+        con.execute("DELETE FROM reviews WHERE dataset=? AND id=?", (namespace, old))
+    for old in held | retired_cases | withheld:
+        catalog.legacy_aliases.pop(old, None)
+    held_count, = con.execute("SELECT COUNT(*) FROM held_table_reviews WHERE dataset=?", (namespace,)).fetchone()
+    versioned = {row[0] for row in con.execute("SELECT DISTINCT id FROM review_versions WHERE dataset=?", (namespace,))}
+    unmatched = len((records.keys() | versioned) - catalog.cases.keys()) + held_count
+    if unmatched:
+        catalog.warnings.append(
+            f"{unmatched} saved table review(s) could not be matched to a current case. "
+            "The review database retains them. Check that the original observations still exist."
+        )
+
+
+def create_app(config, root, state, cache_dir, *, progress=None):
+    config_stamp = source_stamp(Path(config).resolve())
+    standalone = Path(config).suffix.lower() in {".csv", ".tsv"}
+    catalog = TableCatalog(config, root) if standalone else Catalog(config, root, progress=progress)
+    pipeline_flags, has_flag_lists = workspace_flags(catalog)
+    sources = workspace_tables(catalog)
+    table_choices, table_aliases = group_table_choices(catalog, sources)
+    scope = workspace_key(catalog)
+    table_paths = {name: catalog.root / spec["file"] for name, spec in sources.items()}
+    if standalone:
+        table_paths[None] = catalog.config
+    table_stamps = {name: source_stamp(path) for name, path in table_paths.items()}
+    explorer = lru_cache(maxsize=4)(lambda name: GroupExplorer(catalog, name))
+    inventory = getattr(catalog, "inventory", None)
+    inventory_stamp = source_stamp(inventory.path) if inventory is not None else None
+    cache = Cache(Path(cache_dir).resolve())
+    state = Path(state)
+    state.mkdir(parents=True, exist_ok=True)
+    db = state / "reviews.sqlite"
+    with closing(sqlite3.connect(db)) as con:
+        con.execute("""CREATE TABLE IF NOT EXISTS reviews
+                    (dataset TEXT, id TEXT, status TEXT, reason TEXT, notes TEXT,
+                     PRIMARY KEY(dataset,id))""")
+        for table in ("review_evidence", "held_review_evidence"):
+            con.execute(f"""CREATE TABLE IF NOT EXISTS {table}
+                         (dataset TEXT, id TEXT, evidence TEXT NOT NULL, PRIMARY KEY(dataset,id))""")
+        con.execute("""CREATE TABLE IF NOT EXISTS review_ratings
+                    (dataset TEXT, id TEXT, ratings TEXT NOT NULL, PRIMARY KEY(dataset,id))""")
+        create_review_versions(con)
+        if standalone:
+            migrate_table_reviews(con, catalog)
+        else:
+            con.execute("BEGIN IMMEDIATE")
+            if source_stamp(catalog.config) != config_stamp:
+                raise ValueError("The workspace file changed during discovery. Restart VoxelQC.")
+            con.execute("""CREATE TABLE IF NOT EXISTS workspace_review_sources
+                        (workspace TEXT PRIMARY KEY, revision TEXT, generation INTEGER)""")
+            manifest_revision = digest(sorted((id, sorted(item["assets"].items()))
+                                               for id, (task, item) in catalog.cases.items() if task["scope"] == "case"))
+            con.execute("""INSERT INTO workspace_review_sources VALUES(?,?,1)
+                        ON CONFLICT(workspace) DO UPDATE SET revision=excluded.revision, generation=generation+1
+                        WHERE revision != excluded.revision""", (scope, manifest_revision))
+            generation, = con.execute("SELECT generation FROM workspace_review_sources WHERE workspace=?", (scope,)).fetchone()
+        con.commit()
+    app = Flask(__name__)
+    app.config.update(TRUSTED_HOSTS=["127.0.0.1", "localhost", "[::1]"], MAX_CONTENT_LENGTH=65536)
+    app.extensions.update(catalog=catalog, render_cache=cache)
+
+    def assert_current_source():
+        if (not standalone and (source_stamp(catalog.config) != config_stamp or
+                (inventory is not None and source_stamp(inventory.path) != inventory_stamp))):
+            abort(409, "The workspace file or inventory changed. Restart VoxelQC to review the current inputs.")
+
+    def current_queue(task_name, revision):
+        if (task_name not in table_stamps or source_stamp(table_paths[task_name]) != table_stamps[task_name]
+                or revision != explorer(task_name).table_revision):
+            return False
+        return True
+
+    def assert_current_table(con):
+        if standalone:
+            result = con.execute("SELECT generation FROM table_review_sources WHERE dataset=?",
+                                 (catalog.namespace,)).fetchone()
+            if result != (catalog.review_generation,):
+                abort(409, "The table's review cases have changed in another running viewer. Reopen this workspace.")
+        else:
+            result = con.execute("SELECT generation FROM workspace_review_sources WHERE workspace=?", (scope,)).fetchone()
+            if result != (generation,):
+                abort(409, "The review cases changed in another running viewer. Restart this workspace.")
+
+    def reviews(require_current=False):
+        with closing(sqlite3.connect(db)) as con:
+            if require_current:
+                assert_current_source()
+                con.execute("BEGIN")
+                assert_current_table(con)
+            records = con.execute("SELECT id,revision,record FROM review_versions WHERE dataset=?",
+                                  (catalog.namespace,))
+            by_case = {}
+            output = {}
+            for id, revision, record in records:
+                if id not in catalog.cases:
+                    continue
+                if id not in by_case:
+                    by_case[id] = review_source(*case(id))
+                if by_case[id] == revision:
+                    output[id] = json.loads(record)
+            return output
+
+    def case(id):
+        if id not in catalog.cases:
+            abort(404)
+        task, item = catalog.cases[id]
+        return task, {role: catalog.assets[a] for role, a in item["assets"].items()}
+
+    @app.errorhandler(Exception)
+    def error(exc):
+        if isinstance(exc, HTTPException):
+            return jsonify(error=exc.description), exc.code
+        if isinstance(exc, (ValueError, OSError, EOFError, nibabel.filebasedimages.ImageFileError)):
+            return jsonify(error=str(exc)), 422
+        app.logger.exception("Workspace error")
+        return jsonify(error="Unexpected workspace error"), 500
+
+    @app.before_request
+    def verify_workspace():
+        if not request.path.startswith("/api/"):
+            return
+        supplied = request.headers.get("X-VoxelQC-Workspace", request.args.get("workspace_key"))
+        if supplied is not None:
+            if supplied != scope:
+                abort(409, "This tab belongs to a different workspace. Reopen the current workspace.")
+            return
+        bootstrap = (request.path in {"/api/workspace", "/api/group/table"} and
+                     request.headers.get("X-VoxelQC-Bootstrap") == "1")
+        browser_tab = (request.headers.get("Sec-Fetch-Site") == "same-origin" or
+                       (request.referrer or "").startswith(request.host_url))
+        if browser_tab and not bootstrap and not request.path.startswith("/api/palette/"):
+            abort(409, "This tab needs to be refreshed. Reopen the current workspace.")
+
+    @app.after_request
+    def headers(resp):
+        resp.headers["X-Content-Type-Options"] = "nosniff"
+        resp.headers["Cross-Origin-Resource-Policy"] = "same-origin"
+        resp.headers["Cache-Control"] = "private, no-cache"
+        resp.headers["Content-Security-Policy"] = ("sandbox; default-src 'none'" if resp.mimetype == "image/svg+xml"
+            else "default-src 'self'; img-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; "
+                 "connect-src 'self' blob: data:; worker-src 'self' blob:; object-src 'none'; frame-ancestors 'none'")
+        return resp
+
+    def unavailable_case(message):
+        accepts = request.accept_mimetypes.best_match(["application/json", "text/html"])
+        body = render_template("case-unavailable.html", message=message) if accepts == "text/html" else jsonify(error=message)
+        response = make_response(body, 404)
+        response.vary.add("Accept")
+        return response
+
+    @app.get("/")
+    def index():
+        if standalone and "case" not in request.args:
+            return app.send_static_file("group.html")
+        case_id = request.args.get("case")
+        if case_id is not None and request.args.get("workspace_key", scope) != scope:
+            return unavailable_case("This case bookmark belongs to a different workspace")
+        if case_id is not None and case_id not in catalog.cases:
+            replacement = catalog.legacy_aliases.get(case_id) if standalone else None
+            if replacement is None:
+                return unavailable_case("This case is unavailable in the current workspace")
+            query = request.args.copy()
+            query["case"] = replacement
+            return redirect(url_for("index") + "?" + urlencode(list(query.items(multi=True))))
+        revision = request.args.get("queue_revision")
+        if case_id is not None and "review_queue" in request.args and revision is not None:
+            queue_task = request.args.get("queue_task")
+            if not current_queue(queue_task or None, revision):
+                return unavailable_case("The data table changed. Reopen Group QC to build a new review queue.")
+        return app.send_static_file("index.html")
+
+    @app.get("/group")
+    def group():
+        if not standalone and not request.args.get("task"):
+            # A bookmark to /group opens the first explicitly configured cohort.
+            # A workspace with case metadata alone can still explore that table.
+            name = next((n for n in sources if catalog.tasks[n]["kind"] == "group"), next(iter(sources), None))
+            if name is None:
+                return redirect(url_for("index"))
+            query = request.args.copy()
+            query["task"] = name
+            return redirect(url_for("group") + "?" + urlencode(list(query.items(multi=True))))
+        return app.send_static_file("group.html")
+
+    def selected_table():
+        name = request.args.get("task")
+        if standalone and not name:
+            return explorer(None)
+        if name not in sources:
+            abort(404, "Choose a task with a metadata table")
+        return explorer(name)
+
+    @app.get("/api/group/table")
+    def group_table():
+        table = selected_table().payload
+        return jsonify(**table, table_choices=table_choices,
+                       active_table=table_aliases.get(table["name"], table["name"]))
+
+    @app.get("/api/group/pca")
+    def group_pca():
+        source = selected_table()
+        revision = request.args.get("table_revision")
+        if revision is not None and revision != source.table_revision:
+            abort(409, "The data table changed. Reload Group QC before running PCA.")
+        try:
+            return jsonify(source.table.pca(request.args.getlist("column")))
+        except ValueError as exc:
+            abort(400, str(exc))
+
+    @app.get("/api/group/queue")
+    def group_queue():
+        source = selected_table()
+        if (request.args.get("table_key") != source.payload["table_key"] or
+                not current_queue(request.args.get("task") or None, request.args.get("table_revision"))):
+            abort(409, "The data table changed. Reload Group QC before using the queue.")
+        if request.args.get("reviews") == "1":
+            return jsonify(reviews=reviews(require_current=True))
+        return jsonify({})
+
+    @app.get("/api/workspace")
+    def workspace():
+        assert_current_source()
+        coverage = {name: review_coverage(task) for name, task in catalog.tasks.items() if task["scope"] == "case"}
+        return jsonify(**catalog.manifest(), group_tables=list(sources), group_table_for_task=table_aliases,
+                       review_coverage=coverage,
+                       pipeline_flags=pipeline_flags, interactive_grid_page_size=INTERACTIVE_GRID_PAGE_SIZE,
+                       workspace_key=scope, standalone_table=standalone, reviews=reviews(), review_note_limit=REVIEW_NOTE_LIMIT,
+                       config_file=str(catalog.config),
+                       dataset_root=str(catalog.root), colormaps=list(mosaic.matplotlib.colormaps))
+
+    @app.get("/api/geometry/<id>")
+    def geom(id):
+        task, paths = case(id)
+        result = named_geometry(paths) if task.get("images") else geometry(paths)
+        if request.args.get("timeline_revisions") == "1":
+            revisions = {}
+            for role, spec in task.get("timelines", {}).items():
+                if role not in result["headers"]:
+                    continue
+                try:
+                    source = catalog.timeline_source(task, catalog.cases[id][1], role)
+                    if source is not None:
+                        revisions[role] = digest((version(source), spec))
+                except (OSError, ValueError):
+                    # A missing or ambiguous trace counts as changed when reopening.
+                    continue
+            result["timeline_revisions"] = revisions
+        return jsonify(result)
+
+    @app.get("/api/timeline/<id>/<role>")
+    def timeline(id, role):
+        task, paths = case(id)
+        spec = task.get("timelines", {}).get(role)
+        if not spec or role not in paths:
+            abort(404, "No timeline is configured for this image")
+        source = catalog.timeline_source(task, catalog.cases[id][1], role)
+        if source is None:
+            detail = "Timeline file is missing for this exact case"
+            if catalog.inventory is not None:
+                detail += ". If you have added it, update the file inventory and restart VoxelQC."
+            abort(404, detail)
+        stamp = version(source)
+        image = header(version(paths[role]), allow_series=True)
+        data = load_timeline(source, spec, image)
+        if stamp != version(source):
+            abort(409, "Timeline changed while reading it. Try again.")
+        return jsonify(**data, revision=digest((stamp, spec)))
+
+    @app.get("/api/assets/<asset>/<name>")
+    def asset_file(asset, name):
+        path = catalog.assets.get(asset)
+        if not path:
+            abort(404)
+        stamp = version(path)
+        if path.name.lower().endswith((".nii", ".nii.gz")):
+            validate_payload(stamp)
+        return send_file(path, conditional=True, etag=digest(stamp),
+                         last_modified=max(stamp[2], stamp[3]) / 1e9,
+                         mimetype="application/octet-stream" if str(path).endswith((".nii.gz", ".nii")) else None)
+
+    @app.get("/api/volume/<id>/masked.nii.gz")
+    def masked(id):
+        paths = case(id)[1]
+        if "overlay" not in paths or "mask" not in paths:
+            abort(404)
+        return send_file(cache.masked_volume(paths["overlay"], paths["mask"]), mimetype="application/octet-stream")
+
+    @app.get("/api/volume/<id>/<role>.nii.gz")
+    def nifti_volume(id, role):
+        _, paths = case(id)
+        if role not in {"underlay", "overlay", "mask"} or role not in paths or not header(version(paths[role]))["interactive_nifti"]:
+            abort(404)
+        return send_file(cache.nifti_volume(paths[role]), mimetype="application/octet-stream")
+
+    @app.get("/api/volume/<id>/<role>/frame/<int:index>.nii")
+    def volume_frame(id, role, index):
+        _, paths = case(id)
+        layer = "overlay" if role == "masked" else role
+        if layer not in {"underlay", "overlay"} or layer not in paths or (role == "masked" and "mask" not in paths):
+            abort(404)
+        frame = series_frame(paths[layer], index, mask=paths["mask"] if role == "masked" else None,
+                             interactive=True)
+        return Response(frame.to_bytes(), mimetype="application/octet-stream")
+
+    @app.get("/api/volume/<id>/<role>/voxel/<int:x>/<int:y>/<int:z>")
+    def voxel_trace(id, role, x, y, z):
+        _, paths = case(id)
+        layer = "overlay" if role == "masked" else role
+        if layer not in {"underlay", "overlay"} or layer not in paths or (role == "masked" and "mask" not in paths):
+            abort(404)
+        return jsonify(cache.voxel_trace(paths[layer], (x, y, z), paths["mask"] if role == "masked" else None))
+
+    def named_image(id, layer):
+        task, paths = case(id)
+        if not task.get("images") or layer not in paths:
+            abort(404)
+        return paths[layer]
+
+    @app.get("/api/volume/<id>/image/<layer>.nii.gz")
+    def named_nifti_volume(id, layer):
+        path = named_image(id, layer)
+        if not header(version(path))["interactive_nifti"]:
+            abort(404)
+        return send_file(cache.nifti_volume(path), mimetype="application/octet-stream")
+
+    @app.get("/api/volume/<id>/image/<layer>/frame/<int:index>.nii")
+    def named_volume_frame(id, layer, index):
+        frame = series_frame(named_image(id, layer), index, interactive=True)
+        return Response(frame.to_bytes(), mimetype="application/octet-stream")
+
+    @app.get("/api/volume/<id>/image/<layer>/voxel/<int:x>/<int:y>/<int:z>")
+    def named_voxel_trace(id, layer, x, y, z):
+        return jsonify(cache.voxel_trace(named_image(id, layer), (x, y, z)))
+
+    @app.get("/api/palette/<name>")
+    def palette(name):
+        mosaic.validate_colormap(name, "palette")
+        rgb = mosaic.matplotlib.colormaps[name](np.linspace(0, 1, 256), bytes=True)
+        return jsonify(**{k: rgb[:, i].tolist() for i, k in enumerate("RGBA")}, I=list(range(256)))
+
+    @app.post("/api/settings/<id>")
+    def validate_settings(id):
+        task, _ = case(id)
+        changes = request.get_json()
+        if task["kind"] != "mri" or not isinstance(changes, dict):
+            abort(400)
+        if task.get("images") and set(changes) == {"settings", "layers"}:
+            if not isinstance(changes["settings"], dict):
+                abort(400)
+            return jsonify(settings=settings_for(task, changes["settings"]),
+                           layers=validate_layer_settings(task, changes["layers"]))
+        return jsonify(settings_for(task, changes))
+
+    @app.get("/api/mosaic/<id>/<mode>.png")
+    def mosaic_image(id, mode):
+        task, paths = case(id)
+        changes = json.loads(request.args.get("settings", "{}"))
+        if not isinstance(changes, dict) or task["kind"] != "mri":
+            abort(400)
+        columns = request.args.get("columns", type=int)
+        if "columns" in request.args and (columns is None or not 2 <= columns <= 10):
+            abort(400, "Mosaic columns must be an integer from 2 to 10")
+        if task.get("images"):
+            layers = json.loads(request.args.get("layers", "[]"))
+            frames = json.loads(request.args.get("frames", "{}"))
+            layer_settings = json.loads(request.args.get("layer_settings", "{}"))
+            reference = request.args.get("reference")
+            if (mode not in {"underlay", "overlay", "combined"} or not isinstance(layers, list) or
+                    not layers or (mode == "combined") != (len(layers) > 1) or
+                    not all(isinstance(layer, str) and layer in paths for layer in layers)):
+                abort(400, "Choose the images for this Mosaic view")
+            ordered_ids = [image["id"] for image in task["images"] if image["id"] in layers[1:]]
+            if layers[1:] != ordered_ids or layers[0] in ordered_ids:
+                abort(400, "Overlay IDs must be unique and follow the task's image order")
+            if not isinstance(frames, dict) or not all(
+                    type(frame) is int and frame > 0 and (key in layers or key == reference)
+                    for key, frame in frames.items()):
+                abort(400, "Mosaic frame numbers must be positive integers for the displayed images")
+            path, result = cache.named_mosaic(paths, task, layers[0], layers[1:], changes, layer_settings,
+                                              columns=columns, frames=frames, paired_reference=reference,
+                                              overlay_pane=mode == "overlay" or request.args.get("base_overlay") == "1")
+        else:
+            frames = {}
+            for role in ("underlay", "overlay"):
+                param = role + "_frame"
+                if param in request.args:
+                    frame = request.args.get(param, type=int)
+                    if frame is None or frame < 1:
+                        abort(400, "Mosaic frame numbers must be positive integers")
+                    frames[role] = frame
+            path, result = cache.mosaic(paths, task, mode, changes, request.args.get("mask", "1") == "1",
+                                        catalog.config, paired=request.args.get("pair") == "1", columns=columns,
+                                        frames=frames, allow_prepared=request.args.get("prepared", "1") != "0")
+        stamp = version(path)
+        # A replacement PNG can have the same length and mtime as the old one.
+        # A date alone also cannot resolve edits within the same HTTP second.
+        resp = send_file(path, mimetype="image/png", etag=digest(stamp),
+                         last_modified=max(stamp[2], stamp[3]) / 1e9,
+                         conditional=bool(request.if_none_match))
+        resp.headers["X-VoxelQC-Cache"] = result
+        return resp
+
+    def versioned_review(con, id, revision):
+        stored = con.execute("SELECT record FROM review_versions WHERE dataset=? AND id=? AND revision=?",
+                             (catalog.namespace, id, revision)).fetchone()
+        return json.loads(stored[0]) if stored else None
+
+    @app.get("/api/review/<id>/context")
+    def review_context(id):
+        assert_current_source()
+        task, paths = case(id)
+        if task["scope"] != "case":
+            abort(400)
+        revision = review_source(task, paths)
+        with closing(sqlite3.connect(db)) as con:
+            con.execute("BEGIN")
+            assert_current_table(con)
+            current = versioned_review(con, id, revision)
+            previous = con.execute("""SELECT EXISTS(SELECT 1 FROM review_versions
+                                   WHERE dataset=? AND id=? AND revision!=?) OR EXISTS(
+                                   SELECT 1 FROM reviews WHERE dataset=? AND id=?)""",
+                                   (catalog.namespace, id, revision, catalog.namespace, id)).fetchone()[0]
+        return jsonify(revision=revision, required_role=required_review_role(task, paths),
+                       record=current, previous=bool(previous))
+
+    @app.get("/api/review-history.csv")
+    def review_history():
+        assert_current_source()
+        out = io.StringIO(newline="")
+        writer = csv.writer(out)
+        writer.writerow(["case_id", "task", "subject", "session", "run", "input_revision", "status", "reason", "notes",
+                         "evidence", "ratings"])
+
+        def add(id, revision, status, reason, notes, evidence, ratings):
+            task, item = catalog.cases.get(id, ({}, {}))
+            writer.writerow([id, task.get("name", ""), *item.get("key", ("", "", "")), revision, status, reason, notes,
+                             evidence or "", ratings or ""])
+
+        with closing(sqlite3.connect(db)) as con:
+            con.execute("BEGIN")
+            assert_current_table(con)
+            for row in con.execute(REVIEW_SELECT, (catalog.namespace,)):
+                add(row[0], "Unknown", *row[1:])
+            if standalone:
+                for id, status, reason, notes, evidence in con.execute("""
+                        SELECT h.id,h.status,h.reason,h.notes,e.evidence FROM held_table_reviews h
+                        LEFT JOIN held_review_evidence e USING(dataset,id) WHERE h.dataset=?""", (catalog.namespace,)):
+                    add(id, "Unknown", status, reason, notes, evidence, None)
+            for id, revision, raw in con.execute("SELECT id,revision,record FROM review_versions WHERE dataset=?",
+                                                (catalog.namespace,)):
+                if id in catalog.cases and revision == review_source(*case(id)):
+                    continue
+                record = json.loads(raw)
+                add(id, revision, record["status"], record["reason"], record["notes"],
+                    json.dumps(record["evidence"]) if "evidence" in record else "",
+                    json.dumps(record["ratings"]) if "ratings" in record else "")
+        return Response(out.getvalue(), mimetype="text/csv", headers={
+            "Content-Disposition": "attachment; filename=voxelqc_review_history.csv"})
+
+    @app.put("/api/review/<id>")
+    def review(id):
+        task, paths = case(id)
+        # Conditional writes include both the previous and proposed review.
+        request.max_content_length = 2 * app.config["MAX_CONTENT_LENGTH"] + 1024
+        row = request.get_json()
+        if task["scope"] != "case" or not isinstance(row, dict):
+            abort(400)
+        writes_review = "status" in row
+        writes_ratings = "ratings" in row
+        if writes_review:
+            if row["status"] not in ("Passed", "Flagged", "Unreviewed"):
+                abort(400)
+        elif not writes_ratings or {"reason", "notes", "evidence"} & row.keys():
+            abort(400)
+        expected = row.get("expected", {})
+        if "expected" in row and (not isinstance(expected, dict)
+                                  or not isinstance(expected.get("ratings", {}), dict)):
+            abort(400)
+        details = {key: row[key] for key in ("reason", "notes") if key in row}
+        for key, value in details.items():
+            if not isinstance(value, str):
+                abort(400, "Review reason and notes must be text.")
+            if len(value) > REVIEW_NOTE_LIMIT:
+                abort(400, f"Shorten the review {key} to {REVIEW_NOTE_LIMIT:,} characters or fewer.")
+        if row.get("evidence") is not None:
+            details["evidence"] = row["evidence"]
+        with closing(sqlite3.connect(db, timeout=10)) as con, con:
+            # Status-only writes retain the latest flag details under the same lock.
+            con.execute("BEGIN IMMEDIATE")
+            assert_current_source()
+            assert_current_table(con)
+            revision = review_source(task, paths)
+            supplied_revision = row.get("review_revision")
+            browser = (request.headers.get("Sec-Fetch-Site") == "same-origin" or
+                       (request.referrer or "").startswith(request.host_url))
+            binds_decision = row.get("status") == "Passed" or writes_ratings
+            if (browser or binds_decision or supplied_revision is not None) and supplied_revision != revision:
+                abort(409, "The review inputs changed. Reopen the case to review the current images.")
+            if "queue_revision" in row and not current_queue(row.get("queue_task") or None, row["queue_revision"]):
+                abort(409, "The data table changed. Reopen Group QC or leave the queue before saving.")
+            current = versioned_review(con, id, revision) or review_record()
+            status = row["status"] if writes_review else current["status"]
+            desired = {**current, **details, "status": status}
+            if "evidence" in row and row["evidence"] is None:
+                desired.pop("evidence", None)
+            previous_ratings = current.get("ratings", {})
+            ratings = previous_ratings
+            if writes_ratings:
+                ratings = apply_rating_updates(task["options"].get("ratings", []), previous_ratings, row["ratings"])
+                if ratings:
+                    desired["ratings"] = ratings
+                else:
+                    desired.pop("ratings", None)
+            if "expected" in row:
+                # Decision changes and individual rating edits can merge independently.
+                details_only = current["status"] == status == "Flagged" and "evidence" not in row and details.keys() >= {"reason", "notes"}
+
+                def review_fields(record):
+                    return {key: value for key, value in record.items()
+                            if key != "ratings" and (key != "evidence" or not details_only)}
+
+                review_conflict = writes_review and review_fields(current) not in (
+                    review_fields(expected), review_fields(desired))
+                expected_ratings = expected.get("ratings", {})
+                rating_conflict = writes_ratings and any(
+                    previous_ratings.get(key) not in (expected_ratings.get(key), ratings.get(key))
+                    for key in row["ratings"])
+                if review_conflict or rating_conflict:
+                    return jsonify(error="This review has changed since you opened it.", current=current), 409
+            requires_image = (writes_review and status == "Passed" or
+                              writes_ratings and any(ratings.get(key) is not None for key in row["ratings"]))
+            if requires_image:
+                target = paths.get(required_review_role(task, paths))
+                if target is None:
+                    abort(422, "The required review image is missing. Flag the case to report the problem.")
+                try:
+                    if task["kind"] == "figure" or target.suffix.lower() == ".png":
+                        check_review_image(version(target))
+                    else:
+                        frame = row.get("review_frame", 1)
+                        if type(frame) is not int:
+                            abort(400, "The reviewed frame must be an integer.")
+                        check_review_volume(version(target), frame)
+                except (ValueError, OSError, EOFError, nibabel.filebasedimages.ImageFileError) as exc:
+                    abort(422, f"The required review image cannot be loaded. {exc}")
+            evidence = desired.get("evidence")
+            if evidence is not None and evidence != current.get("evidence"):
+                if status != "Flagged":
+                    abort(400, "Only a flag can save a new view")
+                validate_evidence(evidence, task, paths)
+            if revision != review_source(task, paths):
+                abort(409, "The review inputs changed during the save. Reopen the current case.")
+            assert_current_source()
+            save_review_version(con, catalog.namespace, id, revision, desired)
+        return jsonify(desired)
+
+    @app.get("/api/export.csv")
+    def export():
+        records = reviews(require_current=True)
+        out = io.StringIO(newline="")
+        writer = csv.writer(out)
+        header = ["dataset", "task", "subject", "session", "run", "status", "reason", "notes"]
+        if standalone:
+            header.extend(["source_table", "table_row", "case_id"])
+        pipeline_columns = ["pipeline_flagged", "pipeline_flags"] if has_flag_lists else []
+        rating_columns = rating_export_columns(catalog.tasks.values(), records.values())
+        writer.writerow([*header, "evidence", *pipeline_columns, *rating_columns])
+        for id, (task, item) in catalog.cases.items():
+            if task["scope"] == "case":
+                record = records.get(id, {})
+                status = record.get("status", "Unreviewed")
+                details = (record["reason"], record["notes"]) if status == "Flagged" else ("", "")
+                row = [catalog.root.name, task["name"], *item["key"], status, *details]
+                if standalone:
+                    row.extend([catalog.config.name, item["table_row"], id])
+                evidence = record.get("evidence") if status == "Flagged" else None
+                row.append(json.dumps(evidence, sort_keys=True) if evidence else "")
+                if has_flag_lists:
+                    alerts = pipeline_flags.get(id, [])
+                    row.extend(["true" if alerts else "false", json.dumps(alerts, ensure_ascii=False) if alerts else ""])
+                row.extend(rating_export_values(record, rating_columns))
+                writer.writerow(row)
+        return Response(out.getvalue(), mimetype="text/csv", headers={"Content-Disposition": "attachment; filename=voxelqc_reviews.csv"})
+    return app

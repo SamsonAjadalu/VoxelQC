@@ -1,0 +1,67 @@
+# Review guide
+
+## Find and inspect a scan
+
+Choose a task, then use **Cases** to find an identifier, filter by review status, or sort by a metric. Choose a visit or run if the case has several. The previous and next buttons also respond to **← / →** when case navigation has focus. Reloading restores the selected task and case. Expand **Config** to see the configuration, dataset root, and how many cases had the required review image at startup. The viewer checks the image when you open each case.
+
+- **Mosaic** generates slices from the selected volume or volumes. Use **Viewer** to choose automatic slice selection or enter positions in millimetres. Dense mosaics can scroll within the image panel.
+- **Interactive** opens orthogonal slices. Click or drag on a slice to move the crosshair, hold **Shift** while dragging to pan, and scroll over a slice to step through it. You can also use **← / →** on a focused slice, choose **L / R**, **A / P**, or **S / I** in **Viewer**, or enter RAS coordinates and press Enter. **Viewer → Scan navigation → 3D view** opens a rotatable volume in the active pane. Your choice of Mosaic or Interactive follows you between MRI tasks in the current workspace session.
+- **Viewer** shows the active layer's colormap, **Darkest** and **Brightest** values, overlay opacity when applicable, and zoom. Use **Fit** to restore default framing and **Reset view** to restore the task defaults. Moving between cases keeps the current reading position where possible. A new subject opens with its own initial crosshair.
+- The layer's **Options → Show header** displays the source dimensions, spacing, orientation, data type, and timing. The same details are in **Cases → Source images**. A NIfTI without a coded spatial transform uses centered image-relative coordinates. **Reset contrast** returns to the configured or automatic intensity range. A positive **Darkest** value also suppresses low signal connected to image edges. The base renders that region black, and unsigned overlays render it transparent. The voxel readout uses the original intensities.
+
+The **Cases** and **Viewer** buttons open or close the sidebar. On narrow screens they open a bottom drawer. Drag the edges of the sidebar, scan, figures, timelines, or drawer to resize them. A middle divider resizes paired panes. Drag the divider above **Voxel signal** up to enlarge the graph or down to enlarge the scan. Use arrow keys on a focused divider, and double-click or press Enter to restore its default.
+
+## Work with multiple images
+
+For named MRI tasks, use **Underlay** to select one base or **None**, and check the images to stack in **Overlays**. If there is no underlay, the first selected layer in YAML order supplies the grid. Compatible layers draw in order. Click a layer's name to choose its appearance controls in **Viewer**. Use **View separately** to inspect every selected readable image, including those on different grids. Large Interactive grids show six images per page. **Back to stack** returns to your previous layer choices. Choices carry across cases and unavailable images can be restored on a case where they are present.
+
+![Interactive slices of the MNI152 T1 template with Brain mask checked in the Overlays menu](images/overlay-review.png)
+
+The anatomy and brain mask shown here come from the ICBM 152 nonlinear asymmetric 2009c template by Fonov and colleagues, distributed through TemplateFlow. Copyright (C) 1993–2004 Louis Collins, McConnell Brain Imaging Centre, Montreal Neurological Institute, McGill University. [Template and license](https://www.templateflow.org/templates/MNI152NLin2009cAsym/)
+
+Aligned paired mosaics share slice positions and linked scrolling. Incompatible grids stay independent. In Interactive, **Mask outline** shows an aligned binary mask's boundary. **A/B blink** alternates aligned static images at the same position. When reduced motion is enabled, use manual A/B comparison. Inspect landmarks to assess alignment.
+
+For a signed overlay, **Hide below magnitude** hides values near zero on both sides and **Full color at magnitude** sets where the color reaches full strength. Leave the latter blank for automatic scaling.
+
+Figure tasks show one image initially. Use **Side by side** to compare two. For larger collections, pick the two figures above the images.
+
+## Review a time series
+
+Use **Prev**, **Play**, **Next**, or the frame field by the scan. **Voxel signal** plots the sample at the crosshair over time. Click the graph to jump to a frame, or use **← / →** when the graph has focus. Each 4D layer has its own frame. Controls and voxel signal follow the selected layer. For two displayed series, **Compare signals** shows both with independent axes and frame controls.
+
+The first frame of a newly selected case is frame 1. Mosaic uses the frames last shown in Interactive and labels them. Flagging a case pauses playback. A configured timeline displays values from its source CSV or TSV, including units where supplied. Click a trace or use the arrow keys to open a frame. The cursor follows playback and scrubbing. Elapsed time appears when the image specifies temporal units.
+
+## Save a review
+
+Click **Pass** or **Flag** to record a decision. Passing and scoring require the task's review image to be displayed. For MRI tasks, this is the starting underlay, or the first starting overlay if the task starts without an underlay. For figure tasks, it is the first figure. Use **Flag** to report an unavailable image or an empty frame. Clicking the selected status again returns the case to **Unreviewed**. Under **Flag details**, record a reason or note and use **Save details**. Drafts stay with their case when navigating or reloading the same tab. If another tab changed the note while you were editing, compare both versions before saving. **Previous flag details** shows the last saved reason and notes after a status change, and these reappear when the case is flagged again.
+
+Flagging a loaded view records its displayed frames and settings with the relevant slice, camera, zoom, and pan information. **Open saved view** restores the evidence, including the page of a large Interactive grid. **Replace saved view** updates it. For a flag created before the view was ready, use **Save current view**. If a required source image changes, the viewer reports when the old view cannot be restored.
+
+![A flagged demo case with its reason, note, and restored scan view after choosing Open saved view](images/saved-review-view.png)
+
+When the task supplies an imported flag list, **Pipeline flagged** shows its available reason and note. Open its queue in **Cases**. Reviewer Pass or Flag decisions are independent of the imported flag. Optional **Ratings** record configured criteria independently of status. **QC information** shows metadata, and **Choose columns** controls which fields are visible.
+
+**Export image** saves the selected panels at their source PNG or canvas resolution. **Export QC results** writes a CSV of the workspace's reviewable cases and their current decisions. Saved evidence and active flag details are included where applicable.
+
+Review records are stored in SQLite under `~/.local/share/voxelqc`. Reopen the same workspace to resume the same reviews. If you supplied `--state`, reuse that directory. When a case opens with changed inputs, it needs a fresh review. **Previous reviews** downloads archived decisions, including older records with an unknown input version. Moving a dataset or renaming a task can change its review identity. The Mosaic and volume cache is separate under `~/.cache/voxelqc`, and `--cache` sets its location. On first voxel-signal use, a compressed run can take approximately its uncompressed size in cache space.
+
+## Explore Group QC
+
+Run `voxelqc measurements.csv` or `voxelqc measurements.tsv` for a table by itself. In a YAML workspace, open **Group QC** beside **Cases** and **Viewer**. **QC table** switches between available tables and **Case workspace** returns to the scan viewer. **Data source** shows the active file.
+
+| Plot | What it shows |
+| --- | --- |
+| **Distribution** | The number of rows in each range of a measurement, the individual values, the median, and the middle 50%. Hover, tap, or focus a bar to see the count and its share within the group. |
+| **Scatter** | Two measurements for each observation. Use **Group by** to distinguish groups from a table column. |
+| **Heatmap** | Rows against selected metrics. Colors show distance from each metric's mean in sample standard deviations. Cell text gives the source value, with an indicator for missing entries. |
+| **PCA** | The first two component scores from standardized metrics. Axis percentages give the share of variation explained. **Component loadings** shows each metric's contribution to each component. An eligible 2D result needs at least three complete observations and two independent components. The plot reports missing and constant inputs it omits. |
+
+Use **Row details** to inspect the current observation and its linked scan, when available. **Find a row** searches identifiers, category values, and row numbers such as `#110`. **Only rows with a linked case** narrows the list while the chart still shows the cohort. Hover over chart points, or focus the chart and use arrow keys to move between them. Click or press Enter to open the linked scan. For overlapping points, select the intended observation first. Rows without a scan link show their metadata.
+
+![Group QC scatterplot with a high-displacement demo point selected and the Open case link visible in Row details](images/group-qc-case-link.png)
+
+In this demo, hover over the point at 3.2 mm and use **Open case** in **Row details** to inspect the linked scan.
+
+**Build a review queue** accepts an exact value, numeric range, or missing values. The chart highlights matching rows. **Start review queue** opens their scans in table order. **Back to Group QC** waits for pending saves and restores the filter and last selected row. **Export queue CSV** includes matching source rows and their review decisions or link availability. **Print report** opens the browser's print preview for the current chart and its settings. For paged charts the report covers the displayed page.
+
+For standalone tables, a column of local PNG, JPEG, SVG, NIfTI, or FreeSurfer image paths can link rows to cases. Paths resolve inside the table's directory or the supplied `--root`. Review exports include the source table, one-based row number, and case ID. A unique `observation_id` keeps each review attached when rows are edited, reordered, or added. Without it, the link uses identifiers, pipeline fields, and image paths. Duplicate identities can still be explored in the chart. Give them distinct IDs to review them separately. Older reviews that cannot be matched safely remain in the database and are reported in Group QC.

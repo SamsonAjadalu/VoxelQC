@@ -1,0 +1,217 @@
+import csv
+import io
+import json
+import shutil
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from threading import Barrier
+
+import nibabel as nib
+import numpy as np
+from PIL import Image
+
+from voxelqc.server import create_app
+from review_client import put_current_review
+
+
+def test_reviews_reject_a_stale_browser_workspace_and_allow_its_own_restart(data, tmp_path):
+    config = Path(__file__).parent / "fixtures/workspace.yaml"
+    state = tmp_path / "state"
+    cache = tmp_path / "cache"
+    original = create_app(config, data, state, cache).test_client()
+    snapshot = original.get("/api/workspace").json
+    case = snapshot["tasks"][0]["cases"][0]["id"]
+    copied = shutil.copytree(data, tmp_path / "different-dataset")
+    replacement = create_app(config, copied, state, cache).test_client()
+    assert replacement.get("/api/workspace").json["tasks"][0]["cases"][0]["id"] == case
+    scope = {"X-VoxelQC-Workspace": snapshot["workspace_key"], "Sec-Fetch-Site": "same-origin"}
+    review = "/api/review/" + case
+    attempted = replacement.put(review, headers=scope, json={"status": "Passed"})
+    assert attempted.status_code == 409
+    assert "different workspace" in attempted.json["error"]
+    for url in ("/api/workspace", "/api/export.csv", "/api/geometry/" + case, "/api/group/table?task=Group+QC"):
+        assert replacement.get(url, headers=scope).status_code == 409
+    unscoped = {"Sec-Fetch-Site": "same-origin"}
+    assert replacement.put(review, headers=unscoped, json={"status": "Passed"}).status_code == 409
+    for url in ("/api/workspace", "/api/export.csv", "/api/geometry/" + case,
+                "/api/timeline/" + case + "/underlay", "/api/volume/" + case + "/underlay/frame/0.nii"):
+        assert replacement.get(url, headers=unscoped).status_code == 409
+    assert replacement.get("/api/geometry/" + case, headers={"Referer": "http://localhost/"}).status_code == 409
+    assert replacement.get("/api/workspace", headers={**unscoped, "X-VoxelQC-Bootstrap": "1"}).status_code == 200
+    assert case not in replacement.get("/api/workspace").json["reviews"]
+    restarted = create_app(config, data, state, cache).test_client()
+    revision = original.get(review + "/context", headers=scope).json["revision"]
+    assert restarted.put(review, headers=scope, json={"status": "Passed", "review_revision": revision}).status_code == 200
+    assert restarted.get("/api/export.csv", headers=scope).status_code == 200
+
+
+def test_conditional_review_writes_are_atomic_and_retriable(data, tmp_path):
+    config = Path(__file__).parent / "fixtures/workspace.yaml"
+    app = create_app(config, data, tmp_path / "reviews", tmp_path / "cache")
+    case = app.extensions["catalog"].tasks["Anatomy"]["cases"][0]["id"]
+    url = "/api/review/" + case
+    unreviewed = dict(status="Unreviewed", reason="", notes="")
+    records = [dict(status="Flagged", reason="Other", notes=note) for note in ("first", "second")]
+    together = Barrier(2)
+
+    def write(record):
+        with app.test_client() as client:
+            together.wait(timeout=5)
+            return client.put(url, json={**record, "expected": unreviewed})
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        responses = list(pool.map(write, records))
+    assert sorted(response.status_code for response in responses) == [200, 409]
+    saved = next(response.json for response in responses if response.status_code == 200)
+    assert next(response.json["current"] for response in responses if response.status_code == 409) == saved
+
+    with app.test_client() as client:
+        assert client.get("/api/workspace").json["reviews"][case] == saved
+        # A lost successful response can be retried without raising a false conflict.
+        assert client.put(url, json={**saved, "expected": unreviewed}).status_code == 200
+        other = next(record for record in records if record != saved)
+        assert client.put(url, json={**unreviewed, "expected": other}).status_code == 409
+        assert client.put(url, json={**unreviewed, "expected": saved}).status_code == 200
+        stale = client.put(url, json={**other, "expected": saved})
+        assert stale.status_code == 409
+        assert stale.json["current"] == unreviewed
+        assert case not in client.get("/api/workspace").json["reviews"]
+
+        # Each note fits the existing review limit even when the pair exceeds 64 KiB.
+        long_note = dict(status="Flagged", reason="Other", notes="注" * 12000)
+        edited = {**long_note, "notes": "記" * 12000}
+        for body in (long_note, {**edited, "expected": long_note}):
+            response = client.put(url, data=json.dumps(body, ensure_ascii=False).encode(),
+                                  content_type="application/json")
+            assert response.status_code == 200
+        assert client.get("/api/workspace").json["reviews"][case] == edited
+
+
+def test_same_path_replacement_needs_review_and_keeps_the_prior_pass(tmp_path):
+    image = tmp_path / "001.png"
+    Image.new("RGB", (2, 2), "red").save(image)
+    table = tmp_path / "group.csv"
+    table.write_text("subject,image,quality\n001,001.png,2\n")
+    def session():
+        return create_app(table, None, tmp_path / "state", tmp_path / "cache").test_client()
+
+    original = session()
+    model = original.get("/api/workspace").json
+    case = model["tasks"][0]["cases"][0]["id"]
+    url = "/api/review/" + case
+    scope = {"X-VoxelQC-Workspace": model["workspace_key"], "Sec-Fetch-Site": "same-origin"}
+    revision = original.get(url + "/context", headers=scope).json["revision"]
+    passed = {"status": "Passed", "review_revision": revision}
+    assert original.put(url, headers=scope, json=passed).status_code == 200
+
+    Image.new("RGB", (2, 2), "blue").save(image)
+    restarted = session()
+    for client in (original, restarted):
+        assert client.put(url, headers=scope, json=passed).status_code == 409
+        assert client.put(url, json={"status": "Passed"}).status_code == 409
+        assert case not in client.get("/api/workspace").json["reviews"]
+        current = client.get(url + "/context", headers=scope).json
+        assert current["revision"] != revision and current["previous"]
+        export = list(csv.DictReader(io.StringIO(client.get("/api/export.csv").text)))
+        assert [row["status"] for row in export] == ["Unreviewed"]
+        queued = client.get("/api/group/table").json
+        params = {key: queued[key] for key in ("table_key", "table_revision")}
+        assert client.get("/api/group/queue", query_string={**params, "reviews": "1"}).json["reviews"] == {}
+
+    history = list(csv.DictReader(io.StringIO(restarted.get("/api/review-history.csv").text)))
+    assert [(row["case_id"], row["input_revision"], row["status"]) for row in history] == [(case, revision, "Passed")]
+
+
+def test_changed_yaml_and_missing_required_image_do_not_accept_a_pass(data, tmp_path):
+    dataset = shutil.copytree(data, tmp_path / "dataset")
+    config = tmp_path / "config.yaml"
+    names = sorted(dataset.glob("**/*.nii.gz"))
+    first = next(path for path in names if path.name == "anat.nii.gz")
+    alternate = first.with_name("review-alternate.nii.gz")
+    alternate.write_bytes(first.read_bytes())
+    # Use the known test subject directory and an independent named companion.
+    subject = first.relative_to(dataset).parts[0]
+    first_path = str(first.relative_to(dataset)).replace(subject, "{subject}", 1)
+    second_path = str(alternate.relative_to(dataset)).replace(subject, "{subject}", 1)
+    source = f'''tasks:
+  Anatomy:
+    images:
+      primary: {{name: Required, path: "{first_path}"}}
+      companion: {{name: Optional, path: "{second_path}"}}
+    default_overlays: [companion]
+'''
+    config.write_text(source)
+    def session():
+        return create_app(config, dataset, tmp_path / "state", tmp_path / "cache").test_client()
+
+    original = session()
+    manifest = original.get("/api/workspace").json
+    assert manifest["review_coverage"]["Anatomy"]["required_roles"] == ["primary"]
+    assert manifest["review_coverage"]["Anatomy"]["discovered"] > 0
+    case = next(c for c in manifest["tasks"][0]["cases"] if c["key"][0] == subject)
+    url = "/api/review/" + case["id"]
+    assert put_current_review(original, url, json={"status": "Passed"}).status_code == 200
+    config.write_text(source.replace(first_path, first_path.replace("anat.nii.gz", "missing.nii.gz")))
+    restarted = session()
+    assert restarted.get("/api/workspace").json["review_coverage"]["Anatomy"] == {
+        "required_roles": ["primary"], "discovered": 0,
+    }
+    assert original.put(url, json={"status": "Passed"}).status_code == 409
+    assert restarted.get(url + "/context").json["previous"] is True
+    assert put_current_review(restarted, url, json={"status": "Passed"}).status_code == 422
+    assert restarted.put(url, json={"status": "Flagged", "notes": "Required image is missing"}).status_code == 200
+
+
+def test_case_removal_retires_old_server_and_an_empty_frame_cannot_pass(tmp_path):
+    review_path = tmp_path / "001.nii.gz"
+    values = np.ones((2, 2, 2, 2), dtype=np.float32)
+    values[..., 0] = np.nan
+    nib.save(nib.Nifti1Image(values, np.eye(4)), review_path)
+    config = tmp_path / "workspace.yaml"
+    config.write_text('''tasks:
+  Series:
+    images:
+      measured: {name: Series, path: "{subject}.nii.gz"}
+''')
+
+    def session():
+        return create_app(config, None, tmp_path / "state", tmp_path / "cache").test_client()
+
+    first = session()
+    case, = first.get("/api/workspace").json["tasks"][0]["cases"]
+    url = "/api/review/" + case["id"]
+    revision = first.get(url + "/context").json["revision"]
+    passed = {"status": "Passed", "review_revision": revision}
+    bad = first.put(url, json={**passed, "review_frame": 1})
+    assert bad.status_code == 422 and "no finite voxels" in bad.json["error"]
+    assert first.put(url, json={**passed, "review_frame": 2}).status_code == 200
+
+    review_path.unlink()
+    new = session()
+    assert first.put(url, json={"status": "Flagged"}).status_code == 409
+    assert first.get("/api/export.csv").status_code == 409
+    assert new.get("/api/workspace").json["tasks"][0]["cases"] == []
+    assert revision in new.get("/api/review-history.csv").text
+
+
+def test_scaled_integer_image_must_be_readable_to_pass(tmp_path):
+    config = tmp_path / "workspace.yaml"
+    config.write_text('''tasks:
+  Review:
+    images:
+      target: {name: T1, path: "{subject}.nii"}
+''')
+    for subject, slope in (("bad", 1e308), ("good", 2.0)):
+        image = nib.Nifti2Image(np.full((4, 4, 4), 4, dtype=np.int16), np.eye(4))
+        image.set_sform(np.eye(4), code=1)
+        image.header.set_slope_inter(slope, 0)
+        nib.save(image, tmp_path / f"{subject}.nii")
+    client = create_app(config, None, tmp_path / "state", tmp_path / "cache").test_client()
+    cases = {case["key"][0]: case["id"] for case in client.get("/api/workspace").json["tasks"][0]["cases"]}
+    bad = "/api/review/" + cases["bad"]
+    good = "/api/review/" + cases["good"]
+    broken_mosaic = client.get(f"/api/mosaic/{cases['bad']}/underlay.png", query_string={"layers": '["target"]'})
+    assert broken_mosaic.status_code == 422
+    assert put_current_review(client, bad, json={"status": "Passed"}).status_code == 422
+    assert put_current_review(client, bad, json={"status": "Flagged"}).status_code == 200
+    assert put_current_review(client, good, json={"status": "Passed"}).status_code == 200

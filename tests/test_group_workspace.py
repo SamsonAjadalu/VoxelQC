@@ -1,0 +1,482 @@
+import csv
+import io
+import sqlite3
+
+import nibabel as nib
+import numpy as np
+from PIL import Image
+
+from voxelqc.catalog import digest
+from voxelqc.server import create_app
+from review_client import put_current_review
+
+
+def client_for(path, root=None):
+    return create_app(path, root, path.parent / "state", path.parent / "cache").test_client()
+
+
+def write_rows(path, rows):
+    with path.open("w", newline="") as stream:
+        csv.writer(stream).writerows(rows)
+
+
+def test_review_queue_rejects_a_changed_table_after_restart(tmp_path):
+    Image.new("RGB", (3, 3)).save(tmp_path / "scan.png")
+    config = tmp_path / "scores.csv"
+    fields = ["observation_id", "score", "image"]
+    write_rows(config, [fields, ["first", 1, "scan.png"]])
+    original = client_for(config)
+    table = original.get("/api/group/table").json
+    params = {key: table[key] for key in ("workspace_key", "table_key", "table_revision")}
+    assert original.get("/api/group/queue", query_string=params).status_code == 200
+    case = table["rows"][0]["case_id"]
+    review = "/api/review/" + case
+    revision = original.get(review + "/context").json["revision"]
+    queue = {"case": case, "review_queue": "example", "queue_revision": table["table_revision"],
+             "workspace_key": table["workspace_key"]}
+    assert original.get("/", query_string=queue).status_code == 200
+    write_rows(config, [fields, ["first", 21, "scan.png"]])
+    queued_pass = {"status": "Passed", "review_revision": revision, "queue_revision": table["table_revision"]}
+    assert original.put(review, json=queued_pass).status_code == 409
+    restarted = client_for(config)
+    changed = restarted.get("/api/group/table").json
+    assert changed["table_key"] == table["table_key"]
+    assert changed["rows"][0]["case_id"] == case
+    assert restarted.get("/", query_string=queue).status_code == 404
+    assert restarted.put(review, json=queued_pass).status_code == 409
+    for mode in ({}, {"reviews": "1"}):
+        rejected = restarted.get("/api/group/queue", query_string={**params, **mode})
+        assert rejected.status_code == 409
+        assert "data table changed" in rejected.json["error"]
+    assert restarted.get("/api/group/queue", query_string={**params, "table_revision": changed["table_revision"]}).status_code == 200
+
+
+def test_csv_opens_exact_assets_and_keeps_rows_without_images(tmp_path):
+    root = tmp_path / "assets"
+    root.mkdir()
+    for name in ("one space.jpg", "two.jpg"):
+        Image.new("RGB", (4, 4), color="red").save(root / name)
+    volume = nib.Nifti1Image(np.ones((6, 6, 6), dtype=np.float32), np.eye(4))
+    nib.save(volume, root / "scan.nii.gz")
+    (root / "escape.jpg").symlink_to(tmp_path / "outside.jpg")
+    Image.new("RGB", (2, 2)).save(tmp_path / "outside.jpg")
+    table = tmp_path / "scores.csv"
+    header = ["participant_id", "variant", "score", "x", "picture", "scan"]
+    data = [
+        ["001", "a", 3, 8, "one space.jpg", "scan.nii.gz"],
+        ["001", "b", 9, 2, "two.jpg", ""],
+        ["002", "a", 8, 2, "absent.jpg", ""],
+        ["003", "c", 9, 7, "escape.jpg", ""],
+        ["004", "a", "", 4, "../outside.jpg", ""],
+    ]
+    write_rows(table, [header, *data])
+    client = client_for(table, root)
+    assert b'group.js' in client.get("/").data
+    group = client.get("/api/group/table").get_json()
+    assert group["source_file"] == str(table) and group["config_file"] is None
+    assert [f["name"] for f in group["fields"]] == header
+    rows = group["rows"]
+    assert len(rows) == 5
+    assert all(r["case_id"] is None and r["preview"] is None for r in rows[2:])
+    first, second = rows[:2]
+    assert first["case_id"] != second["case_id"]
+    assert client.get(first["preview"]).data == (root / "one space.jpg").read_bytes()
+    assert client.get("/api/geometry/" + first["case_id"]).json["headers"]["underlay"]["shape"] == [6, 6, 6]
+    assert b'app.js' in client.get("/?case=" + second["case_id"]).data
+    assert client.get("/?case=obsolete").status_code == 404
+    assert put_current_review(client, "/api/review/" + second["case_id"], json={"status": "Passed"}).status_code == 200
+    export = list(csv.DictReader(io.StringIO(client.get("/api/export.csv").get_data(as_text=True))))
+    passed, = [record for record in export if record["status"] == "Passed"]
+    assert (passed["table_row"], passed["case_id"], passed["source_table"]) == ("2", second["case_id"], table.name)
+    # A changed measurement and reordered input keep reviews attached to unique resources.
+    data[1][2] = 10
+    write_rows(table, [header, *reversed(data)])
+    restarted = client_for(table, root)
+    assert restarted.get("/api/group/table").json["rows"][-2]["case_id"] == second["case_id"]
+    assert restarted.get("/api/workspace").json["reviews"][second["case_id"]]["status"] == "Passed"
+
+
+def test_named_group_tables_inherit_or_override_scan_metadata(tmp_path):
+    for path in ("a/day/01.png", "a/day/02.png", "a.png"):
+        image = tmp_path / path
+        image.parent.mkdir(parents=True, exist_ok=True)
+        Image.new("L", (2, 2)).save(image)
+    write_rows(tmp_path / "overall.csv", [["participant", "rating"], ["a", "8"]])
+    write_rows(tmp_path / "runs.csv", [
+        ["participant", "visit", "volume", "snr", "motion"],
+        ["a", "day", "01", 10, 0.55], ["a", "day", "02", 13, 0.8], ["b", "day", "01", 12, 0.4],
+    ])
+    write_rows(tmp_path / "selected.csv", [
+        ["id", "visit", "run", "score", "method", "mean_signal"],
+        ["a", "day", "02", 4, "method A", "0,25"],
+        ["b", "day", "03", "", "method B", "Failed"],
+    ])
+    config = tmp_path / "workspace.yaml"
+    config.write_text('''metadata:
+  file: overall.csv
+  subject_column: participant
+tasks:
+  Runs:
+    figures:
+      - path: "{subject}/{session}/{run}.png"
+    metadata:
+      file: runs.csv
+      subject_column: participant
+      session_column: visit
+      run_column: volume
+  Overview:
+    figures:
+      - path: "{subject}.png"
+group_qc:
+  Run measurements:
+    case_task: Runs
+  Overall measurements:
+    case_task: Overview
+  Selected measurements:
+    case_task: Runs
+    metadata: {file: selected.csv, subject_column: id, session_column: visit, run_column: run}
+    plots:
+      - {column: score, name: Reviewer score}
+      - {column: mean_signal, name: Mean signal}
+    group_by: method
+''')
+    client = client_for(config)
+    model = client.get("/api/workspace").json
+    tasks = {task["name"]: task for task in model["tasks"]}
+    first, second = tasks["Runs"]["cases"]
+    overall, = tasks["Overview"]["cases"]
+
+    def table(name):
+        return client.get("/api/group/table", query_string={"task": name}).json
+
+    runs = table("Run measurements")
+    assert runs["source_file"] == str(tmp_path / "runs.csv")
+    assert [row["case_id"] for row in runs["rows"]] == [first["id"], second["id"], None]
+    assert runs["defaults"]["metrics"] == []
+    assert {"snr", "motion"} <= set(runs["numeric_fields"])
+    assert runs["table_choices"] == ["Run measurements", "Overall measurements", "Selected measurements"]
+    assert table("Overall measurements")["rows"][0]["case_id"] == overall["id"]
+    selected = table("Selected measurements")
+    assert selected["rows"][0]["case_id"] == second["id"]
+    assert selected["comma_decimal_fields"] == ["mean_signal"]
+    assert selected["defaults"] == {
+        "metrics": ["score", "mean_signal"],
+        "metric_labels": {"score": "Reviewer score", "mean_signal": "Mean signal"},
+        "group_by": "method",
+    }
+
+
+def test_workspace_group_includes_unmatched_and_ambiguous_rows(tmp_path):
+    table = tmp_path / "qc.csv"
+    header = ["barcode", "batch", "measure", "second"]
+    write_rows(table, [header, ["a", "10", 1, 8], ["b", "10", 4, 2], ["b", "20", 3, 1],
+                       ["c", "10", 9, 3], ["d", "20", 2, 7]])
+    for name in ("a", "b", "c"):
+        Image.new("L", (2, 2)).save(tmp_path / f"{name}.png")
+    config = tmp_path / "workspace.yaml"
+    config.write_text('''tasks:
+  Review:
+    figures:
+      - path: "{subject}.png"
+  Measurements:
+    scope: cohort
+    case_task: Review
+    metadata:
+      file: qc.csv
+      subject_column: barcode
+    plots:
+      - column: measure
+        name: Reviewer score
+        unit: points
+        description: Score assigned during visual review.
+    group_by: batch
+''')
+    client = client_for(config)
+    redirect = client.get("/group?mode=pca&metric=measure&metric=second")
+    assert redirect.status_code == 302
+    assert redirect.location == "/group?mode=pca&metric=measure&metric=second&task=Measurements"
+    p = client.get("/api/group/table?task=Measurements").json
+    assert p["source_file"] == str(table) and p["config_file"] == str(config)
+    assert p["fields"][0] == {"name": "barcode", "kind": "identifier"}
+    assert p["defaults"] == {
+        "metrics": ["measure"], "metric_labels": {"measure": "Reviewer score"}, "group_by": "batch",
+        "metric_help": {"measure": {"unit": "points", "description": "Score assigned during visual review."}},
+    }
+    assert [r["case_id"] is not None for r in p["rows"]] == [True, False, False, True, False]
+    result = client.get("/api/group/pca?task=Measurements&column=measure&column=second").json
+    assert [p["row"] for p in result["points"]] == list(range(5))
+    assert client.get("/api/group/pca?task=Measurements&column=missing").status_code == 400
+    assert client.get("/api/group/table?task=unknown").status_code == 404
+
+
+def test_table_without_ids_or_images_needs_no_workspace(tmp_path):
+    table = tmp_path / "stats.TSV"
+    table.write_text("measurement A\tmeasurement B\n1\t9\n2\t4\n3\t7\n")
+    client = client_for(table)
+    group = client.get("/api/group/table").json
+    assert group["numeric_fields"] == ["measurement A", "measurement B"]
+    assert all(row["case_id"] is None for row in group["rows"])
+    assert client.get("/api/group/pca?column=measurement+A&column=measurement+B").status_code == 200
+
+def test_group_address_returns_to_case_workspace_when_no_table_exists(tmp_path):
+    config = tmp_path / "scans.yaml"
+    config.write_text('tasks:\n  Images:\n    figures:\n      - path: "{subject}.png"\n')
+    client = client_for(config)
+    response = client.get("/group")
+    assert response.status_code == 302
+    assert response.location == "/"
+
+
+def review_cases(client):
+    return {row["values"]["pipeline"]: row
+            for row in client.get("/api/group/table").json["rows"]}
+
+
+def test_standalone_review_and_bookmark_survive_append_sort_and_score_edit(tmp_path):
+    Image.new("L", (2, 2)).save(tmp_path / "shared.png")
+    table = tmp_path / "scores.csv"
+    header = ["participant_id", "pipeline", "score", "image"]
+    alpha = ["001", "alpha", "007", "shared.png"]
+    beta = ["001", "beta", 6.2, "shared.png"]
+    write_rows(table, [header, alpha])
+    client = client_for(table)
+    original = review_cases(client)["alpha"]
+    assert put_current_review(client, "/api/review/" + original["case_id"], json={"status": "Passed"}).status_code == 200
+
+    alpha[2] = 4.2
+    write_rows(table, [header, beta, alpha])
+    restarted = client_for(table)
+    rows = review_cases(restarted)
+    assert rows["alpha"]["case_id"] == original["case_id"]
+    assert rows["alpha"]["row_key"] == original["row_key"]
+    assert rows["beta"]["case_id"] not in (None, original["case_id"])
+    records = restarted.get("/api/workspace").json["reviews"]
+    assert records[original["case_id"]]["status"] == "Passed"
+    assert rows["beta"]["case_id"] not in records
+
+
+def legacy_fixture(tmp_path, both=False):
+    Image.new("L", (2, 2)).save(tmp_path / "shared.png")
+    table = tmp_path / "scores.csv"
+    header = ["participant_id", "pipeline", "score", "image"]
+    alpha = ["001", "alpha", "3.1", "shared.png"]
+    beta = ["001", "beta", "6.2", "shared.png"]
+    write_rows(table, [header, alpha, *([beta] if both else [])])
+    state = tmp_path / "state"
+    state.mkdir()
+    namespace = digest((str(table), str(tmp_path)))
+    base = digest((("001", "", ""), {"image": "shared.png"}))
+    legacy_id = digest(("Review images", base))[:24]
+    with sqlite3.connect(state / "reviews.sqlite") as con:
+        con.execute("""CREATE TABLE reviews (dataset TEXT, id TEXT, status TEXT,
+                    reason TEXT, notes TEXT, PRIMARY KEY(dataset,id))""")
+        con.execute("INSERT INTO reviews VALUES(?,?,?,?,?)",
+                    (namespace, legacy_id, "Flagged", "Look again", "Original decision"))
+        if both:
+            salted = digest((digest((base, dict(zip(header, beta, strict=True)))), 1))
+            beta_id = digest(("Review images", salted))[:24]
+            con.execute("INSERT INTO reviews VALUES(?,?,?,?,?)",
+                        (namespace, beta_id, "Passed", "", ""))
+    return table, header, alpha, beta, legacy_id
+
+
+def test_migrates_attributable_legacy_review_and_redirects_old_case_link(tmp_path):
+    table, header, alpha, beta, old = legacy_fixture(tmp_path)
+    client = client_for(table)
+    current = review_cases(client)["alpha"]["case_id"]
+    assert current != old
+    assert client.get("/?case=" + old).location == "/?case=" + current
+    assert current not in client.get("/api/workspace").json["reviews"]
+    assert client.get("/api/review/" + current + "/context").json["previous"]
+    assert "Unknown,Flagged,Look again,Original decision" in client.get("/api/review-history.csv").text
+
+    alpha[2] = "4.2"
+    write_rows(table, [header, beta, alpha])
+    restarted = client_for(table)
+    assert review_cases(restarted)["alpha"]["case_id"] == current
+    assert current not in restarted.get("/api/workspace").json["reviews"]
+    assert restarted.put("/api/review/" + current, json={"status": "Unreviewed"}).status_code == 200
+    assert "Original decision" in client_for(table).get("/api/review-history.csv").text
+
+
+def test_ambiguous_legacy_review_stays_held_when_a_row_is_removed(tmp_path):
+    table, header, alpha, beta, old = legacy_fixture(tmp_path, both=True)
+    client = client_for(table)
+    rows = review_cases(client)
+    records = client.get("/api/workspace").json["reviews"]
+    assert rows["alpha"]["case_id"] not in records
+    assert rows["beta"]["case_id"] not in records
+    assert "Unknown,Passed" in client.get("/api/review-history.csv").text
+    assert client.get("/?case=" + old).status_code == 404
+    assert "1 saved table review" in client.get("/api/group/table").json["review_messages"][0]
+
+    write_rows(table, [header, alpha])
+    restarted = client_for(table)
+    assert review_cases(restarted)["alpha"]["case_id"] not in restarted.get("/api/workspace").json["reviews"]
+    assert restarted.get("/?case=" + old).status_code == 404
+    with sqlite3.connect(tmp_path / "state/reviews.sqlite") as con:
+        assert con.execute("SELECT notes FROM held_table_reviews WHERE id=?", (old,)).fetchone() == ("Original decision",)
+
+
+def test_colliding_observation_ids_allow_plots_but_hold_existing_review(tmp_path):
+    Image.new("L", (2, 2)).save(tmp_path / "shared.png")
+    table = tmp_path / "scores.csv"
+    header = ["observation_id", "pipeline", "score", "image"]
+    alpha = ["first", "alpha", 3.1, "shared.png"]
+    beta = ["first", "beta", 6.2, "shared.png"]
+    write_rows(table, [header, alpha])
+    client = client_for(table)
+    first = review_cases(client)["alpha"]["case_id"]
+    assert put_current_review(client, "/api/review/" + first, json={"status": "Passed"}).status_code == 200
+    write_rows(table, [header, alpha, beta])
+    collided = client_for(table)
+    payload = collided.get("/api/group/table").json
+    assert [row["case_id"] for row in payload["rows"]] == [None, None]
+    assert all(row["preview"] and row["row_key"] for row in payload["rows"])
+    assert "Add a unique observation_id" in payload["review_messages"][0]
+    assert collided.get("/?case=" + first).status_code == 404
+
+    write_rows(table, [header, beta])
+    remaining = client_for(table)
+    current = review_cases(remaining)["beta"]["case_id"]
+    assert current != first
+    assert remaining.get("/?case=" + first).status_code == 404
+    assert current not in remaining.get("/api/workspace").json["reviews"]
+    assert "1 saved table review" in remaining.get("/api/group/table").json["review_messages"][0]
+
+    write_rows(table, [header, alpha])
+    restored = client_for(table)
+    assert review_cases(restored)["alpha"]["case_id"] == first
+    assert restored.get("/api/workspace").json["reviews"][first]["status"] == "Passed"
+
+
+def test_conflicting_legacy_decisions_are_held_without_overwrite(tmp_path):
+    table, header, alpha, _, old = legacy_fixture(tmp_path)
+    namespace = digest((str(table), str(tmp_path)))
+    base = digest((("001", "", ""), {"image": "shared.png"}))
+    snapshot = digest((base, dict(zip(header, alpha, strict=True))))
+    alternate = digest(("Review images", digest((snapshot, 1))))[:24]
+    with sqlite3.connect(tmp_path / "state/reviews.sqlite") as con:
+        con.execute("INSERT INTO reviews VALUES(?,?,?,?,?)", (namespace, alternate, "Passed", "", ""))
+    client = client_for(table)
+    current = review_cases(client)["alpha"]["case_id"]
+    assert current not in client.get("/api/workspace").json["reviews"]
+    for legacy in (old, alternate):
+        assert client.get("/?case=" + legacy).status_code == 404
+    with sqlite3.connect(tmp_path / "state/reviews.sqlite") as con:
+        assert con.execute("SELECT status FROM held_table_reviews ORDER BY status").fetchall() == [("Flagged",), ("Passed",)]
+    assert client.put("/api/review/" + current, json={"status": "Flagged", "notes": "New review"}).status_code == 200
+    assert client_for(table).get("/api/workspace").json["reviews"][current]["notes"] == "New review"
+
+
+def test_reused_explicit_id_different_scan_does_not_inherit_review_or_bookmark(tmp_path):
+    for filename in ("alpha.png", "beta.png"):
+        Image.new("L", (2, 2)).save(tmp_path / filename)
+    table = tmp_path / "scores.csv"
+    header = ["observation_id", "participant_id", "pipeline", "score", "image"]
+    write_rows(table, [header, ["first", "A", "base", 3.1, "alpha.png"]])
+    original = client_for(table)
+    first = review_cases(original)["base"]
+    assert put_current_review(original, "/api/review/" + first["case_id"], json={"status": "Passed"}).status_code == 200
+
+    write_rows(table, [header, ["first", "B", "base", 6.2, "beta.png"]])
+    updated = client_for(table)
+    second = review_cases(updated)["base"]
+    assert second["row_key"] != first["row_key"]
+    assert second["case_id"] not in updated.get("/api/workspace").json["reviews"]
+    assert updated.get("/?case=" + first["case_id"]).status_code == 404
+    log = updated.get("/api/group/table").json["review_messages"]
+    assert "1 saved table review" in log[0]
+
+
+def test_equivalent_image_paths_preserve_case_and_bookmark(tmp_path):
+    Image.new("L", (2, 2)).save(tmp_path / "scan.png")
+    (tmp_path / "linked.png").symlink_to("scan.png")
+    table = tmp_path / "scores.csv"
+    header = ["participant_id", "pipeline", "score", "image"]
+    write_rows(table, [header, ["A", "base", 3.1, "scan.png"]])
+    client = client_for(table)
+    row = review_cases(client)["base"]
+    assert put_current_review(client, "/api/review/" + row["case_id"], json={"status": "Passed"}).status_code == 200
+    for path in ("./scan.png", "linked.png", str(tmp_path / "scan.png")):
+        write_rows(table, [header, ["A", "base", 6.2, path]])
+        restarted = client_for(table)
+        updated = review_cases(restarted)["base"]
+        assert updated["case_id"] == row["case_id"]
+        assert updated["row_key"] == row["row_key"]
+        assert restarted.get("/api/workspace").json["reviews"][row["case_id"]]["status"] == "Passed"
+
+
+def test_stale_catalog_cannot_save_or_export_when_case_set_changes(tmp_path):
+    Image.new("L", (2, 2)).save(tmp_path / "scan.png")
+    table = tmp_path / "scores.csv"
+    header = ["participant_id", "pipeline", "score", "image"]
+    original = ["A", "base", 3.1, "scan.png"]
+    write_rows(table, [header, original])
+    first, same = client_for(table), client_for(table)
+    row = review_cases(first)["base"]
+    url = "/api/review/" + row["case_id"]
+    assert put_current_review(first, url, json={"status": "Passed"}).status_code == 200
+    assert same.get("/api/export.csv").status_code == 200
+
+    duplicate = [*original]
+    duplicate[2] = 6.2
+    write_rows(table, [header, original, duplicate])
+    collided = client_for(table)
+    assert first.put(url, json={"status": "Flagged", "notes": "stale"}).status_code == 409
+    assert same.get("/api/export.csv").status_code == 409
+    assert review_cases(collided)["base"]["case_id"] is None
+
+    write_rows(table, [header, duplicate])
+    remaining = client_for(table)
+    current = review_cases(remaining)["base"]
+    assert first.put(url, json={"status": "Flagged", "notes": "stale again"}).status_code == 409
+    assert current["case_id"] is None
+    assert current["row_key"] != row["row_key"]
+    assert remaining.get("/?case=" + row["case_id"]).status_code == 404
+    messages = remaining.get("/api/group/table").json["review_messages"]
+    assert any("previously shared" in text for text in messages)
+    assert any("1 saved table review" in text for text in messages)
+
+    write_rows(table, [["observation_id", *header], ["new-id", *duplicate]])
+    identified = client_for(table)
+    fresh_id = review_cases(identified)["base"]["case_id"]
+    assert fresh_id != row["case_id"]
+    assert identified.put("/api/review/" + fresh_id, json={"status": "Flagged", "notes": "fresh"}).status_code == 200
+
+
+def test_generation_stays_distinct_when_identical_case_set_returns(tmp_path):
+    Image.new("L", (2, 2)).save(tmp_path / "scan.png")
+    table = tmp_path / "scores.csv"
+    header = ["participant_id", "pipeline", "score", "image"]
+    original = ["A", "base", 3.1, "scan.png"]
+    added = ["B", "base", 9.2, "scan.png"]
+    write_rows(table, [header, original])
+    first = client_for(table)
+    url = "/api/review/" + review_cases(first)["base"]["case_id"]
+    assert put_current_review(first, url, json={"status": "Passed"}).status_code == 200
+    write_rows(table, [header, original, added])
+    client_for(table)
+    write_rows(table, [header, original])
+    current = client_for(table)
+    assert first.put(url, json={"status": "Flagged"}).status_code == 409
+    assert current.put(url, json={"status": "Flagged"}).status_code == 200
+
+
+def test_pca_declines_stale_row_positions_after_an_input_restart(tmp_path):
+    path = tmp_path / "scores.csv"
+    columns = ["participant_id", "first", "second"]
+    rows = [["alpha", 1, 2], ["beta", 2, 9], ["gamma", 5, 1], ["delta", 9, 4]]
+    write_rows(path, [columns, *rows])
+    original = client_for(path)
+    revision = original.get("/api/group/table").json["table_revision"]
+    query = {"column": ["first", "second"], "table_revision": revision}
+    assert original.get("/api/group/pca", query_string=query).status_code == 200
+
+    write_rows(path, [columns, *reversed(rows)])
+    restarted = client_for(path)
+    stale = restarted.get("/api/group/pca", query_string=query)
+    assert stale.status_code == 409
+    assert "Reload Group QC" in stale.json["error"]
+    query["table_revision"] = restarted.get("/api/group/table").json["table_revision"]
+    assert restarted.get("/api/group/pca", query_string=query).status_code == 200
