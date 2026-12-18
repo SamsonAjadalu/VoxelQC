@@ -349,6 +349,26 @@ function caseDescription(c) {
   return [status(c), metric && `${metric} ${c.meta[metric] || "unavailable"}`,
     pipelineAlerts(c).length && "Pipeline flagged"].filter(Boolean).join(", ");
 }
+function focusActiveCaseRow() {
+  const list = $("cases");
+  const row = sidebarOpen && !showSettings && list.querySelector(".case.active");
+  if (!row) {
+    $("case-toolbar").focus({preventScroll:true});
+    return;
+  }
+  const group = row.closest("details[data-subject]");
+  if (group) group.open = true;
+  row.focus({preventScroll:true});
+  if (document.activeElement !== row) {
+    $("case-toolbar").focus({preventScroll:true});
+    return;
+  }
+  // Keep the focused row visible within the list without scrolling the scan.
+  const bounds = list.getBoundingClientRect();
+  const rect = row.getBoundingClientRect();
+  if (rect.top < bounds.top) list.scrollTop += rect.top - bounds.top;
+  else if (rect.bottom > bounds.bottom) list.scrollTop += rect.bottom - bounds.bottom;
+}
 function sidebar(rows) {
   const withoutCases = task.scope !== "case";
   document.querySelector(".layout").classList.toggle("cohort", withoutCases);
@@ -365,6 +385,7 @@ function sidebar(rows) {
   $("direction").textContent = ascending ? "↑ Asc" : "↓ Desc";
   $("direction").setAttribute("aria-description", ascending ? "Ascending" : "Descending");
   const list = $("cases");
+  const restoreCaseFocus = list.contains(document.activeElement) && document.activeElement.matches(".case");
   const previousGroups = collapsedGroups.get(list.dataset.task);
   for (const group of list.querySelectorAll("details[data-subject]")) {
     if (group.open) previousGroups.delete(group.dataset.subject);
@@ -393,10 +414,8 @@ function sidebar(rows) {
       selectCase(c);
       if (narrowLayout.matches) {
         setSidebar(false);
-        $("sidebar").focus({ preventScroll: true });
-      } else {
-        list.querySelector(".case.active")?.focus({ preventScroll: true });
       }
+      focusActiveCaseRow();
     });
     b.setAttribute("aria-label", identity(c));
     b.dataset.caseId = c.id;
@@ -434,6 +453,7 @@ function sidebar(rows) {
         sidebar(rows);
       }),
     );
+  if (restoreCaseFocus) focusActiveCaseRow();
   updateCounts();
 }
 function updateCounts() {
@@ -449,6 +469,21 @@ function updateCounts() {
 function navigate(offset) {
   const c = neighbors(ordered())[offset < 0 ? 0 : 1];
   if (c) selectCase(c);
+}
+function horizontalArrowStep(event) {
+  if (event.defaultPrevented || event.isComposing || event.altKey || event.metaKey || event.ctrlKey || event.shiftKey) return 0;
+  if (event.key === "ArrowLeft") return -1;
+  if (event.key === "ArrowRight") return 1;
+  return 0;
+}
+function focusCaseWorkspace(event) {
+  const target = event.target;
+  if (task?.scope !== "case" || event.defaultPrevented || event.button !== 0 || !(target instanceof Element) ||
+      document.querySelector("dialog[open]") || window.getSelection()?.isCollapsed === false ||
+      target.closest("#viewer, dialog, button, input, textarea, select, label, a, summary, [contenteditable], [tabindex]:not(#case-toolbar)")) return;
+  // An explicit click on passive workspace content establishes case navigation.
+  // Accidental focus loss from a replaced control leaves focus on the body instead.
+  $("case-toolbar").focus({preventScroll:true});
 }
 function selectors() {
   const n = $("selectors");
@@ -2563,11 +2598,17 @@ function frameControls(layer, view, index, signal, showLayerName, timelineParent
     } else if (event.key === "Escape" && editing) {
       event.preventDefault();
       cancelEdit();
-    } else if (!editing && ["ArrowUp", "ArrowDown"].includes(event.key)) {
+    } else if (!editing && ["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(event.key)) {
       event.preventDefault();
-      select(target + (event.key === "ArrowUp" ? 1 : -1));
+      select(target + (["ArrowUp", "ArrowRight"].includes(event.key) ? 1 : -1));
     }
   };
+  group.addEventListener("keydown", event => {
+    const direction = horizontalArrowStep(event);
+    if (!direction || ![previous, play, next].includes(event.target)) return;
+    event.preventDefault();
+    select(target + direction);
+  });
   const stopPlayback = (includeManual = true) => {
     if (playing || (includeManual && target !== shown)) select(shown);
   };
@@ -3221,6 +3262,7 @@ async function start() {
   setSidebar(!narrowLayout.matches);
   $("sidebar").onclick = () => toggleSidebar(false);
   document.addEventListener("focusin", uncoverDrawerFocus);
+  document.addEventListener("click", focusCaseWorkspace);
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape" && sidebarOpen && $("case-sidebar").getBoundingClientRect().height &&
         !e.target.closest("details.layer-dropdown[open]")) {
@@ -3232,10 +3274,9 @@ async function start() {
         return;
       }
     }
-    if (task.scope !== "case" || e.altKey || e.metaKey || e.ctrlKey || e.shiftKey ||
-        !["ArrowLeft", "ArrowRight"].includes(e.key) ||
-        !e.target.closest("#case-nav, #case-tools .case")) return;
-    const direction = e.key === "ArrowLeft" ? -1 : 1;
+    const direction = horizontalArrowStep(e);
+    if (task.scope !== "case" || !direction || document.querySelector("dialog[open]") ||
+        (e.target !== $("case-toolbar") && !e.target.closest("#previous, #next, #case-tools .case"))) return;
     e.preventDefault();
     e.stopPropagation();
     navigate(direction);

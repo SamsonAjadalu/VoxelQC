@@ -623,10 +623,11 @@ test("case arrow shortcuts stay out of settings controls and search fields", asy
     await expect(p.locator("#identity")).toHaveText(original);
   }
   await p.locator("body").click({position:{x:2,y:2}});
+  await expect(p.locator("#case-toolbar")).toBeFocused();
   await p.keyboard.press("ArrowRight");
-  await expect(p.locator("#identity")).toHaveText(original);
-  await b(p, "Next case").press("ArrowRight");
   await expect(p.locator("#identity")).not.toHaveText(original);
+  await b(p, "Previous case").press("ArrowLeft");
+  await expect(p.locator("#identity")).toHaveText(original);
 });
 
 test("a review completed after navigation updates the original row and task counts", async ({page: p}) => {

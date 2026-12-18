@@ -2,7 +2,7 @@
 
 ## Find and inspect a scan
 
-Choose a task, then use **Cases** to find an identifier, filter by review status, or sort by a metric. Choose a visit or run if the case has several. The previous and next buttons also respond to **← / →** when case navigation has focus. Reloading restores the selected task and case. Expand **Config** to see the configuration, dataset root, and how many cases had the required review image at startup. The viewer checks the image when you open each case.
+Choose a task, then use **Cases** to find an identifier, filter by review status, or sort by a metric. Choose a visit or run if the case has several. Click a case row, focus the previous or next case button, or click an empty workspace area outside the scan to use **← / →** for case navigation. Reloading restores the selected task and case. Expand **Config** to see the configuration, dataset root, and how many cases had the required review image at startup. The viewer checks the image when you open each case.
 
 - **Mosaic** generates slices from the selected volume or volumes. Use **Viewer** to choose automatic slice selection or enter positions in millimetres. Dense mosaics can scroll within the image panel.
 - **Interactive** opens orthogonal slices. Click or drag on a slice to move the crosshair, hold **Shift** while dragging to pan, and scroll over a slice to step through it. You can also use **← / →** on a focused slice, choose **L / R**, **A / P**, or **S / I** in **Viewer**, or enter RAS coordinates and press Enter. **Viewer → Scan navigation → 3D view** opens a rotatable volume in the active pane. Your choice of Mosaic or Interactive follows you between MRI tasks in the current workspace session.
@@ -27,7 +27,7 @@ Figure tasks show one image initially. Use **Side by side** to compare two. For 
 
 ## Review a time series
 
-Use **Prev**, **Play**, **Next**, or the frame field by the scan. **Voxel signal** plots the sample at the crosshair over time. Click the graph to jump to a frame, or use **← / →** when the graph has focus. Each 4D layer has its own frame. Controls and voxel signal follow the selected layer. For two displayed series, **Compare signals** shows both with independent axes and frame controls.
+Use **Prev**, **Play**, **Next**, or the frame field by the scan. **← / →** step frames when a frame button or the frame field has focus. While editing the frame number, use the normal input controls and press Enter to select it. **Voxel signal** plots the sample at the crosshair over time. Click the graph to jump to a frame, or use **← / →** when the graph has focus. Each 4D layer has its own frame. Controls and voxel signal follow the selected layer. For two displayed series, **Compare signals** shows both with independent axes and frame controls.
 
 The first frame of a newly selected case is frame 1. Mosaic uses the frames last shown in Interactive and labels them. Flagging a case pauses playback. A configured timeline displays values from its source CSV or TSV, including units where supplied. Click a trace or use the arrow keys to open a frame. The cursor follows playback and scrubbing. Elapsed time appears when the image specifies temporal units.
 
