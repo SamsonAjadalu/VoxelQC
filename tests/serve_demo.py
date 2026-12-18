@@ -101,9 +101,24 @@ with TemporaryDirectory(prefix="voxelqc-browser-") as d:
     values[3:13, 3:13, 3:13] = 20
     image = nib.Nifti1Image(values, shifted_affine)
     image.header.set_xyzt_units("mm")
-    image.set_sform(shifted_affine, 1)
+    image.set_sform(shifted_affine, 4)
     for participant in ("001", "002"):
         nib.save(image, series / f"{participant}-shifted.nii.gz")
+    # A true same-space stack with different fields of view and voxel sizes.
+    base_grid = np.diag([2, 2, 2, 1])
+    source_grid = np.diag([3, 3, 3, 1])
+    source_grid[:3, 3] = 6
+    base = np.full((16, 16, 16), 50, dtype=np.int16)
+    mask = np.zeros((8, 8, 8), dtype=np.uint8)
+    mask[1:6, 1:6, 1:6] = 1
+    run = np.stack([mask * level for level in (10, 20, 30)], axis=3)
+    resampling = root / "dataset" / "resampling"
+    resampling.mkdir()
+    for name, data, grid in (("base", base, base_grid), ("mask", mask, source_grid), ("run", run, source_grid)):
+        image = nib.Nifti1Image(data, grid)
+        image.header.set_xyzt_units("mm", "sec")
+        image.set_sform(grid, 1)
+        nib.save(image, resampling / f"001-{name}.nii.gz")
     gap = np.linspace(1, 100, 16**3, dtype=np.float32).reshape((16, 16, 16))
     missing_frame = np.full_like(gap, np.nan)
     image = nib.Nifti1Image(np.stack([missing_frame, gap, missing_frame, gap * 2], axis=3), np.eye(4))
@@ -180,6 +195,15 @@ with TemporaryDirectory(prefix="voxelqc-browser-") as d:
                    '    default_underlay: raw\n'
                    '    default_overlays: [coverage, processed]\n'
                    '    default_display: combined\n'
+                   '  Resampled layers:\n'
+                   '    images:\n'
+                   '      anatomy: {name: Base scan, path: "resampling/{subject}-base.nii.gz"}\n'
+                   '      coverage: {name: Coarse mask, path: "resampling/{subject}-mask.nii.gz"}\n'
+                   '      signal: {name: Coarse run, path: "resampling/{subject}-run.nii.gz"}\n'
+                   '    default_overlays: [coverage, signal]\n'
+                   '    underlay_vmin: 0\n    underlay_vmax: 100\n'
+                   '    vmin: 0\n    vmax: 30\n    overlay_cmap: autumn\n    overlay_alpha: 1\n'
+                   '    n_slices: 3\n    dpi: 60\n'
                    '  Fixed MRI files:\n'
                    '    images:\n'
                    '      template: {name: Analysis image, path: series/001-raw.nii.gz}\n'

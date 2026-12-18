@@ -75,9 +75,12 @@ def test_named_geometry_and_mosaic_reject_unaligned_or_invalid_selections(tmp_pa
     assert geometry["alignment"]["shifted"] == []
     assert geometry["headers"]["upper"]["frames"] == 2
     assert "missing" in geometry["errors"]
+    assert "shifted" in geometry["stackable"]["base"]
+    resampled, result = cache.named_mosaic(paths, task, "base", ["shifted"], {}, style)
+    assert resampled.is_file() and result == "generated"
     with pytest.raises(ValueError, match="matching coded millimetre grids"):
-        cache.named_mosaic(paths, task, "base", ["shifted"], {}, style)
-    # A separate pane can show a different grid.
+        cache.named_mosaic(paths, task, "shifted", [], {}, style, paired_reference="base")
+    # A separate pane still shows its native grid.
     path, _ = cache.named_mosaic(paths, task, "shifted", [], {}, style, overlay_pane=True)
     assert path.is_file()
     with pytest.raises(ValueError, match="available range"):

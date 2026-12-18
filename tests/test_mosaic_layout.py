@@ -146,7 +146,7 @@ def test_oblique_volumes_on_opposite_sides_of_an_orientation_tie_remain_independ
     result = geometry(paths)
     assert not result["errors"]
     assert list(result["headers"]) == ["underlay", "overlay"]
-    assert not result["combined"]
+    assert result["combined"] and not result["aligned"]
 
 
 def test_manual_oblique_coordinates_resolve_to_the_labelled_slice_centres():

@@ -22,7 +22,7 @@ MRI tasks accept 3D and 4D NIfTI-1/2 (`.nii` or `.nii.gz`), including scalar map
 
 Define MRI inputs under `images`. Give each entry a stable ID, a display `name`, and either a `path` or a built-in `reference`. Use the IDs to select which image starts as the underlay and which ones start as overlays.
 
-Combined view requires matching coded coordinate spaces and voxel grids, with spatial units set to millimetres in each image header. Select **View separately** when spatial units are unset or the grids differ.
+Stacked images require compatible coded coordinate spaces, overlapping fields of view, and spatial units set to millimetres. Different voxel grids within that space are resampled onto the base image using nearest-neighbor sampling. Select **View separately** when coordinate spaces or units are incompatible, or when coded transforms disagree. Image headers must describe the same physical space for resampling to be meaningful. Anatomical registration requires a registration transform.
 
 ```yaml
 tasks:
@@ -60,7 +60,7 @@ tasks:
     default_overlays: [warped]
 ```
 
-Use `mni152-2009c-asym-2mm-mask` to select the matching mask. References are installed with the wheel and resolve independently of `dataset.root` or `dataset.inventory`. Use the same template space as your registration pipeline. Differing grids open separately until they are compatible for stacking. [TemplateFlow source and license](https://www.templateflow.org/templates/MNI152NLin2009cAsym/)
+Use `mni152-2009c-asym-2mm-mask` to select the matching mask. References are installed with the wheel and resolve independently of `dataset.root` or `dataset.inventory`. Use the same template space as your registration pipeline. Compatible images on differing grids can stack using display resampling. [TemplateFlow source and license](https://www.templateflow.org/templates/MNI152NLin2009cAsym/)
 
 Use a `figures` task to open saved PNG, JPEG, or SVG images. Each entry has a `path` and optional `name`. Each figure can have its own case pattern. Use `scope: cohort` with fixed figure paths for dataset-level figures.
 

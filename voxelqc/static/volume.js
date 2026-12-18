@@ -184,6 +184,16 @@ function binaryMask(image) {
   return active;
 }
 
+function nativeVoxel(source, mm) {
+  const [x, y, z] = source.mm2vox(mm, true);
+  const matrix = source.toRASvox;
+  const native = source.permRAS.every((value, axis) => value === axis + 1) ? [x, y, z] :
+    [0, 1, 2].map(i => matrix[i]*x + matrix[4+i]*y + matrix[8+i]*z + matrix[12+i]);
+  if (native.some((value, axis) => !Number.isFinite(value) || value < -.5 || value > source.hdr.dims[axis + 1] - .5))
+    return null;
+  return native.map((value, axis) => Math.min(Math.floor(value + .5), source.hdr.dims[axis + 1] - 1));
+}
+
 function outlineLayer(nv, mask) {
   const [width, height, depth] = mask.hdr.dims.slice(1, 4);
   const plane = width * height;
@@ -518,8 +528,12 @@ export async function mountVolume(canvas, location, layers, settings, signal, ti
     if (!nv.volumes.length || signal.aborted) return;
     const mm = position();
     const values = sourceVolumes.map((v) => {
-      const vox = v.mm2vox(mm);
-      const value = v.getValue(...vox);
+      const voxel = nativeVoxel(v, mm);
+      if (!voxel) return "Outside image";
+      const [x, y, z] = voxel;
+      const [, width, height] = v.hdr.dims;
+      const raw = v.img[x + width * (y + height * z)];
+      const value = (v.hdr.scl_slope || 1) * raw + (v.hdr.scl_inter || 0);
       if (Number.isNaN(value)) return "Missing (NaN)";
       if (!Number.isFinite(value)) return value > 0 ? "Invalid (+Infinity)" : "Invalid (-Infinity)";
       return Number.isSafeInteger(value) ? value : Number(value.toPrecision(12));
@@ -712,13 +726,7 @@ export async function mountVolume(canvas, location, layers, settings, signal, ti
       return !unavailableFrames[index];
     },
     voxel(index) {
-      const source = sourceVolumes[index];
-      const mm = Array.from(nv.frac2mm(nv.scene.crosshairPos)).slice(0, 3);
-      const [x,y,z] = Array.from(source.mm2vox(mm));
-      const matrix = source.toRASvox;
-      const native = source.permRAS.every((value, axis) => value === axis + 1) ? [x,y,z] :
-        [0,1,2].map(i => matrix[i]*x + matrix[4+i]*y + matrix[8+i]*z + matrix[12+i]);
-      return native.map((value, i) => Math.max(0, Math.min(Math.round(value), source.hdr.dims[i + 1] - 1)));
+      return nativeVoxel(sourceVolumes[index], position());
     },
     displayWindow(index) {
       const image = nv.volumes[index];

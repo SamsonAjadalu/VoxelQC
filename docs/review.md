@@ -19,7 +19,9 @@ For named MRI tasks, use **Underlay** to select one base or **None**, and check 
 
 The anatomy and brain mask shown here come from the ICBM 152 nonlinear asymmetric 2009c template by Fonov and colleagues, distributed through TemplateFlow. Copyright (C) 1993–2004 Louis Collins, McConnell Brain Imaging Centre, Montreal Neurological Institute, McGill University. [Template and license](https://www.templateflow.org/templates/MNI152NLin2009cAsym/)
 
-Aligned paired mosaics share slice positions and linked scrolling. Incompatible grids stay independent. In Interactive, **Mask outline** shows an aligned binary mask's boundary. **A/B blink** alternates aligned static images at the same position. When reduced motion is enabled, use manual A/B comparison. Inspect landmarks to assess alignment.
+In a stack, compatible images on different grids are resampled onto the base image. Interactive uses NiiVue's GPU resampling, and Mosaic uses nearest-neighbor sampling in the Python renderer. Source volumes and voxel values are preserved. Values outside a layer's field of view are unavailable. Verify anatomical registration before interpreting a resampled overlay.
+
+Paired mosaics with matching grids share slice positions and linked scrolling. Different grids stay independent in separate panes. In Interactive, **Mask outline** shows a binary mask's boundary. **A/B blink** alternates static images at the same position. When reduced motion is enabled, use manual A/B comparison. Inspect landmarks to assess alignment.
 
 For a signed overlay, **Hide below magnitude** hides values near zero on both sides and **Full color at magnitude** sets where the color reaches full strength. Leave the latter blank for automatic scaling.
 

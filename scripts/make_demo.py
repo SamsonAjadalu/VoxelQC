@@ -20,11 +20,11 @@ def generate(root):
     overlay[19:22, 11:14, 14:17] = 4
     overlay[9:12, 15:18, 8:11] = -3
     affine = np.array([[-2,0,0,30], [0,2,0,-28], [0,0,2,-24], [0,0,0,1]], dtype=float)
-    def volume(path, data, transform):
+    def volume(path, data, transform, space=1):
         im = nib.Nifti1Image(data, transform)
         im.header.set_xyzt_units("mm")
-        im.set_qform(transform,1)
-        im.set_sform(transform,1)
+        im.set_qform(transform,space)
+        im.set_sform(transform,space)
         nib.save(im,path)
     for path in ("001/visit-A","001/visit-B","010/visit-A","002"):
         folder = root / path
@@ -36,7 +36,7 @@ def generate(root):
         volume(folder / "mask.nii.gz", brain.astype("uint8"), affine)
         shifted = affine.copy()
         shifted[0,3] += 18
-        volume(folder / "shifted.nii.gz", base, shifted)
+        volume(folder / "shifted.nii.gz", base, shifted, space=4)
     svg = '<svg xmlns="http://www.w3.org/2000/svg" width="320" height="120" viewBox="0 0 320 120"><rect width="320" height="120" fill="#151719"/><path fill="none" stroke="#a7d6dd" stroke-width="3" d="M0 70 L65 40 100 56 140 16 186 90 240 47 320 53"/></svg>'
     (qc / "cohort.svg").write_text(svg)
     rows = ["subject\tsession\trun\tmean_signal\tdisplacement"]

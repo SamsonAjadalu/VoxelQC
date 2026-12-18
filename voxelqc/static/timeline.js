@@ -82,7 +82,7 @@ export function mountVoxelTrace(url, title, frames, frame, target, select, voxel
   };
   function sample() {
     if (!visible || node.hidden || signal.aborted) return;
-    const key = voxel().join("/");
+    const key = voxel()?.join("/") ?? null;
     if (key === last) return;
     last = key;
     clearTimeout(timer);
@@ -90,6 +90,11 @@ export function mountVoxelTrace(url, title, frames, frame, target, select, voxel
     data = undefined;
     trace.removeAttribute("d");
     cursor.setAttribute("visibility", "hidden");
+    if (key === null) {
+      readout.textContent = "Outside image field of view";
+      update();
+      return;
+    }
     readout.textContent = "Reading voxel…";
     update();
     request = new AbortController();

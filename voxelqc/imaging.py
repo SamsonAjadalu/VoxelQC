@@ -128,10 +128,34 @@ def set_interactive_affine(image, affine, info):
         image.set_qform(None, code=0)
 
 
+def same_space(a, b):
+    return (not a["conflicting"] and not b["conflicting"] and a["space"] > 0
+            and a["space"] == b["space"] and a["unit"] == b["unit"] == "mm")
+
+
 def aligned(a, b):
-    return (not a["conflicting"] and not b["conflicting"] and a["space"] > 0 and a["space"] == b["space"] and a["unit"] == b["unit"] == "mm"
-            and a["shape"] == b["shape"] and a["axes"] == b["axes"] and np.allclose(a["affine"], b["affine"],
+    return (same_space(a, b) and a["shape"] == b["shape"] and a["axes"] == b["axes"] and np.allclose(a["affine"], b["affine"],
                 atol=mosaic.AFFINE_ATOL, rtol=mosaic.AFFINE_RTOL))
+
+
+def stack_compatible(a, b):
+    if not same_space(a, b):
+        return False
+    # Reject fields of view separated along either image's voxel axes. A
+    # matching coordinate code permits display resampling, not registration.
+    for reference, source in ((a, b), (b, a)):
+        transform = np.linalg.solve(reference["affine"], source["affine"])
+        center = (np.asarray(source["shape"]) - 1) / 2
+        center = nib.affines.apply_affine(transform, center)
+        radius = np.abs(transform[:3, :3]) @ (np.asarray(source["shape"]) / 2)
+        if np.any(center + radius <= -.5) or np.any(center - radius >= np.asarray(reference["shape"]) - .5):
+            return False
+    return True
+
+
+def resampling_plan(headers, base, overlays):
+    layers = [layer for layer in overlays if not aligned(headers[base], headers[layer])]
+    return {"method": "nearest", "target": base, "overlays": layers} if layers else None
 
 
 def geometry(paths):
@@ -144,7 +168,8 @@ def geometry(paths):
                 errors[k] = str(exc)
     def matches(k, reference="underlay"):
         return k in geometry and reference in geometry and aligned(geometry[reference], geometry[k])
-    result = dict(headers=geometry, errors=errors, combined=bool(matches("overlay")),
+    combined = "underlay" in geometry and "overlay" in geometry and stack_compatible(geometry["underlay"], geometry["overlay"])
+    result = dict(headers=geometry, errors=errors, combined=bool(combined), aligned=bool(matches("overlay")),
                   mask=bool(matches("mask")), overlay_mask=bool(matches("mask", "overlay")))
     if "output" in paths:
         try:
@@ -163,12 +188,16 @@ def named_geometry(paths):
             errors[image_id] = str(exc)
     entries = list(headers.items())
     alignment = {image_id: [] for image_id, _ in entries}
+    stackable = {image_id: [] for image_id, _ in entries}
     for index, (image_id, info) in enumerate(entries):
         for peer, peer_info in entries[:index]:
             if aligned(info, peer_info):
                 alignment[image_id].append(peer)
                 alignment[peer].append(image_id)
-    return dict(headers=headers, errors=errors, alignment=alignment)
+            if stack_compatible(info, peer_info):
+                stackable[image_id].append(peer)
+                stackable[peer].append(image_id)
+    return dict(headers=headers, errors=errors, alignment=alignment, stackable=stackable)
 
 
 def settings_for(task, changes):
@@ -263,13 +292,35 @@ def series_frame(path, index, mask=None, interactive=False):
     return frame
 
 
-def pixels(path, frame_index=None, allow_empty_series=False):
+def pixels(path, frame_index=None, allow_empty_series=False, canonical=True):
     image = mosaic.load_spatial_image(path) if frame_index is None else series_frame(path, frame_index)
-    image = nib.as_closest_canonical(image)
+    if canonical:
+        image = nib.as_closest_canonical(image)
     data = np.asarray(image.dataobj, dtype=np.result_type(image.get_data_dtype(), np.float32))
     if not (allow_empty_series and frame_index is not None) and not np.isfinite(data).any():
         raise ValueError(f"{path.name} contains no finite voxels")
     return image, data
+
+
+def resample_nearest(volume, source_affine, target_image):
+    """Sample source voxel centers in the target grid, leaving exterior transparent."""
+    transform = np.linalg.solve(source_affine, target_image.affine)
+    shape = target_image.shape[:3]
+    result = np.full(shape, np.nan, dtype=volume.dtype)
+    x, y = np.ogrid[:shape[0], :shape[1]]
+    offsets = [row[0] * x + row[1] * y + row[3] for row in transform[:3]]
+    source_shape = volume.shape
+    # One plane at a time bounds temporary coordinate memory even for large MRI grids.
+    for z in range(shape[2]):
+        coords = [offset + transform[axis, 2] * z for axis, offset in enumerate(offsets)]
+        inside = np.ones(shape[:2], dtype=bool)
+        indices = []
+        for coord, size in zip(coords, source_shape):
+            inside &= (coord >= -.5) & (coord <= size - .5)
+            indices.append(np.clip(np.floor(coord + .5), 0, size - 1).astype(np.intp))
+        plane = volume[tuple(indices)]
+        result[:, :, z] = np.where(inside, plane, np.nan)
+    return result
 
 
 def validate_mask(mask):
@@ -354,7 +405,7 @@ def mosaic_limits(data, window, overlay=False):
 
 
 def draw_named(path, sources, underlay, overlays, names, settings, layer_settings, frame_indices,
-               columns, paired_reference, overlay_pane):
+               columns, paired_reference, overlay_pane, resampling=None):
     options = {**dict.fromkeys(RENDER), **mosaic.DEFAULTS, **settings}
     base_window = named_window(options, layer_settings.get(underlay, {}), overlay=overlay_pane)
     image, base = pixels(sources[underlay], frame_indices.get(underlay), allow_empty_series=True)
@@ -375,19 +426,33 @@ def draw_named(path, sources, underlay, overlays, names, settings, layer_setting
     if base_window["signed"] and not empty:
         add_signed(underlay, base, base_window)
     for image_id in overlays:
-        _, volume = pixels(sources[image_id], frame_indices.get(image_id), allow_empty_series=True)
         window = named_window(options, layer_settings.get(image_id, {}), overlay=True, stacked=True)
         if not window["opacity"]:
             continue
+        resampled = resampling is not None and image_id in resampling["overlays"]
+        source_image, volume = pixels(sources[image_id], frame_indices.get(image_id), allow_empty_series=True,
+                                      canonical=not resampled)
         if not np.isfinite(volume).any():
             notices.append(f"{names[image_id]} contains no finite voxels")
             continue
         if window["signed"]:
+            if resampled:
+                # Use the native intensity range, including extrema outside the target.
+                magnitude = np.abs(volume)
+                visible = np.isfinite(volume) & (magnitude > 0) & (magnitude >= window["signed_threshold"])
+                if window["signed_max"] is None and visible.any():
+                    window["signed_max"] = float(magnitude[visible].max())
+                volume = resample_nearest(volume, source_image.affine, image)
             add_signed(image_id, volume, window)
         elif np.any(np.isfinite(volume) & (volume != 0)):
             low, high = mosaic_limits(volume, window, overlay=True)
+            if resampled:
+                # Padding is part of the source image, so determine it before
+                # cropping to the target field of view (including enclosed zeros).
+                volume = np.ma.filled(mosaic.trim_exterior_padding(volume, low, high), np.nan)
+                volume = resample_nearest(volume, source_image.affine, image)
             stack.append(mosaic.MosaicOverlay(volume, window["cmap"], low, high, window["opacity"],
-                                              names[image_id], trim_padding=True))
+                                              names[image_id], trim_padding=not resampled))
 
     reference_image, reference = image, base
     if paired_reference is not None and paired_reference != underlay:
@@ -500,8 +565,8 @@ class Cache:
         if mode not in {"combined", "overlay", "underlay"}:
             raise ValueError("Unknown mosaic display")
         if mode == "combined" and not geom["combined"]:
-            raise ValueError("Combined requires matching coded millimetre grids")
-        paired = paired and geom["combined"] and mode in {"underlay", "overlay"}
+            raise ValueError("Combined requires compatible coded millimetre coordinates")
+        paired = paired and geom["aligned"] and mode in {"underlay", "overlay"}
         sources = {k: paths[k] for k in ("underlay", "overlay") if k in paths and (mode == k or mode == "combined")}
         if paired and mode == "overlay":
             sources["underlay"] = paths["underlay"]
@@ -523,7 +588,7 @@ class Cache:
                 sources["mask"] = paths["mask"]
             elif mode == "combined":
                 raise ValueError(geom["errors"].get("mask", "Mask grid differs from volume"))
-        primary = "combined" if geom["combined"] else "underlay"
+        primary = "combined" if geom["aligned"] else "underlay"
         saved = paths.get("output")
         if (allow_prepared and saved and not frame_indices and not paired and (columns is None or not sources)
                 and not changes and mask_on and mode == primary and png_ok(saved)):
@@ -538,8 +603,17 @@ class Cache:
                 return saved, "prepared"
         if role not in geom["headers"]:
             raise ValueError(geom["errors"].get(role, f"Missing {role}"))
-        key = digest((RENDERER, mode, paired, columns, {k: version(p) for k, p in sources.items()},
-                      settings, frame_indices))
+        resampling = resampling_plan(geom["headers"], "underlay", ["overlay"]) if mode == "combined" else None
+        stamps = {k: version(p) for k, p in sources.items()}
+        key = digest((RENDERER, mode, paired, columns, stamps, settings, frame_indices, resampling))
+        if resampling:
+            def write(dest):
+                draw_named(dest, sources, "underlay", ["overlay"],
+                           {role: task.get("options", {}).get(role + "_name", role.title()) for role in ("underlay", "overlay")},
+                           settings, {}, frame_indices, columns, None, False, resampling)
+                if any(version(source) != stamps[role] for role, source in sources.items()):
+                    raise ValueError("Source image changed while drawing the mosaic")
+            return self.get(key, ".png", write, png_ok)
         return self.get(key, ".png", lambda p: draw(p, sources, mode, settings, paired, columns, frame_indices),
                         png_ok)
 
@@ -555,8 +629,11 @@ class Cache:
         paths = {image_id: paths[image_id] for image_id in sources}
         stamps = {image_id: version(path) for image_id, path in paths.items()}
         headers = {image_id: header(stamp, allow_series=True) for image_id, stamp in stamps.items()}
-        if any(not aligned(headers[underlay], headers[image_id]) for image_id in sources if image_id != underlay):
-            raise ValueError("Combined and linked mosaics require matching coded millimetre grids")
+        if any(not stack_compatible(headers[underlay], headers[image_id]) for image_id in overlays):
+            raise ValueError("Combined requires compatible coded millimetre coordinates")
+        if paired_reference is not None and not aligned(headers[underlay], headers[paired_reference]):
+            raise ValueError("Linked mosaics require matching coded millimetre grids")
+        resampling = resampling_plan(headers, underlay, overlays)
         frames = {} if frames is None else frames
         if not isinstance(frames, dict) or frames.keys() - paths.keys():
             raise ValueError("Requested frame does not belong to this mosaic")
@@ -572,11 +649,11 @@ class Cache:
         overrides = {image_id: overrides[image_id] for image_id in layers if overrides.get(image_id)}
         # File dictionaries hash in ID order, so include the visible stack separately.
         key = digest((RENDERER, "named", layers, paired_reference, overlay_pane, columns, stamps,
-                      settings, overrides, frame_indices, {image_id: names[image_id] for image_id in layers}))
+                      settings, overrides, frame_indices, {image_id: names[image_id] for image_id in layers}, resampling))
 
         def write(dest):
             draw_named(dest, paths, underlay, overlays, names, settings, overrides, frame_indices,
-                       columns, paired_reference, overlay_pane)
+                       columns, paired_reference, overlay_pane, resampling)
             if any(version(path) != stamps[image_id] for image_id, path in paths.items()):
                 raise ValueError("Source image changed while drawing the mosaic")
 

@@ -14,11 +14,12 @@ export function resolveNamedLayers(images, geometry, choices) {
   if (underlay !== null) selected.unshift(underlay);
   const base = selected[0] ?? null;
   const aligned = new Set(base === null ? [] : geometry.alignment[base] ?? []);
-  const overlays = selected.slice(1).filter(id => aligned.has(id));
+  const stackable = new Set(base === null ? [] : geometry.stackable[base] ?? []);
+  const overlays = selected.slice(1).filter(id => stackable.has(id));
   const peers = readable.filter(id => id !== base);
   const comparison = peers.includes(choices.comparison) ? choices.comparison :
     peers.find(id => choices.overlays.has(id)) ?? peers[0] ?? null;
-  return {underlay, base, aligned, overlays, comparison, selected};
+  return {underlay, base, aligned, stackable, overlays, comparison, selected};
 }
 
 export function namedPaneLayers(resolved, pane) {

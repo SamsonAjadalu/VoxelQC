@@ -135,7 +135,15 @@ const isNamedOverlay = (id) => id !== namedView.underlay;
 const scanLabel = (pane) => usesNamedLayers() && pane !== "combined" ? layerLabel(paneLayers(pane)[0]) : label(task, pane);
 const alignedPanes = () => usesNamedLayers()
   ? namedView.aligned.has(namedView.comparison)
-  : geom.combined;
+  : geom.aligned;
+
+function resamplingEvidence() {
+  if (display !== "combined") return {};
+  const target = usesNamedLayers() ? namedView.base : "underlay";
+  const overlays = usesNamedLayers() ? namedView.overlays.filter(id => !namedView.aligned.has(id))
+    : geom.aligned ? [] : ["overlay"];
+  return overlays.length ? {resampling:{method:"nearest", target, overlays}} : {};
+}
 
 function layerChoices() {
   if (!taskLayers.has(task.name)) taskLayers.set(task.name, initialLayerChoices(task));
@@ -848,6 +856,7 @@ function captureEvidence() {
     .flatMap(([role, timeline]) => timeline.revision() ? [[role, timeline.revision()]] : [])));
   const named = usesNamedLayers();
   return {display, positions, zoom, cameras, mask, settings:named ? snapshotSettings() : {...changes},
+    ...resamplingEvidence(),
     ...(Object.keys(timelineRevisions).length ? {timeline_revisions:timelineRevisions} : {}),
     ...(pagedInteractiveGrid() ? {grid_page:gridPage} : {}),
     frames:Object.assign({}, ...volumes.map(volume => volume.frameSettings())),
@@ -870,6 +879,7 @@ function mosaicBookmark(panes, elements, columns) {
   if (maskOn && maskApplies(false)) sources.push("mask");
   const named = usesNamedLayers();
   return {mode:"mosaic", display, columns:columns ?? 0, frames:mosaicFrames(roles), mask:maskOn && maskApplies(false),
+    ...resamplingEvidence(),
     settings:snapshotSettings(), prepared, ...(named ? {layers:namedSnapshot()} : {}),
     offsets:Object.fromEntries(panes.map(role => [role, {x:0,y:0}])),
     sources:Object.fromEntries(sources.map(role => [role, evidenceRevision(geom, role, "mosaic")]))};
@@ -914,8 +924,11 @@ async function openEvidence(c, evidence, output) {
       if (storedChecks && !same(storedChecks, ids.filter(id => storedChecks.includes(id))))
         throw new Error("The saved layers are no longer configured in the same order.");
       const checked = new Set(storedChecks ?? choices.overlays);
-      if (!storedChecks && ["combined", "underlay"].includes(evidence.display)) {
-        for (const id of fresh.alignment[underlay] ?? []) checked.delete(id);
+      if (["combined", "underlay"].includes(evidence.display)) {
+        const base = evidence.layers.base ?? underlay;
+        // An earlier view may have checked layers that were restricted to
+        // separate panes. Reopen only the layers actually recorded in its stack.
+        for (const id of fresh.stackable[base] ?? []) checked.delete(id);
         for (const id of overlays) checked.add(id);
       }
       const next = {underlay, overlays:checked, comparison:comparison ?? choices.comparison, selected};
@@ -1419,7 +1432,7 @@ function maskApplies(interactive) {
   const shared = geom.mask && geom.overlay_mask;
   if (display === "combined") return shared;
   if (interactive) return false;
-  if (display === "side_by_side") return geom.combined ? shared : geom.mask || geom.overlay_mask;
+  if (display === "side_by_side") return geom.aligned ? shared : geom.mask || geom.overlay_mask;
   return display === "overlay" ? geom.overlay_mask : geom.mask;
 }
 function displayedLayers() {
@@ -1548,7 +1561,7 @@ function showNamedLayerDisplays(signal, changeDisplay) {
     const row = el("div", null, {class:"layer-overlay-row"});
     row.append(input, choose);
     if (!available) row.append(el("small", "Unavailable for this case"));
-    else if (namedView.base && id !== namedView.base && !namedView.aligned.has(id))
+    else if (namedView.base && id !== namedView.base && !namedView.stackable.has(id))
       row.append(el("small", "View separately only"));
     overlays.append(row);
   }
@@ -1584,7 +1597,7 @@ function showLayerDisplays(roles, signal, changeDisplay) {
   };
   const row = el("div", null, {class:"layer-overlay-row"});
   row.append(input, el("label", name, {for:input.id}));
-  if (!geom.combined) row.append(el("small", "Different grid · Side by side only"));
+  if (!geom.combined) row.append(el("small", "Incompatible coordinates · Side by side only"));
   combined.append(row);
   const pair = layerDropdown(target, modeButton("side_by_side"), "side_by_side", "Choose comparison image");
   if (roles.includes("overlay"))
@@ -2169,7 +2182,7 @@ function mosaicUrl(role, draft = changes, useMask = maskOn, columns = mosaicColu
     if (imageMode === "combined" && isNamedOverlay(layers[0])) params.set("base_overlay", "1");
     return "/api/mosaic/" + item.id + "/" + imageMode + ".png?" + params;
   }
-  const paired = display === "side_by_side" && geom.combined;
+  const paired = display === "side_by_side" && geom.aligned;
   if (paired) params.set("pair", "1");
   const layers = role === "combined" || (role === "overlay" && paired) ? ["underlay", "overlay"] : [role];
   for (const [layer, frame] of Object.entries(mosaicFrames(layers))) params.set(layer + "_frame", frame);
@@ -2737,7 +2750,7 @@ async function showView(prepared = new Map(), retryPosition = false, preserveSet
       notices.push("Conflicting coded transforms. The viewer uses sform. Check the source geometry before reviewing.");
     if (isMRI && !named && mode === "interactive" && !hasVolume)
       notices.push("Only a prepared mosaic is available for this case.");
-    if (isMRI && !named && !interactive && display === "side_by_side" && geom.combined && item.assets.mask && !maskApplies(false))
+    if (isMRI && !named && !interactive && display === "side_by_side" && geom.aligned && item.assets.mask && !maskApplies(false))
       notices.push("The mask must match both grids. Showing both panes without a mask.");
     if (isMRI && !named && display === "combined" && maskOn && item.assets.mask && !maskApplies(interactive))
       notices.push("The mask is unreadable or differs from the image grids. Showing Combined without the mask.");
@@ -2760,10 +2773,12 @@ async function showView(prepared = new Map(), retryPosition = false, preserveSet
       const missing = task.images.filter(({id}) => choice.overlays.has(id) && !Object.hasOwn(geom.headers, id));
       if (missing.length) notices.push("Unavailable for this case · " + missing.map(image => image.name).join(", "));
       if (["underlay", "combined"].includes(display)) {
-        const separateOnly = namedView.selected.filter(id => id !== namedView.base && !namedView.aligned.has(id));
+        const separateOnly = namedView.selected.filter(id => id !== namedView.base && !namedView.stackable.has(id));
         if (separateOnly.length) notices.push("View separately only · " + separateOnly.map(id => layerLabel(id)).join(", "));
       }
     }
+    if (isMRI && resamplingEvidence().resampling)
+      notices.push("Different voxel grids · resampled using image headers. Verify anatomical registration.");
     $("view-notice").textContent = notices.join(" ");
     function changeMode(next) {
       preferredMode = next;
@@ -2990,7 +3005,7 @@ async function showView(prepared = new Map(), retryPosition = false, preserveSet
           canvas.addEventListener("pointerdown", activate, {signal});
           canvas.addEventListener("focus", activate, {signal});
         }
-        v.positionKey = named ? (pair && alignedPanes() ? namedView.underlay : spec[0]) : geom.combined ? "aligned" : r;
+        v.positionKey = named ? (pair && alignedPanes() ? namedView.underlay : spec[0]) : geom.aligned ? "aligned" : r;
         v.role = r;
         const previousPosition = volumePositions.get(v.positionKey);
         const linkedPeer = pair && alignedPanes() ? volumes[0] : null;

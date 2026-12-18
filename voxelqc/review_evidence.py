@@ -3,7 +3,7 @@
 import math
 import re
 
-from .imaging import geometry, named_geometry, settings_for, validate_layer_settings
+from .imaging import geometry, named_geometry, resampling_plan, settings_for, validate_layer_settings
 
 
 DISPLAY_PANES = {
@@ -11,6 +11,12 @@ DISPLAY_PANES = {
     "side_by_side": {"underlay", "overlay"},
 }
 INTERACTIVE_GRID_PAGE_SIZE = 6
+
+
+def validate_resampling(evidence, headers, base, overlays):
+    expected = resampling_plan(headers, base, overlays) if overlays else None
+    if evidence.get("resampling") != expected or (expected is None and "resampling" in evidence):
+        raise ValueError("Invalid saved view resampling")
 
 
 def validate_evidence(evidence, task, paths):
@@ -27,7 +33,7 @@ def validate_evidence(evidence, task, paths):
     if isinstance(evidence, dict) and evidence.get("mode") == "mosaic":
         return validate_mosaic_evidence(evidence, task, paths)
     required = {"display", "positions", "frames", "sources", "mask", "settings"}
-    if not isinstance(evidence, dict) or set(evidence) - {"appearance", "zoom", "cameras"} != required:
+    if not isinstance(evidence, dict) or set(evidence) - {"appearance", "zoom", "cameras", "resampling"} != required:
         raise ValueError("Invalid saved view")
     display, positions, frames, sources, mask, settings = (
         evidence[key] for key in ("display", "positions", "frames", "sources", "mask", "settings")
@@ -52,6 +58,7 @@ def validate_evidence(evidence, task, paths):
     headers = current["headers"]
     if roles - headers.keys() or (display == "combined" and not current["combined"]):
         raise ValueError("The saved view's image layers are unavailable")
+    validate_resampling(evidence, headers, "underlay", ["overlay"] if display == "combined" else [])
     if mask and (display != "combined" or not current["mask"] or not current["overlay_mask"]):
         raise ValueError("The saved view's mask is unavailable")
     appearance = evidence.get("appearance", {})
@@ -75,7 +82,7 @@ def validate_named_evidence(evidence, task, paths):
     common = {"display", "frames", "sources", "mask", "settings", "layers", "zoom"}
     mosaic = isinstance(evidence, dict) and evidence.get("mode") == "mosaic"
     fields = ({"mode", "columns", "offsets", "prepared"} if mosaic else {"positions", "cameras"})
-    optional = set() if mosaic else {"appearance", "grid_page"}
+    optional = {"resampling"} if mosaic else {"appearance", "grid_page", "resampling"}
     if not isinstance(evidence, dict) or set(evidence) - optional != common | fields or evidence["mask"] is not False:
         raise ValueError("Invalid saved named image view")
     display = evidence["display"]
@@ -96,12 +103,13 @@ def validate_named_evidence(evidence, task, paths):
         raise ValueError("The saved view's layers are no longer configured in the same order")
     current = named_geometry(paths)
     headers = current["headers"]
+    compatible = current["stackable" if "resampling" in evidence else "alignment"]
     if "checked" in layers:
-        panes, rendered = named_layer_presentation(display, layers, ids, current)
+        panes, rendered = named_layer_presentation(display, layers, ids, current, compatible)
         base = layers["base"]
     else:
         if (display == "grid" or underlay not in headers
-                or set(overlays) - set(current["alignment"][underlay])):
+                or set(overlays) - set(compatible[underlay])):
             raise ValueError("The saved view's image layers are unavailable")
         panes = DISPLAY_PANES[display]
         base = underlay
@@ -110,6 +118,7 @@ def validate_named_evidence(evidence, task, paths):
             rendered.append(comparison)
     if set(rendered) - headers.keys():
         raise ValueError("The saved view's image layers are unavailable")
+    validate_resampling(evidence, headers, base, overlays)
     if "grid_page" in evidence:
         page = evidence["grid_page"]
         if display != "grid" or type(page) is not int or not 0 <= page * INTERACTIVE_GRID_PAGE_SIZE < len(rendered):
@@ -153,7 +162,7 @@ def validate_named_evidence(evidence, task, paths):
     validate_layer_settings({**task, "settings": settings_for(task, reset_settings)}, layers["settings"])
 
 
-def named_layer_presentation(display, layers, ids, current):
+def named_layer_presentation(display, layers, ids, current, compatible):
     underlay, checked, base, overlays, comparison = (
         layers[key] for key in ("underlay", "checked", "base", "overlays", "comparison")
     )
@@ -178,8 +187,7 @@ def named_layer_presentation(display, layers, ids, current):
         return DISPLAY_PANES[display], [underlay, comparison]
     if not visible or base != visible[0]:
         raise ValueError("The saved view's base has changed")
-    aligned = current["alignment"][base]
-    if overlays != [layer for layer in visible[1:] if layer in aligned]:
+    if overlays != [layer for layer in visible[1:] if layer in compatible[base]]:
         raise ValueError("The saved view's image layers are unavailable")
     return DISPLAY_PANES[display], [base, *overlays]
 
@@ -205,7 +213,7 @@ def valid_camera(camera):
 
 def validate_mosaic_evidence(evidence, task, paths):
     required = {"mode", "display", "frames", "sources", "mask", "settings", "columns", "zoom", "offsets", "prepared"}
-    if set(evidence) != required:
+    if set(evidence) - {"resampling"} != required:
         raise ValueError("Invalid saved Mosaic view")
     display, sources, frames, settings, offsets, prepared = (
         evidence[key] for key in ("display", "sources", "frames", "settings", "offsets", "prepared")
@@ -223,18 +231,19 @@ def validate_mosaic_evidence(evidence, task, paths):
     current = geometry(paths)
     headers = current["headers"]
     roles = {"underlay", "overlay"} if display == "combined" else panes
-    primary = "combined" if current["combined"] else "underlay"
+    primary = "combined" if current["aligned"] else "underlay"
     if (not isinstance(prepared, list) or prepared not in ([], [primary])
             or (prepared and (primary not in panes or not current.get("output_revision")
-                              or (display == "side_by_side" and current["combined"])))):
+                              or (display == "side_by_side" and current["aligned"])))):
         raise ValueError("Invalid saved prepared mosaic")
     if (roles - headers.keys() - set(prepared)) or (display == "combined" and not current["combined"]):
         raise ValueError("The saved view's image layers are unavailable")
+    validate_resampling(evidence, headers, "underlay", ["overlay"] if display == "combined" else [])
     image_roles = roles & headers.keys()
     revisions = {role: headers[role]["source_revision"] for role in image_roles}
     if prepared:
         revisions["output"] = current["output_revision"]
-    shared_grid = display == "combined" or (display == "side_by_side" and current["combined"])
+    shared_grid = display == "combined" or (display == "side_by_side" and current["aligned"])
     if shared_grid:
         has_mask = current["mask"] and current["overlay_mask"]
         if display == "combined" and evidence["mask"] and "mask" in paths and not has_mask:
