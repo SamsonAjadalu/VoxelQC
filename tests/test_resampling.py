@@ -46,6 +46,8 @@ def test_stack_compatibility_distinguishes_space_and_grid(tmp_path):
     info = named_geometry(paths)
     assert info["alignment"]["base"] == ["identical"]
     assert info["stackable"]["base"] == ["identical", "coarse", "rotated"]
+    assert info["stack_errors"]["base"] == {"far": "Fields of view do not overlap", "template": "Different coded coordinate spaces",
+                                          "uncoded": "Uncoded spatial transform", "unknown_unit": "Spatial units must be millimetres"}
     task = {"name": "Images", "images": [{"id": key, "name": key} for key in paths], "settings": {"n_slices": 2}}
     cache = Cache(tmp_path / "cache")
     for excluded in ("template", "far", "uncoded", "unknown_unit"):

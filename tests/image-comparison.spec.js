@@ -180,7 +180,7 @@ test("blink evidence distinguishes images when both are overlays", async ({page}
     const canvas = document.createElement("canvas");
     frame.append(canvas);
     let active;
-    const volume = {hasBinaryOverlay: () => false, showComparison: id => { active = id; }};
+    const volume = {hasBinaryOverlay: () => false, hasFiniteVoxels: () => true, showComparison: id => { active = id; }};
     const layers = [
       {id:"first", role:"overlay", title:"First image"},
       {id:"second", role:"overlay", title:"Second image"},

@@ -128,19 +128,26 @@ def set_interactive_affine(image, affine, info):
         image.set_qform(None, code=0)
 
 
-def same_space(a, b):
-    return (not a["conflicting"] and not b["conflicting"] and a["space"] > 0
-            and a["space"] == b["space"] and a["unit"] == b["unit"] == "mm")
+def space_incompatibility(a, b):
+    if a["conflicting"] or b["conflicting"]:
+        return "Conflicting coded transforms"
+    if a["space"] <= 0 or b["space"] <= 0:
+        return "Uncoded spatial transform"
+    if a["space"] != b["space"]:
+        return "Different coded coordinate spaces"
+    if a["unit"] != "mm" or b["unit"] != "mm":
+        return "Spatial units must be millimetres"
+    return None
 
 
 def aligned(a, b):
-    return (same_space(a, b) and a["shape"] == b["shape"] and a["axes"] == b["axes"] and np.allclose(a["affine"], b["affine"],
+    return (space_incompatibility(a, b) is None and a["shape"] == b["shape"] and a["axes"] == b["axes"] and np.allclose(a["affine"], b["affine"],
                 atol=mosaic.AFFINE_ATOL, rtol=mosaic.AFFINE_RTOL))
 
 
-def stack_compatible(a, b):
-    if not same_space(a, b):
-        return False
+def stack_incompatibility(a, b):
+    if reason := space_incompatibility(a, b):
+        return reason
     # Reject fields of view separated along either image's voxel axes. A
     # matching coordinate code permits display resampling, not registration.
     for reference, source in ((a, b), (b, a)):
@@ -149,8 +156,12 @@ def stack_compatible(a, b):
         center = nib.affines.apply_affine(transform, center)
         radius = np.abs(transform[:3, :3]) @ (np.asarray(source["shape"]) / 2)
         if np.any(center + radius <= -.5) or np.any(center - radius >= np.asarray(reference["shape"]) - .5):
-            return False
-    return True
+            return "Fields of view do not overlap"
+    return None
+
+
+def stack_compatible(a, b):
+    return stack_incompatibility(a, b) is None
 
 
 def resampling_plan(headers, base, overlays):
@@ -168,8 +179,10 @@ def geometry(paths):
                 errors[k] = str(exc)
     def matches(k, reference="underlay"):
         return k in geometry and reference in geometry and aligned(geometry[reference], geometry[k])
-    combined = "underlay" in geometry and "overlay" in geometry and stack_compatible(geometry["underlay"], geometry["overlay"])
-    result = dict(headers=geometry, errors=errors, combined=bool(combined), aligned=bool(matches("overlay")),
+    have_pair = "underlay" in geometry and "overlay" in geometry
+    stack_error = stack_incompatibility(geometry["underlay"], geometry["overlay"]) if have_pair else None
+    result = dict(headers=geometry, errors=errors, combined=bool(have_pair and stack_error is None),
+                  aligned=bool(matches("overlay")), stack_error=stack_error,
                   mask=bool(matches("mask")), overlay_mask=bool(matches("mask", "overlay")))
     if "output" in paths:
         try:
@@ -189,15 +202,19 @@ def named_geometry(paths):
     entries = list(headers.items())
     alignment = {image_id: [] for image_id, _ in entries}
     stackable = {image_id: [] for image_id, _ in entries}
+    stack_errors = {image_id: {} for image_id, _ in entries}
     for index, (image_id, info) in enumerate(entries):
         for peer, peer_info in entries[:index]:
             if aligned(info, peer_info):
                 alignment[image_id].append(peer)
                 alignment[peer].append(image_id)
-            if stack_compatible(info, peer_info):
+            if reason := stack_incompatibility(info, peer_info):
+                stack_errors[image_id][peer] = reason
+                stack_errors[peer][image_id] = reason
+            else:
                 stackable[image_id].append(peer)
                 stackable[peer].append(image_id)
-    return dict(headers=headers, errors=errors, alignment=alignment, stackable=stackable)
+    return dict(headers=headers, errors=errors, alignment=alignment, stackable=stackable, stack_errors=stack_errors)
 
 
 def settings_for(task, changes):
@@ -280,7 +297,8 @@ def series_frame(path, index, mask=None, interactive=False):
             raise ValueError("Mask grid differs from volume")
         mask_data = np.asanyarray(mosaic.load_spatial_image(mask).dataobj)
         validate_mask(mask_data)
-        mosaic.validate_mask_coverage(data, mask_data)
+        if np.isfinite(data).any():
+            mosaic.validate_mask_coverage(data, mask_data)
         data = np.where((mask_data != 0) | ~np.isfinite(data), data, 0)
     frame = type(img)(data, img.affine, img.header.copy())
     frame.set_data_dtype(data.dtype)
@@ -292,14 +310,26 @@ def series_frame(path, index, mask=None, interactive=False):
     return frame
 
 
-def pixels(path, frame_index=None, allow_empty_series=False, canonical=True):
+def pixels(path, frame_index=None, allow_empty=False, canonical=True):
     image = mosaic.load_spatial_image(path) if frame_index is None else series_frame(path, frame_index)
     if canonical:
         image = nib.as_closest_canonical(image)
     data = np.asarray(image.dataobj, dtype=np.result_type(image.get_data_dtype(), np.float32))
-    if not (allow_empty_series and frame_index is not None) and not np.isfinite(data).any():
+    if not allow_empty and not np.isfinite(data).any():
         raise ValueError(f"{path.name} contains no finite voxels")
     return image, data
+
+
+def overlay_status(volume):
+    finite = np.isfinite(volume)
+    if not finite.any():
+        return "no-finite"
+    if not np.any(finite & (volume != 0)):
+        return "empty"
+    return None
+
+
+STACK_MESSAGES = {"no-finite": "contains no finite voxels", "empty": "contains no nonzero finite voxels"}
 
 
 def resample_nearest(volume, source_affine, target_image):
@@ -337,15 +367,17 @@ def draw(path, sources, mode, settings, paired=False, columns=None, frame_indice
                      column_cap=columns, output=path)
     role = "underlay" if mode == "combined" else mode
     image, base = pixels(sources[role], frame_indices.get(role))
-    overlay = pixels(sources["overlay"], frame_indices.get("overlay"))[1] if mode == "combined" else base
-    empty_overlay = not np.any(np.isfinite(overlay) & (overlay != 0))
+    overlay = pixels(sources["overlay"], frame_indices.get("overlay"), allow_empty=True)[1] if mode == "combined" else base
+    status = overlay_status(overlay)
+    empty_overlay = status is not None
+    stack_status = {"overlay": status} if status and mode in {"combined", "overlay"} else {}
     if mode == "overlay":
         args.underlay_cmap = args.overlay_cmap
         args.underlay_vmin, args.underlay_vmax = args.vmin, args.vmax
     mask = pixels(sources["mask"])[1] if "mask" in sources else None
     if mask is not None:
         validate_mask(mask)
-    if mode == "combined":
+    if mode == "combined" and status != "no-finite":
         mosaic.validate_mask_coverage(overlay, mask)
     args.signed_overlay = args.signed_overlay and mode != "underlay"
     if args.signed_overlay and mode == "overlay":
@@ -369,7 +401,7 @@ def draw(path, sources, mode, settings, paired=False, columns=None, frame_indice
         limits = mosaic.workspace_limits(overlay, overlay=True, mask=mask)
     signed = None
     notices = []
-    if args.signed_overlay:
+    if args.signed_overlay and status != "no-finite":
         threshold = args.signed_threshold
         visible = np.isfinite(overlay) & (np.abs(overlay) >= threshold) & (overlay != 0)
         if mask is not None:
@@ -382,7 +414,7 @@ def draw(path, sources, mode, settings, paired=False, columns=None, frame_indice
     shown_base = np.zeros_like(base) if args.signed_overlay and mode == "overlay" else base
     try:
         mosaic.render(args, shown_base, overlay, mask, views, *limits, signed, empty_overlay,
-                      stack_notices=notices)
+                      stack_notices=notices, stack_status=stack_status)
     finally:
         mosaic.plt.close("all")
 
@@ -408,14 +440,20 @@ def draw_named(path, sources, underlay, overlays, names, settings, layer_setting
                columns, paired_reference, overlay_pane, resampling=None):
     options = {**dict.fromkeys(RENDER), **mosaic.DEFAULTS, **settings}
     base_window = named_window(options, layer_settings.get(underlay, {}), overlay=overlay_pane)
-    image, base = pixels(sources[underlay], frame_indices.get(underlay), allow_empty_series=True)
+    base_frame = frame_indices.get(underlay)
+    image, base = pixels(sources[underlay], base_frame, allow_empty=base_frame is not None)
     empty = not np.isfinite(base).any()
     base_low, base_high = mosaic_limits(np.zeros_like(base) if empty else base, base_window)
     notices = []
+    stack_status = {}
     if empty:
         notices.append(f"{names[underlay]} contains no finite voxels")
+        stack_status[underlay] = "no-finite"
     elif not np.isfinite(base).all():
         notices.append("Nonfinite voxels omitted")
+    if overlay_pane and not empty and overlay_status(base) == "empty":
+        notices.append(f"{names[underlay]} {STACK_MESSAGES['empty']}")
+        stack_status[underlay] = "empty"
     stack = []
     def add_signed(image_id, volume, window):
         signed = mosaic.signed_mosaic_overlays(volume, window, names[image_id])
@@ -427,13 +465,14 @@ def draw_named(path, sources, underlay, overlays, names, settings, layer_setting
         add_signed(underlay, base, base_window)
     for image_id in overlays:
         window = named_window(options, layer_settings.get(image_id, {}), overlay=True, stacked=True)
-        if not window["opacity"]:
-            continue
         resampled = resampling is not None and image_id in resampling["overlays"]
-        source_image, volume = pixels(sources[image_id], frame_indices.get(image_id), allow_empty_series=True,
+        source_image, volume = pixels(sources[image_id], frame_indices.get(image_id), allow_empty=True,
                                       canonical=not resampled)
-        if not np.isfinite(volume).any():
-            notices.append(f"{names[image_id]} contains no finite voxels")
+        if status := overlay_status(volume):
+            notices.append(f"{names[image_id]} {STACK_MESSAGES[status]}")
+            stack_status[image_id] = status
+            continue
+        if not window["opacity"]:
             continue
         if window["signed"]:
             if resampled:
@@ -444,7 +483,7 @@ def draw_named(path, sources, underlay, overlays, names, settings, layer_setting
                     window["signed_max"] = float(magnitude[visible].max())
                 volume = resample_nearest(volume, source_image.affine, image)
             add_signed(image_id, volume, window)
-        elif np.any(np.isfinite(volume) & (volume != 0)):
+        else:
             low, high = mosaic_limits(volume, window, overlay=True)
             if resampled:
                 # Padding is part of the source image, so determine it before
@@ -456,8 +495,9 @@ def draw_named(path, sources, underlay, overlays, names, settings, layer_setting
 
     reference_image, reference = image, base
     if paired_reference is not None and paired_reference != underlay:
-        reference_image, reference = pixels(sources[paired_reference], frame_indices.get(paired_reference),
-                                            allow_empty_series=True)
+        reference_frame = frame_indices.get(paired_reference)
+        reference_image, reference = pixels(sources[paired_reference], reference_frame,
+                                            allow_empty=reference_frame is not None)
     # Keep panels at the same locations when a visible overlay is checked or hidden.
     if not np.isfinite(reference).any():
         reference = np.zeros_like(reference)
@@ -478,7 +518,7 @@ def draw_named(path, sources, underlay, overlays, names, settings, layer_setting
         shown_base = base
     try:
         mosaic.render(args, shown_base, shown_base, None, views, 0, 1, stack=stack,
-                      base_opacity=base_window["opacity"], stack_notices=notices)
+                      base_opacity=base_window["opacity"], stack_notices=notices, stack_status=stack_status)
     finally:
         mosaic.plt.close("all")
 
@@ -695,7 +735,8 @@ class Cache:
                 data += img.dataobj.inter
             else:
                 data = np.asanyarray(img.dataobj).reshape(mosaic.spatial_shape(img))
-            mosaic.validate_mask_coverage(data, m)
+            if np.isfinite(data).any():
+                mosaic.validate_mask_coverage(data, m)
             out = np.where((m != 0) | ~np.isfinite(data), data, 0)
             result = type(img)(out, img.affine, img.header.copy())
             result.set_data_dtype(out.dtype)

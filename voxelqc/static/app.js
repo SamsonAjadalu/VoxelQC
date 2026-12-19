@@ -1487,11 +1487,11 @@ function bindToolbarMenus(toolbar) {
   const openMenus = "details.layer-dropdown[open]";
   function fit(menu) {
     const body = menu.querySelector(".layer-dropdown-panel");
-    body.style.translate = "";
+    body.style.insetInlineStart = "";
     const bounds = body.getBoundingClientRect();
     const inset = 8;
     const shift = Math.max(0, inset - bounds.left) - Math.max(0, bounds.right + inset - document.documentElement.clientWidth);
-    body.style.translate = shift ? `${shift}px 0` : "";
+    body.style.insetInlineStart = shift ? `${shift}px` : "";
   }
   toolbar.addEventListener("toggle", ({target:menu}) => {
     if (!menu.matches(openMenus)) return;
@@ -1515,6 +1515,12 @@ function bindToolbarMenus(toolbar) {
     const menu = toolbar.querySelector(openMenus);
     if (menu && !menu.contains(event.target)) menu.open = false;
   });
+}
+function unavailableImageReason(id) {
+  return Object.hasOwn(geom.errors, id) ? "Image unreadable" : "Image missing";
+}
+function separateImageReason(id) {
+  return geom.stack_errors[namedView.base]?.[id] ?? "Incompatible coordinates";
 }
 function showNamedLayerDisplays(signal, changeDisplay) {
   const target = $("displays");
@@ -1560,9 +1566,9 @@ function showNamedLayerDisplays(signal, changeDisplay) {
     watchLayer(() => choose.setAttribute("aria-pressed", String((choices.selected ?? selectedLayer()) === id)), signal);
     const row = el("div", null, {class:"layer-overlay-row"});
     row.append(input, choose);
-    if (!available) row.append(el("small", "Unavailable for this case"));
+    if (!available) row.append(el("small", "Unavailable for this case · " + unavailableImageReason(id)));
     else if (namedView.base && id !== namedView.base && !namedView.stackable.has(id))
-      row.append(el("small", "View separately only"));
+      row.append(el("small", "View separately only · " + separateImageReason(id)));
     overlays.append(row);
   }
   if (!overlays.childElementCount) overlays.append(el("small", "No other images in this task."));
@@ -1597,7 +1603,7 @@ function showLayerDisplays(roles, signal, changeDisplay) {
   };
   const row = el("div", null, {class:"layer-overlay-row"});
   row.append(input, el("label", name, {for:input.id}));
-  if (!geom.combined) row.append(el("small", "Incompatible coordinates · Side by side only"));
+  if (!geom.combined) row.append(el("small", (geom.stack_error ?? "Image unavailable") + " · Side by side only"));
   combined.append(row);
   const pair = layerDropdown(target, modeButton("side_by_side"), "side_by_side", "Choose comparison image");
   if (roles.includes("overlay"))
@@ -2192,7 +2198,8 @@ function mosaicUrl(role, draft = changes, useMask = maskOn, columns = mosaicColu
 }
 async function fetchImage(url, signal) {
   const response = await fetchForWorkspace(url, {signal});
-  return {blob:await response.blob(), preparedMosaic:response.headers.get("X-VoxelQC-Cache") === "prepared"};
+  const stackStatus = JSON.parse(response.headers.get("X-VoxelQC-Stack-Status") ?? "{}");
+  return {blob:await response.blob(), preparedMosaic:response.headers.get("X-VoxelQC-Cache") === "prepared", stackStatus};
 }
 function mosaicColumns(draft = changes) {
   if (task?.kind !== "mri" || mode !== "mosaic") return undefined;
@@ -2231,7 +2238,7 @@ function refreshMosaicLayout() {
   });
 }
 async function loadImage(target, url, title, signal, prepared, fitWidth) {
-  const {blob, preparedMosaic} = prepared ?? await fetchImage(url, signal);
+  const {blob, preparedMosaic, stackStatus} = prepared ?? await fetchImage(url, signal);
   signal.throwIfAborted();
   const objectURL = URL.createObjectURL(blob);
   signal.addEventListener("abort", () => URL.revokeObjectURL(objectURL), {
@@ -2253,7 +2260,7 @@ async function loadImage(target, url, title, signal, prepared, fitWidth) {
   keepImageCenter(target, img, signal, hint && (size => {
     hint.hidden = zoom !== 1 || size.imageHeight <= size.height + 1;
   }));
-  return preparedMosaic;
+  return {preparedMosaic, stackStatus};
 }
 function downloadBlob(blob, filename) {
   const url = URL.createObjectURL(blob);
@@ -2756,7 +2763,7 @@ async function showView(prepared = new Map(), retryPosition = false, preserveSet
       notices.push("The mask is unreadable or differs from the image grids. Showing Combined without the mask.");
     if (isMRI && !named && geom.headers.underlay && geom.headers.overlay && !geom.combined) {
       const names = `${layerLabel("underlay")} and ${layerLabel("overlay")}`;
-      notices.push(`${names} have different grids or coordinate spaces. Use Side by side to see both images.`);
+      notices.push(`${names} · ${geom.stack_error}. Use Side by side to see both images.`);
     }
     if (!named && preferredDisplay && !roles.includes(preferredDisplay)) {
       const paired = ["side_by_side", "combined"].includes(preferredDisplay);
@@ -2771,10 +2778,12 @@ async function showView(prepared = new Map(), retryPosition = false, preserveSet
       if (namedView.underlay && namedView.underlay !== choice.underlay)
         notices.push(layerLabel(choice.underlay) + " is unavailable. Showing " + layerLabel(namedView.underlay) + " as underlay.");
       const missing = task.images.filter(({id}) => choice.overlays.has(id) && !Object.hasOwn(geom.headers, id));
-      if (missing.length) notices.push("Unavailable for this case · " + missing.map(image => image.name).join(", "));
+      if (missing.length) notices.push("Unavailable for this case · " + missing.map(image =>
+        `${image.name} (${unavailableImageReason(image.id)})`).join(", "));
       if (["underlay", "combined"].includes(display)) {
         const separateOnly = namedView.selected.filter(id => id !== namedView.base && !namedView.stackable.has(id));
-        if (separateOnly.length) notices.push("View separately only · " + separateOnly.map(id => layerLabel(id)).join(", "));
+        if (separateOnly.length) notices.push("View separately only · " + separateOnly.map(id =>
+          `${layerLabel(id)} (${separateImageReason(id)})`).join(", "));
       }
     }
     if (isMRI && resamplingEvidence().resampling)
@@ -2905,6 +2914,7 @@ async function showView(prepared = new Map(), retryPosition = false, preserveSet
     if (isMRI && Object.values(geom.headers).some((h) => h.fallback_transform))
       $("feedback").append(" Uncoded spatial transform · centered image-relative coordinates.");
     const loaded = new Set();
+    const mosaicStatuses = new Map();
     async function drawPane(index, r, signal, onFailure) {
       const title = scanLabel(r), frame = frames[index];
       if (!interactive) {
@@ -2923,7 +2933,7 @@ async function showView(prepared = new Map(), retryPosition = false, preserveSet
         scroll.append(el("p", "Loading image…", { class: "empty", role: "status" }));
         frame.append(scroll);
         const replayPrepared = mosaicReplay?.prepared.includes(r);
-        const renderedPrepared = await loadImage(
+        const {preparedMosaic, stackStatus} = await loadImage(
           scroll,
           replayPrepared ? imageUrl("output") : isMRI ? mosaicUrl(r, changes, maskOn, columns, !mosaicReplay) : imageUrl(r),
           title,
@@ -2931,7 +2941,11 @@ async function showView(prepared = new Map(), retryPosition = false, preserveSet
           prepared.get(r),
           Boolean(columns),
         );
-        frame.toggleAttribute("data-prepared-mosaic", replayPrepared || renderedPrepared);
+        frame.toggleAttribute("data-prepared-mosaic", replayPrepared || preparedMosaic);
+        mosaicStatuses.set(r, stackStatus);
+        const messages = Object.entries(stackStatus).map(([id, status]) =>
+          `${layerLabel(id)} ${status === "no-finite" ? "contains no finite voxels" : "contains no nonzero finite voxels"}.`);
+        if (messages.length) frame.append(el("figcaption", messages.join(" · "), {class:"location", role:"status"}));
         const offset = resumePosition && imageOffsets.get(r);
         if (offset) scroll.scrollTo(offset.x * (scroll.scrollWidth - scroll.clientWidth),
           offset.y * (scroll.scrollHeight - scroll.clientHeight));
@@ -2991,7 +3005,7 @@ async function showView(prepared = new Map(), retryPosition = false, preserveSet
           if (!v.displayWindow(index).signed && (layer.role !== "overlay" || v.isBinary(index))) return;
           const id = layer.id ?? layer.role;
           const scale = mountDisplayScale(layer.title, () => v.displayWindow(index),
-            () => (v.comparison?.visibleLayer() ?? selectedLayer()) === id, signal);
+            () => v.hasFiniteVoxels(index) && (v.comparison?.visibleLayer() ?? selectedLayer()) === id, signal);
           frame.firstElementChild.append(scale.node);
           watchLayer(scale.sync, signal);
           v.onChange(scale.sync);
@@ -3091,7 +3105,8 @@ async function showView(prepared = new Map(), retryPosition = false, preserveSet
         const index = shownRoles.indexOf(role);
         if (index < 0) return false;
         const active = volume?.comparison?.visibleLayer();
-        return !volume || ((!active || active === role) && volume.hasFiniteVoxels(index));
+        return volume ? ((!active || active === role) && volume.hasFiniteVoxels(index))
+          : mosaicStatuses.get(r)?.[role] !== "no-finite";
       }
       reviewing.panes.set(r, isReviewRoleReady);
       if (volume && reviewing.context) {

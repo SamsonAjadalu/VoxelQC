@@ -21,6 +21,8 @@ The anatomy and brain mask shown here come from the ICBM 152 nonlinear asymmetri
 
 In a stack, compatible images on different grids are resampled onto the base image. Interactive uses NiiVue's GPU resampling, and Mosaic uses nearest-neighbor sampling in the Python renderer. Source volumes and voxel values are preserved. Values outside a layer's field of view are unavailable. Verify anatomical registration before interpreting a resampled overlay.
 
+If an overlay cannot be stacked, its reason appears in the Overlays menu and above the scan. An overlay with only zero or nonfinite values is identified beside the scan while other layers remain visible. A required review image with no finite values cannot be passed, and the case can still be flagged.
+
 Paired mosaics with matching grids share slice positions and linked scrolling. Different grids stay independent in separate panes. In Interactive, **Mask outline** shows a binary mask's boundary. **A/B blink** alternates static images at the same position. When reduced motion is enabled, use manual A/B comparison. Inspect landmarks to assess alignment.
 
 For a signed overlay, **Hide below magnitude** hides values near zero on both sides and **Full color at magnitude** sets where the color reaches full strength. Leave the latter blank for automatic scaling.

@@ -519,6 +519,7 @@ export async function mountVolume(canvas, location, layers, settings, signal, ti
   const sourceVolumes = [];
   const layerNotices = [];
   const unavailableFrames = [];
+  const emptyFrames = [];
   const layerOpacity = [];
   const automaticWindows = [];
   const listeners = new Set();
@@ -557,7 +558,7 @@ export async function mountVolume(canvas, location, layers, settings, signal, ti
     describeCanvas();
     describe();
   };
-  function signedWindow(image, source, window) {
+  function signedWindow(image, source, window, title) {
     const threshold = Number(window.signed_threshold || 0);
     const {scl_slope: slope, scl_inter: intercept} = source.hdr;
     const visible = new Float32Array(source.img.length);
@@ -592,7 +593,10 @@ export async function mountVolume(canvas, location, layers, settings, signal, ti
     image.cal_maxNeg = -image.cal_min;
     image.colormapType = 0;
     image.signedDisplay = {low:threshold, high:limit, empty:peak === 0};
-    return peak ? "" : ` · No nonzero overlay values reach the signed threshold (${threshold}).`;
+    return peak ? "" : ` · ${title} · No nonzero overlay values reach the signed threshold (${threshold}).`;
+  }
+  function displayOpacity(index, window, notice, unavailable, empty) {
+    return (index > 0 && (unavailable || empty)) || (window.signed && notice) ? 0 : window.opacity;
   }
   async function readLayer(layer, index, frame, readSignal = signal) {
     const url = layer.frameUrl ? layer.frameUrl + frame + ".nii" : layer.url;
@@ -613,7 +617,7 @@ export async function mountVolume(canvas, location, layers, settings, signal, ti
     let unavailable = false;
     if (image.img instanceof Float32Array || image.img instanceof Float64Array) {
       unavailable = !image.img.some(Number.isFinite);
-      if (unavailable && !layer.frameUrl) throw new Error(layer.name + " contains no finite voxels");
+      if (unavailable && index === 0 && !layer.frameUrl) throw new Error(layer.name + " contains no finite voxels");
       if (unavailable || image.img.some(value => value === Infinity || value === -Infinity)) {
         source = Object.create(image);
         source.img = image.img;
@@ -623,25 +627,26 @@ export async function mountVolume(canvas, location, layers, settings, signal, ti
       }
     }
     const {low, high, signed} = window;
-    const notice = unavailable ? ` · ${layer.title} frame ${frame + 1} contains no finite voxels.` : "";
+    const {scl_slope:slope, scl_inter:intercept} = source.hdr;
+    const empty = !unavailable && (index > 0 || layer.role === "overlay") && !source.img.some(raw => {
+      const value = raw * (slope || 1) + (intercept || 0);
+      return Number.isFinite(value) && value !== 0;
+    });
+    const frameTitle = layer.title + (layer.frameUrl ? ` frame ${frame + 1}` : "");
+    let notice = unavailable ? ` · ${frameTitle} contains no finite voxels.` :
+      empty ? ` · ${frameTitle} contains no nonzero finite voxels.` : "";
     const automaticRange = !signed && !unavailable ? [image.cal_min, image.cal_max] : null;
     if (index === 0) nv.fixedIntensityWindow = signed || low !== undefined || high !== undefined;
     if (low !== undefined) image.cal_min = Number(low);
     if (high !== undefined) image.cal_max = Number(high);
-    if (unavailable) {
-      if (index > 0) image.opacity = 0;
-      return {image, source, notice, unavailable};
-    }
     if (signed) {
       // Keep the complete voxel values even when the display threshold hides all of them.
       source = Object.assign(Object.create(image), {img:source.img, hdr:source.hdr});
-      const signedNotice = signedWindow(image, source, window);
-      if (signedNotice) {
-        image.opacity = 0;
-        return {image, source, notice:signedNotice, unavailable};
-      }
+      const signedNotice = signedWindow(image, source, window, frameTitle);
+      notice ||= signedNotice;
     }
-    return {image, source, notice, unavailable, automaticRange};
+    image.opacity = displayOpacity(index, window, notice, unavailable, empty);
+    return {image, source, notice, unavailable, empty, automaticRange};
   }
   function keepFrameWindow(layer, index, decoded) {
     const {image, automaticRange} = decoded;
@@ -662,11 +667,12 @@ export async function mountVolume(canvas, location, layers, settings, signal, ti
   const displayVolumes = [];
   const decodedLayers = await Promise.all(layers.map((layer, index) => readLayer(layer, index, shownFrames[index])));
   for (const [index, decoded] of decodedLayers.entries()) {
-    const {image, source, notice, unavailable} = decoded;
+    const {image, source, notice, unavailable, empty} = decoded;
     keepFrameWindow(layers[index], index, decoded);
     sourceVolumes.push(source);
     layerNotices.push(notice);
     unavailableFrames.push(unavailable);
+    emptyFrames.push(empty);
     automaticWindows.push(decoded.automaticRange);
     layerOpacity.push(image.opacity);
     displayVolumes.push(image);
@@ -753,8 +759,10 @@ export async function mountVolume(canvas, location, layers, settings, signal, ti
           const {before, after} = updates[index];
           const image = nv.volumes[index];
           if (after.signed && !unavailableFrames[index] &&
-              (before.signed_threshold !== after.signed_threshold || before.signed_max !== after.signed_max))
-            layerNotices[index] = signedWindow(image, sourceVolumes[index], after);
+              (before.signed_threshold !== after.signed_threshold || before.signed_max !== after.signed_max)) {
+            const notice = signedWindow(image, sourceVolumes[index], after, layers[index].title);
+            if (!emptyFrames[index]) layerNotices[index] = notice;
+          }
           if (maps[index]) {
             const range = frameWindows.get(layerKey(layer)) || automaticWindows[index];
             const previouslyDarkest = image.cal_min;
@@ -766,7 +774,7 @@ export async function mountVolume(canvas, location, layers, settings, signal, ti
               updatePadding(nv.volumes, index, is3D());
           }
           if (!index) nv.fixedIntensityWindow = after.signed || after.low !== undefined || after.high !== undefined;
-          layerOpacity[index] = (index > 0 && unavailableFrames[index]) || (after.signed && layerNotices[index]) ? 0 : after.opacity;
+          layerOpacity[index] = displayOpacity(index, after, layerNotices[index], unavailableFrames[index], emptyFrames[index]);
         });
         updateLayers();
       };
@@ -801,7 +809,7 @@ export async function mountVolume(canvas, location, layers, settings, signal, ti
       const layer = layers[index];
       const decoded = await readLayer(layer, index, frame, readSignal);
       if (readSignal.aborted) return false;
-      const {image, source, notice, unavailable} = decoded;
+      const {image, source, notice, unavailable, empty} = decoded;
       const current = nv.volumes[index];
       const window = windowFor(layer, index);
       if (!window.signed && image.colormap !== current.colormap)
@@ -819,7 +827,8 @@ export async function mountVolume(canvas, location, layers, settings, signal, ti
       sourceVolumes[index] = source;
       layerNotices[index] = notice;
       unavailableFrames[index] = unavailable;
-      layerOpacity[index] = (index > 0 && unavailable) || (window.signed && notice) ? 0 : window.opacity;
+      emptyFrames[index] = empty;
+      layerOpacity[index] = displayOpacity(index, window, notice, unavailable, empty);
       shownFrames[index] = frame;
       updateLayers();
       return true;

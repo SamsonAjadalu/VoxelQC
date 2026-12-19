@@ -3,7 +3,7 @@ const BLINK_STATES = ["underlay", "overlay"];
 
 export function addImageComparison(frame, canvas, volume, layers, mask, signal) {
   const canOutline = Boolean(mask) || volume.hasBinaryOverlay();
-  const canBlink = layers.length === 2 && !layers.some(layer => layer.frameUrl);
+  const canBlink = layers.length === 2 && layers.every((layer, index) => !layer.frameUrl && volume.hasFiniteVoxels(index));
   if (!canOutline && !canBlink) return;
 
   const controls = document.createElement("div");

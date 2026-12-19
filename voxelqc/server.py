@@ -568,6 +568,10 @@ def create_app(config, root, state, cache_dir, *, progress=None):
                          last_modified=max(stamp[2], stamp[3]) / 1e9,
                          conditional=bool(request.if_none_match))
         resp.headers["X-VoxelQC-Cache"] = result
+        if result != "prepared":
+            with Image.open(path) as rendered:
+                if status := rendered.info.get("VoxelQC-stack-status"):
+                    resp.headers["X-VoxelQC-Stack-Status"] = status
         return resp
 
     def versioned_review(con, id, revision):

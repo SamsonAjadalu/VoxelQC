@@ -768,7 +768,7 @@ def signed_mosaic_overlays(volume, window, name):
 
 
 def render(args, underlay, overlay, mask, views, vmin, vmax, signed_max=None, empty_overlay=False,
-           stack=(), base_opacity=1, stack_notices=()):
+           stack=(), base_opacity=1, stack_notices=(), stack_status=None):
     max_columns = 5
     grouped_views = {
         orientation: [view for view in views if view.orientation == orientation]
@@ -901,8 +901,11 @@ def render(args, underlay, overlay, mask, views, vmin, vmax, signed_max=None, em
     missing_overlay = not np.isfinite(overlay).all()
     if empty_overlay:
         role = "source" if single_image else "overlay"
-        qualifier = "finite " if missing_overlay else ""
-        notices.append(f"All {qualifier}{role} voxels are zero")
+        if missing_overlay and not np.isfinite(overlay).any():
+            notices.append(f"{role.capitalize()} contains no finite voxels")
+        else:
+            qualifier = "finite " if missing_overlay else ""
+            notices.append(f"All {qualifier}{role} voxels are zero")
     if missing_overlay or (not single_image and not np.isfinite(underlay).all()):
         notices.append("Nonfinite voxels omitted")
     notices.extend(stack_notices)
@@ -1029,7 +1032,9 @@ def render(args, underlay, overlay, mask, views, vmin, vmax, signed_max=None, em
         )
         fill_panel_gaps(fig, image_axes, args.dpi)
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(args.output, dpi=args.dpi, bbox_inches=None if compact else "tight", facecolor="black", transparent=False)
+    metadata = {"VoxelQC-stack-status": json.dumps(stack_status)} if stack_status else None
+    fig.savefig(args.output, dpi=args.dpi, bbox_inches=None if compact else "tight", facecolor="black", transparent=False,
+                metadata=metadata)
     plt.close(fig)
 
 

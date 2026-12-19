@@ -119,6 +119,23 @@ with TemporaryDirectory(prefix="voxelqc-browser-") as d:
         image.header.set_xyzt_units("mm", "sec")
         image.set_sform(grid, 1)
         nib.save(image, resampling / f"001-{name}.nii.gz")
+    visibility = root / "dataset" / "visibility"
+    visibility.mkdir()
+    far_grid = source_grid.copy()
+    far_grid[:3, 3] += 100
+    for subject in ("001", "002"):
+        nan = np.full(mask.shape, np.nan, dtype=np.float32) if subject == "001" else mask.astype(np.float32) * 15
+        for name, data, grid, space in (("base", base, base_grid, 1), ("healthy", mask * 25, source_grid, 1),
+                ("empty", np.full(mask.shape, 5, dtype=np.int16), source_grid, 1), ("nan", nan, source_grid, 1),
+                ("far", mask, far_grid, 1), ("template", mask, source_grid, 4), ("later", mask, source_grid, 1)):
+            if name == "later" and subject == "001":
+                continue
+            image = nib.Nifti1Image(data, grid)
+            image.header.set_xyzt_units("mm")
+            image.set_sform(grid, space)
+            if name == "empty":
+                image.header.set_slope_inter(1, -5)
+            nib.save(image, visibility / f"{subject}-{name}.nii.gz")
     gap = np.linspace(1, 100, 16**3, dtype=np.float32).reshape((16, 16, 16))
     missing_frame = np.full_like(gap, np.nan)
     image = nib.Nifti1Image(np.stack([missing_frame, gap, missing_frame, gap * 2], axis=3), np.eye(4))
@@ -203,6 +220,23 @@ with TemporaryDirectory(prefix="voxelqc-browser-") as d:
                    '    default_overlays: [coverage, signal]\n'
                    '    underlay_vmin: 0\n    underlay_vmax: 100\n'
                    '    vmin: 0\n    vmax: 30\n    overlay_cmap: autumn\n    overlay_alpha: 1\n'
+                   '    n_slices: 3\n    dpi: 60\n'
+                   '  Stack visibility:\n'
+                   '    images:\n'
+                   '      base: {name: Reference, path: "visibility/{subject}-base.nii.gz"}\n'
+                   '      healthy: {name: Healthy overlay, path: "visibility/{subject}-healthy.nii.gz"}\n'
+                   '      empty: {name: Empty overlay, path: "visibility/{subject}-empty.nii.gz"}\n'
+                   '      nan: {name: Nonfinite overlay, path: "visibility/{subject}-nan.nii.gz"}\n'
+                   '      far: {name: Far overlay, path: "visibility/{subject}-far.nii.gz"}\n'
+                   '      template: {name: Template overlay, path: "visibility/{subject}-template.nii.gz"}\n'
+                   '      later: {name: Missing overlay, path: "visibility/{subject}-later.nii.gz"}\n'
+                   '    default_overlays: [healthy, empty, nan, far, template, later]\n'
+                   '    overlay_cmap: autumn\n    n_slices: 3\n    dpi: 60\n'
+                   '  Required overlay:\n'
+                   '    images:\n'
+                   '      nan: {name: Required scan, path: "visibility/{subject}-nan.nii.gz"}\n'
+                   '      base: {name: Reference, path: "visibility/{subject}-base.nii.gz"}\n'
+                   '    default_overlays: [base]\n'
                    '    n_slices: 3\n    dpi: 60\n'
                    '  Fixed MRI files:\n'
                    '    images:\n'
