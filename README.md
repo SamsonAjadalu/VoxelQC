@@ -24,7 +24,7 @@ voxelqc --demo
 
 Open <http://127.0.0.1:8842> when the terminal prints **Running on**. The demo opens the bundled MNI152 2009c asymmetric T1 template at 2 mm with its brain mask. Choose **Synthetic anatomy review** to practice flagging and reopening a saved view. Open **Group QC** to jump from a chart point to its case.
 
-![VoxelQC showing the bundled MNI152 T1 template and brain mask](https://raw.githubusercontent.com/SamsonAjadalu/VoxelQC/v0.1.0/docs/images/bundled-demo.png)
+![VoxelQC showing the bundled MNI152 T1 template and brain mask](https://raw.githubusercontent.com/SamsonAjadalu/VoxelQC/v0.1.1/docs/images/bundled-demo.png)
 
 The template and mask come from TemplateFlow and include the original MNI license and copyright notice. [Template source and license](https://www.templateflow.org/templates/MNI152NLin2009cAsym/)
 
@@ -102,7 +102,7 @@ Run `voxelqc --docs` to find the installed guides. They are also in `docs/` in t
 ## Contributing
 
 Report bugs through [GitHub Issues](https://github.com/SamsonAjadalu/VoxelQC/issues) and include steps to reproduce them.
-For code changes, see the [development guide](https://github.com/SamsonAjadalu/VoxelQC/blob/v0.1.0/docs/development.md) for setup and tests.
+For code changes, see the [development guide](https://github.com/SamsonAjadalu/VoxelQC/blob/v0.1.1/docs/development.md) for setup and tests.
 
 ## License
 
