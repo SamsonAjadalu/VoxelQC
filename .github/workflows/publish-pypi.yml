@@ -2,6 +2,15 @@ name: Publish VoxelQC to PyPI
 
 on:
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Published GitHub release tag (for example, v0.1.1)
+        required: true
+        type: string
+      wheel_sha256:
+        description: SHA-256 of the tested wheel
+        required: true
+        type: string
 
 concurrency:
   group: voxelqc-pypi
@@ -23,13 +32,13 @@ jobs:
       - name: Download and verify the released wheel
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: v0.1.0
-          WHEEL_FILE: voxelqc-0.1.0-3-py3-none-any.whl
-          WHEEL_SHA256: 0b3edbf2b1c41e33a3b3e609b1176a3e2584b1d46d1cf27324f5768c23d9910a
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          WHEEL_SHA256: ${{ inputs.wheel_sha256 }}
         shell: bash
         run: |
           set -euo pipefail
-          wheel="$WHEEL_FILE"
+          version="${RELEASE_TAG#v}"
+          wheel="voxelqc-$version-py3-none-any.whl"
           tag_commit="$(gh api "repos/$GITHUB_REPOSITORY/commits/$RELEASE_TAG" --jq .sha)"
           if [[ "$tag_commit" != "$GITHUB_SHA" ]]; then
             echo "The release tag does not match the tested commit." >&2
@@ -50,70 +59,22 @@ jobs:
 
       - name: Verify the public README links and screenshot
         env:
-          RELEASE_TAG: v0.1.0
-          SCREENSHOT_SHA256: c0b6be915c62dff627a42d992f8870f87a921d597e224696fd628d34977fd126
+          RELEASE_TAG: ${{ inputs.release_tag }}
         shell: bash
         run: |
           set -euo pipefail
-          screenshot="$(mktemp)"
-          trap 'rm -f "$screenshot"' EXIT
           repo="https://github.com/$GITHUB_REPOSITORY"
           image="https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$RELEASE_TAG/docs/images/bundled-demo.png"
-          if ! content_type="$(curl --fail --silent --show-error --location --connect-timeout 5 --max-time 12 \
-                --output "$screenshot" --write-out '%{content_type}' "$image")" ||
-                [[ "$content_type" != image/png* ]] ||
-                [[ "$(sha256sum "$screenshot" | cut -d ' ' -f1)" != "$SCREENSHOT_SHA256" ]] ||
-                ! curl --fail --silent --show-error --location --connect-timeout 5 --max-time 12 \
-                  --output /dev/null "$repo/issues" ||
-                ! curl --fail --silent --show-error --location --connect-timeout 5 --max-time 12 \
-                  --output /dev/null "$repo/blob/$RELEASE_TAG/docs/development.md"; then
-            echo "Make the GitHub repository and README targets publicly accessible before replacing the PyPI release." >&2
+          content_type="$(curl --fail --silent --show-error --location --retry 3 --retry-all-errors \
+            --connect-timeout 5 --max-time 12 --output /dev/null --write-out '%{content_type}' "$image")"
+          if [[ "$content_type" != image/png* ]]; then
+            echo "The release screenshot is not publicly accessible as a PNG." >&2
             exit 1
           fi
-          echo "The Issues page, development guide, and expected screenshot are publicly accessible."
-
-      - name: Wait for the previous PyPI release to be removed
-        env:
-          PREVIOUS_WHEEL: voxelqc-0.1.0-2-py3-none-any.whl
-          PREVIOUS_SHA256: 9882324d20a3da5e539acc5628175b8e97423fd22f82e9e36c2090a7d8647a7e
-        shell: bash
-        run: |
-          set -euo pipefail
-          payload="$(mktemp)"
-          trap 'rm -f "$payload"' EXIT
-          endpoint="https://pypi.org/pypi/voxelqc/0.1.0/json"
-          deadline=$((SECONDS + 420))
-          echo "Waiting up to seven minutes for the previous PyPI release to be removed."
-          while (( SECONDS < deadline )); do
-            status="$(curl --silent --show-error --connect-timeout 5 --max-time 12 \
-              --header 'Cache-Control: no-cache' --output "$payload" --write-out '%{http_code}' "$endpoint")"
-            case "$status" in
-              404)
-                if ! jq -e '.message == "Not Found"' "$payload" >/dev/null; then
-                  echo "Unexpected body from the PyPI 404 response." >&2
-                  exit 1
-                fi
-                echo "PyPI reports that VoxelQC 0.1.0 is absent."
-                exit 0
-                ;;
-              200)
-                if ! jq -e --arg file "$PREVIOUS_WHEEL" --arg sha "$PREVIOUS_SHA256" \
-                  '(.info.name | ascii_downcase) == "voxelqc" and .info.version == "0.1.0" and
-                   (.urls | length) == 1 and .urls[0].filename == $file and .urls[0].digests.sha256 == $sha' \
-                  "$payload" >/dev/null; then
-                  echo "An unexpected distribution is live on PyPI. Stopping publication." >&2
-                  exit 1
-                fi
-                sleep 5
-                ;;
-              *)
-                echo "PyPI returned HTTP $status while checking VoxelQC 0.1.0." >&2
-                exit 1
-                ;;
-            esac
-          done
-          echo "The previous PyPI release was still visible when the wait ended." >&2
-          exit 1
+          curl --fail --silent --show-error --location --connect-timeout 5 --max-time 12 \
+            --output /dev/null "$repo/issues"
+          curl --fail --silent --show-error --location --connect-timeout 5 --max-time 12 \
+            --output /dev/null "$repo/blob/$RELEASE_TAG/docs/development.md"
 
       - name: Publish the verified wheel
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
