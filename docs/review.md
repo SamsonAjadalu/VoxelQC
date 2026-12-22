@@ -57,6 +57,8 @@ Review records are stored in SQLite under `~/.local/share/voxelqc`. Reopen the s
 
 Run `voxelqc measurements.csv` or `voxelqc measurements.tsv` for a table by itself. In a YAML workspace, open **Group QC** beside **Cases** and **Viewer**. **QC table** switches between available tables and **Case workspace** returns to the scan viewer. **Data source** shows the active file.
 
+For a task with [configured MRI measurements](configuration.md#measurements-generated-from-mri-images), select its **Generated QC metrics** table or follow the link in **QC information**. Click **Compute metrics** to calculate the cohort in the background. Progress and unavailable measurements are reported, and the job can be cancelled. The completed table supports the same charts and case links as imported QC tables. Return to the case workspace to see the new values alongside its imported metadata. **Export metrics CSV** downloads the values and case IDs. **Provenance** records the measurement definitions and the source image paths and versions. Results are cached by input revision and definition version, so edited files require a fresh calculation. Reopen the workspace when the set of files or the YAML changes.
+
 | Plot | What it shows |
 | --- | --- |
 | **Distribution** | The number of rows in each range of a measurement, the individual values, the median, and the middle 50%. Hover, tap, or focus a bar to see the count and its share within the group. |

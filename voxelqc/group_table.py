@@ -62,11 +62,11 @@ def _profile(name, values):
 class GroupTable:
     """A rectangular table whose zero-based row indices are shared by plots and review."""
 
-    def __init__(self, path):
+    def __init__(self, path, *, table=None):
         self.path = Path(path)
         # The standalone CLI dispatches on .csv/.tsv. Existing workspaces can
         # explicitly name a tab-separated table with another file extension.
-        self.fields, self.rows = read_table(self.path)
+        self.fields, self.rows = read_table(self.path) if table is None else table
         if any(not field.strip() for field in self.fields):
             raise ValueError("Every table column needs a header")
         self.schema = []

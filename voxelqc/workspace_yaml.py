@@ -104,6 +104,38 @@ def timeline(value, field):
     return result
 
 
+def metric_groups(value, field):
+    from .metrics import METRIC_FIELDS
+
+    result = []
+    for name, spec in mapping(value, field).items():
+        label = f"{field}.{name}"
+        name = text(name, label)
+        spec = mapping(spec, label, {"type", "image", "images", "mask"})
+        metric_type = text(spec.get("type"), label + ".type")
+        if metric_type not in METRIC_FIELDS:
+            raise ValueError(f"{label}.type must be one of {', '.join(METRIC_FIELDS)}")
+        if metric_type in {"overlap", "correlation"}:
+            if "image" in spec:
+                raise ValueError(f"{label} requires two images")
+            selected = [text(image, label + ".images") for image in sequence(spec.get("images"), label + ".images")]
+            if len(selected) != 2 or selected[0] == selected[1]:
+                raise ValueError(f"{label}.images requires two distinct image IDs")
+        else:
+            if "images" in spec:
+                raise ValueError(f"{label} requires one image")
+            selected = [text(spec.get("image"), label + ".image")]
+        group = {"name": name, "type": metric_type, "images": selected}
+        if "mask" in spec:
+            if metric_type not in {"image", "correlation", "temporal"}:
+                raise ValueError(f"{label}.mask is only available for image, correlation or temporal measurements")
+            group["mask"] = text(spec["mask"], label + ".mask")
+        result.append(group)
+    if not result:
+        raise ValueError(f"{field} requires at least one metric definition")
+    return result
+
+
 def task_sections(name, definition, render_keys, section="tasks"):
     field = f"{section}.{name}"
     options = {}
@@ -114,6 +146,8 @@ def task_sections(name, definition, render_keys, section="tasks"):
             sections[name + ".metadata"] = table(value, label)
         elif key == "timeline":
             options[key] = timeline(value, label)
+        elif key == "metrics":
+            options[key] = metric_groups(value, label)
         elif key == "images":
             options[key] = named_images(value, label)
         elif key == "default_underlay" and value is None:

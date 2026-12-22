@@ -138,6 +138,36 @@ group_qc:
 
 Give Group QC entries names distinct from task names. Case tasks sharing a source table and identifier columns share one automatic entry. Every table row can be explored. Clicking a point opens the corresponding scan when the identifiers uniquely match a row and a case in the target task.
 
+### Measurements generated from MRI images
+
+An MRI task can opt in to calculations with `metrics`. Each named measurement specifies a type and the IDs of the configured images.
+
+```yaml
+tasks:
+  Functional QC:
+    images:
+      bold: {name: Processed BOLD, path: "{subject}/{session}/bold.nii.gz"}
+      mask: {name: Brain mask, path: "{subject}/{session}/mask.nii.gz"}
+      reference: {name: Reference mask, path: reference_mask.nii.gz}
+    metrics:
+      Image statistics: {type: image, image: bold, mask: mask}
+      Brain coverage: {type: mask, image: mask}
+      Mask agreement: {type: overlap, images: [mask, reference]}
+      Temporal quality: {type: temporal, image: bold, mask: mask}
+```
+
+| Type | Input and measurements |
+| --- | --- |
+| `image` | One 3D or 4D image. Dimensions, frames, spacing, orientation, finite and nonfinite sample counts, mean, population standard deviation, minimum and maximum. A single 3D volume also has median and interquartile range. |
+| `mask` | One 3D binary mask (0 and 1). Active voxel count and physical volume in mL. |
+| `overlap` | Two 3D binary masks. Dice, Jaccard and the volume of the second minus the volume of the first in mL. Two empty masks have undefined Dice and Jaccard. |
+| `correlation` | Two registered 3D images of the same contrast. Pearson correlation and the count of paired finite voxels. |
+| `temporal` | One 4D image. Mean voxelwise tSNR (temporal mean divided by sample standard deviation, using complete finite time series with positive variance), mean and maximum DVARS (RMS of intensity differences between successive frames over paired finite samples), and the number of eligible voxels and frame pairs. |
+
+The optional `mask` image restricts image, correlation and temporal measurements to its active region. Otherwise all voxels are considered, including background. Intensity statistics use the original scaled image units. Spatial comparisons and region masks require identical voxel grids, compatible coded transforms and matching world coordinates. Register and resample the files before doing these calculations when necessary. Display resampling does not change the measurement inputs.
+
+Open the generated table in **Group QC** to start calculation. Unavailable inputs, undefined metrics and their reasons appear in the result table. Measurements are descriptive, and reviewer decisions remain independent of their values. Imported CSV or TSV metadata can be used alongside the generated columns.
+
 ## Pipeline flags and manual ratings
 
 ```yaml

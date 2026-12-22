@@ -130,6 +130,8 @@ def read_workspace_options(path):
                 raise ValueError("MRI review requires case scope")
             allowed.update(RENDER | {"default_mode", "default_display", "timeline"})
             allowed.update({"images", "default_underlay", "default_overlays"} if images else {"underlay_name", "overlay_name"})
+            if images:
+                allowed.add("metrics")
             allowed.update(supporting_figures)
             allowed.update(k + "_name" for k in supporting_figures)
         elif kind == "figure":
@@ -182,7 +184,7 @@ def read_workspace_options(path):
         if values.get("default_mode", "mosaic") not in {"mosaic", "interactive"} or values.get("default_display", "combined") not in displays:
             raise ValueError(f"[{name}] invalid default view")
         options = {k: v for k, v in values.items() if k not in slots and k not in supporting_figures and
-                   k not in RENDER and k not in {"images", "timeline"}}
+                   k not in RENDER and k not in {"images", "timeline", "metrics"}}
         tasks[name] = task = dict(name=name, kind=kind, scope=scope, paths=paths, plots=plots, options=options,
                                   timeline_paths=timeline_paths,
                                   timelines={role: {k: v for k, v in spec.items() if k != "file"} for role, spec in timelines.items()},
@@ -202,6 +204,12 @@ def read_workspace_options(path):
             if references := {key: spec["reference"] for key, spec in images.items() if "reference" in spec}:
                 task["references"] = references
             options.update(default_underlay=underlay, default_overlays=overlays)
+            if metrics := values.get("metrics"):
+                from .metrics import required_images
+                for spec in metrics:
+                    if missing := set(required_images(spec)) - images.keys():
+                        raise ValueError(f"[{name}] {spec['name']} metrics reference unknown images: {sorted(missing)}")
+                task["metrics"] = metrics
     if not tasks:
         raise ValueError("No tasks defined")
     for name in metadata:

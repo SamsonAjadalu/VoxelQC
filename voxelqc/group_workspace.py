@@ -262,9 +262,28 @@ def group_table_choices(catalog, sources):
 
 
 class GroupExplorer:
-    def __init__(self, catalog, name=None):
+    def __init__(self, catalog, name=None, *, generated=None, source_path=None):
         self.catalog = catalog
         self.defaults = {}
+        self.generated_revision = None
+        if generated is not None:
+            self.name = name
+            rows = generated["rows"]
+            self.table = GroupTable(source_path, table=(generated["fields"], [row["values"] for row in rows]))
+            self.links = [(row["case_id"], None) for row in rows]
+            self.row_keys = [digest(("generated-case", row["case_id"]))[:24] for row in rows]
+            self.defaults = {"metrics":generated["preferred_fields"], "metric_help":generated["metric_help"]}
+            self.generated_revision = generated["revision"]
+            # These columns have known semantics, even if an entire cohort has
+            # an empty metric, a binary value or a constant measurement.
+            for field in self.table.schema:
+                if field["name"] in IDS:
+                    field["kind"] = "identifier"
+                elif field["name"] in generated["numeric_fields"]:
+                    field["kind"] = "metric"
+            self.table.numeric_fields = list(dict.fromkeys([
+                *self.table.numeric_fields, *generated["numeric_fields"]]))
+            return
         if isinstance(catalog, TableCatalog):
             self.table = catalog.table
             self.name = catalog.config.name
@@ -324,8 +343,11 @@ class GroupExplorer:
     def table_revision(self):
         # PCA returns positional row indices. Hash the parsed data so another
         # server's ordering cannot be applied to this browser's table.
-        return digest((workspace_key(self.catalog), str(self.table.path), self.table.fields,
-                       self.table.rows, self.links))[:24]
+        signature = (workspace_key(self.catalog), str(self.table.path), self.table.fields,
+                     self.table.rows, self.links)
+        if self.generated_revision is not None:
+            signature += (self.generated_revision,)
+        return digest(signature)[:24]
 
     @cached_property
     def payload(self):

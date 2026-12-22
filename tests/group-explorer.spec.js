@@ -173,7 +173,7 @@ test("the header opens a simplified YAML table using the scan task's metadata", 
   await fitsViewport(page);
   await group.click();
   const tables = page.getByLabel("QC table");
-  await expect(tables.locator("option")).toHaveText(["Group QC", "Anatomy measurements"]);
+  await expect(tables.locator("option")).toHaveText(["Group QC", "Anatomy measurements", "Measure series · Generated QC metrics"]);
   await expect(tables).toHaveValue("Group QC");
   await tables.selectOption("Anatomy measurements");
   await expect(page.locator("#table-name")).toHaveText("Anatomy measurements");

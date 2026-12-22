@@ -20,6 +20,7 @@ from .config import mosaic
 from .group_workspace import GroupExplorer, TableCatalog, group_table_choices, workspace_key, workspace_tables
 from .imaging import (Cache, geometry, header, named_geometry, series_frame, settings_for, validate_layer_settings,
                       validate_payload, version)
+from .metric_jobs import MetricJobs
 from .pipeline_flags import workspace_flags
 from .ratings import rating_export_columns, rating_export_values
 from .ratings import apply_rating_updates
@@ -188,6 +189,11 @@ def create_app(config, root, state, cache_dir, *, progress=None):
     pipeline_flags, has_flag_lists = workspace_flags(catalog)
     sources = workspace_tables(catalog)
     table_choices, table_aliases = group_table_choices(catalog, sources)
+    metrics = MetricJobs(catalog, Path(cache_dir).resolve())
+    table_choices.extend(metrics.plans)
+    all_tables = [*sources, *metrics.plans]
+    for name, generated in metrics.by_task.items():
+        table_aliases.setdefault(name, generated)
     scope = workspace_key(catalog)
     table_paths = {name: catalog.root / spec["file"] for name, spec in sources.items()}
     if standalone:
@@ -227,7 +233,7 @@ def create_app(config, root, state, cache_dir, *, progress=None):
         con.commit()
     app = Flask(__name__)
     app.config.update(TRUSTED_HOSTS=["127.0.0.1", "localhost", "[::1]"], MAX_CONTENT_LENGTH=65536)
-    app.extensions.update(catalog=catalog, render_cache=cache)
+    app.extensions.update(catalog=catalog, render_cache=cache, metric_jobs=metrics)
 
     def assert_current_source():
         if (not standalone and (source_stamp(catalog.config) != config_stamp or
@@ -235,6 +241,9 @@ def create_app(config, root, state, cache_dir, *, progress=None):
             abort(409, "The workspace file or inventory changed. Restart VoxelQC to review the current inputs.")
 
     def current_queue(task_name, revision):
+        if task_name in metrics.plans:
+            _, result = metrics.inspect(task_name)
+            return result is not None and revision == generated_explorer(task_name, result).table_revision
         if (task_name not in table_stamps or source_stamp(table_paths[task_name]) != table_stamps[task_name]
                 or revision != explorer(task_name).table_revision):
             return False
@@ -344,7 +353,7 @@ def create_app(config, root, state, cache_dir, *, progress=None):
         if not standalone and not request.args.get("task"):
             # A bookmark to /group opens the first explicitly configured cohort.
             # A workspace with case metadata alone can still explore that table.
-            name = next((n for n in sources if catalog.tasks[n]["kind"] == "group"), next(iter(sources), None))
+            name = next((n for n in sources if catalog.tasks[n]["kind"] == "group"), next(iter(all_tables), None))
             if name is None:
                 return redirect(url_for("index"))
             query = request.args.copy()
@@ -356,15 +365,69 @@ def create_app(config, root, state, cache_dir, *, progress=None):
         name = request.args.get("task")
         if standalone and not name:
             return explorer(None)
+        if name in metrics.plans:
+            assert_current_source()
+            _, result = metrics.inspect(name)
+            if result is None:
+                abort(409, "Compute the QC metrics and reload the table.")
+            return generated_explorer(name, result)
         if name not in sources:
             abort(404, "Choose a task with a metadata table")
         return explorer(name)
 
+    def generated_explorer(name, result):
+        return GroupExplorer(catalog, name, generated=result, source_path=metrics.plans[name].path)
+
     @app.get("/api/group/table")
     def group_table():
+        name = request.args.get("task")
+        if name in metrics.plans:
+            assert_current_source()
+            status, result = metrics.inspect(name)
+            common = dict(table_choices=table_choices, active_table=name, generated=status)
+            if result is None:
+                return jsonify(name=name, workspace=True, workspace_key=scope,
+                               config_file=str(catalog.config), **common), 202
+            return jsonify(**generated_explorer(name, result).payload, **common)
         table = selected_table().payload
         return jsonify(**table, table_choices=table_choices,
                        active_table=table_aliases.get(table["name"], table["name"]))
+
+    @app.post("/api/metrics/job")
+    def metric_job():
+        assert_current_source()
+        data = request.get_json()
+        if not isinstance(data, dict) or not isinstance(data.get("task"), str) or data["task"] not in metrics.plans:
+            abort(404, "Choose a task with configured QC metrics")
+        name = data["task"]
+        if data.get("action") == "start":
+            try:
+                return jsonify(metrics.start(name))
+            except ValueError as exc:
+                abort(409, str(exc))
+        if data.get("action") == "cancel":
+            return jsonify(metrics.cancel(name))
+        abort(400, "Choose start or cancel")
+
+    def generated_result():
+        assert_current_source()
+        name = request.args.get("task")
+        if name not in metrics.plans:
+            abort(404, "Choose a task with configured QC metrics")
+        _, result = metrics.inspect(name)
+        if result is None:
+            abort(409, "Current QC metrics are unavailable. Compute them in Group QC.")
+        return result
+
+    @app.get("/api/metrics/export.csv")
+    def metric_export():
+        return Response(metrics.export_csv(generated_result()), mimetype="text/csv",
+                        headers={"Content-Disposition":"attachment; filename=voxelqc_metrics.csv"})
+
+    @app.get("/api/metrics/provenance.json")
+    def metric_provenance():
+        return jsonify(generated_result()), 200, {
+            "Content-Disposition":"attachment; filename=voxelqc_metrics_provenance.json"}
 
     @app.get("/api/group/pca")
     def group_pca():
@@ -391,7 +454,8 @@ def create_app(config, root, state, cache_dir, *, progress=None):
     def workspace():
         assert_current_source()
         coverage = {name: review_coverage(task) for name, task in catalog.tasks.items() if task["scope"] == "case"}
-        return jsonify(**catalog.manifest(), group_tables=list(sources), group_table_for_task=table_aliases,
+        return jsonify(**metrics.manifest(catalog.manifest()), group_tables=all_tables, group_table_for_task=table_aliases,
+                       generated_metric_tables=metrics.by_task,
                        review_coverage=coverage,
                        pipeline_flags=pipeline_flags, interactive_grid_page_size=INTERACTIVE_GRID_PAGE_SIZE,
                        workspace_key=scope, standalone_table=standalone, reviews=reviews(), review_note_limit=REVIEW_NOTE_LIMIT,

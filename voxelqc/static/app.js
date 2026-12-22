@@ -1161,9 +1161,21 @@ function metadata() {
   const previousChooser = node.querySelector(".column-choices")?.closest("details");
   if (previousChooser) columnChoices.get(node.dataset.task).open = previousChooser.open;
   node.replaceChildren();
-  if (!item || task.scope === "cohort" || !caseFields.get(task.name).length)
+  if (!item || task.scope === "cohort")
     return;
   const fields = caseFields.get(task.name);
+  const generated = model.generated_metric_tables?.[task.name];
+  const generatedLink = generated && el("a", "Generated QC metrics", {href:"/group?" + new URLSearchParams({
+    task:generated, workspace_case:item.id, workspace_key:model.workspace_key
+  })});
+  if (!fields.length) {
+    if (generatedLink) {
+      const d = panel("QC information", generatedLink);
+      d.open = wasOpen;
+      node.append(d);
+    }
+    return;
+  }
   const choices = columnChoices.get(task.name) || {selected:new Set(task.display_columns), open:false};
   columnChoices.set(task.name, choices);
   const {selected} = choices;
@@ -1195,6 +1207,7 @@ function metadata() {
   });
   drawTable();
   const d = panel("QC information", table, chooser);
+  if (generatedLink) d.append(generatedLink);
   d.open = wasOpen;
   node.append(d);
 }

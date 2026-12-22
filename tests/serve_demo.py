@@ -259,6 +259,14 @@ with TemporaryDirectory(prefix="voxelqc-browser-") as d:
                    '      - {name: Carpet plot, path: "series/{subject}-carpet.png"}\n'
                    '      - {name: Motion plot, path: "series/{subject}-motion.svg"}\n'
                    '    default_overlays: [processed]\n    default_display: grid\n    n_slices: 3\n    dpi: 60\n'
+                   '  Measure series:\n'
+                   '    images:\n'
+                   '      raw: {name: Raw series, path: "series/{subject}-raw.nii.gz"}\n'
+                   '      coverage: {name: Coverage, path: "series/{subject}-mask.nii.gz"}\n'
+                   '    default_display: grid\n    n_slices: 3\n    dpi: 60\n'
+                   '    metrics:\n'
+                   '      Raw: {type: image, image: raw}\n'
+                   '      Temporal: {type: temporal, image: raw}\n'
                    'group_qc:\n'
                    '  Anatomy measurements:\n    case_task: Anatomy\n')
     workspace_config.yaml_sections = bind(legacy_fixture_sections,

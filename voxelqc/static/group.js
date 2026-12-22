@@ -814,6 +814,106 @@ function controlChange(pcaChanged = false, delay = 0) {
   revealHeatRow();
   saveState();
 }
+function setupTableHeader() {
+  const tableName = data.active_table ?? data.name;
+  text("table-name", tableName);
+  if (data.table_choices?.length > 1) {
+    const picker = byId("table-select");
+    picker.replaceChildren();
+    for (const name of data.table_choices) option(picker, name, name);
+    picker.value = tableName;
+    picker.onchange = () => location.assign("/group?" + chartQuery(picker.value));
+    show("table-choice", true);
+  }
+  if (data.source_file) {
+    text("table-path", data.source_file);
+    show("table-source", true);
+    if (data.config_file) {
+      text("workspace-path", data.config_file);
+      show("config-source", true);
+    }
+  }
+  document.title = `${tableName} · Group QC · VoxelQC`;
+  show("workspace-link", !!data.workspace);
+  if (data.workspace && workspaceCase && workspaceKey === data.workspace_key)
+    byId("workspace-link").href = "/?" + new URLSearchParams({case:workspaceCase, workspace_key:workspaceKey});
+}
+
+function metricJobStatus(job) {
+  const busy = ["running", "cancelling"].includes(job.state);
+  const ready = job.state === "ready";
+  const progress = `${job.completed} of ${job.total} cases`;
+  const messages = {
+    running: `Computing metrics · ${progress}`,
+    cancelling: `Cancelling · ${progress}`,
+    ready: `Metrics available · ${job.total} cases`,
+    stale: "The inputs changed. Recompute metrics to update this table.",
+    idle: "Compute QC metrics from the configured MRI images.",
+    cancelled: "Metric calculation cancelled.",
+    failed: "Metric calculation failed.",
+  };
+  let message = messages[job.state];
+  if (job.unavailable) message += ` · ${job.unavailable} unavailable measurements`;
+  if (job.state === "failed" && job.message) message += " " + job.message;
+  text("generated-status", message);
+  show("generated-metrics", true);
+  show("generate-metrics", !busy);
+  byId("generate-metrics").textContent = ready ? "Recompute metrics" : "Compute metrics";
+  show("cancel-metrics", busy);
+  byId("cancel-metrics").disabled = job.state === "cancelling";
+  show("download-metrics", ready);
+  show("download-metric-provenance", ready);
+  if (ready) {
+    const params = new URLSearchParams({task:data.name, workspace_key:data.workspace_key});
+    byId("download-metrics").href = "/api/metrics/export.csv?" + params;
+    byId("download-metric-provenance").href = "/api/metrics/provenance.json?" + params;
+  }
+  return busy;
+}
+
+let metricPoll;
+function pollMetricJob() {
+  clearTimeout(metricPoll);
+  metricPoll = setTimeout(async () => {
+    try {
+      const response = await fetchOk("/api/group/table?" + taskQuery(), workspaceOptions(data.workspace_key));
+      const updated = await response.json();
+      if (updated.generated.state === "ready") {
+        location.reload();
+      } else if (metricJobStatus(updated.generated)) {
+        pollMetricJob();
+      }
+    } catch (error) {
+      text("generated-status", error.message);
+      show("cancel-metrics", false);
+      show("generate-metrics", true);
+    }
+  }, 700);
+}
+
+async function changeMetricJob(action) {
+  const button = byId(action === "start" ? "generate-metrics" : "cancel-metrics");
+  button.disabled = true;
+  try {
+    const response = await fetchOk("/api/metrics/job", workspaceOptions(data.workspace_key, {
+      method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({task:data.name, action})
+    }));
+    const job = await response.json();
+    show("explorer", false);
+    show("row-details-toggle", false);
+    show("load-status", false);
+    text("table-size", "");
+    if (metricJobStatus(job)) pollMetricJob();
+    else if (job.state === "ready") location.reload();
+  } catch (error) {
+    text("generated-status", error.message);
+  } finally {
+    button.disabled = false;
+  }
+}
+byId("generate-metrics").onclick = () => changeMetricJob("start");
+byId("cancel-metrics").onclick = () => changeMetricJob("cancel");
+
 async function setup() {
   const fields = data.fields.map(f=>f.name);
   numeric = data.numeric_fields || data.fields.filter(f=>f.kind==="metric").map(f=>f.name);
@@ -868,28 +968,8 @@ async function setup() {
   const page = Number(query.get("page"));
   if (Number.isSafeInteger(page) && page>=0) state.page = page;
 
-  const tableName = data.active_table ?? data.name;
-  text("table-name",tableName);
-  if (data.table_choices?.length > 1) {
-    const picker = byId("table-select");
-    for (const name of data.table_choices) option(picker, name, name);
-    picker.value = tableName;
-    picker.onchange = () => location.assign("/group?" + chartQuery(picker.value));
-    show("table-choice", true);
-  }
-  if (data.source_file) {
-    text("table-path", data.source_file);
-    show("table-source", true);
-    if (data.config_file) {
-      text("workspace-path", data.config_file);
-      show("config-source", true);
-    }
-  }
-  document.title = `${tableName} · Group QC · VoxelQC`;
+  setupTableHeader();
   text("table-size",`${data.rows.length.toLocaleString()} rows · ${fields.length.toLocaleString()} columns`);
-  show("workspace-link",!!data.workspace);
-  if (data.workspace && workspaceCase && workspaceKey === data.workspace_key)
-    byId("workspace-link").href = "/?" + new URLSearchParams({case:workspaceCase,workspace_key:workspaceKey});
   const x = byId("x-field"), y = byId("y-field"), g = byId("group-field");
   option(x,"","Choose a column"); option(y,"","Choose a column"); option(g,"","All rows");
   for (const field of numeric) {
@@ -1140,7 +1220,14 @@ try {
   const response = await fetchOk("/api/group/table?"+taskQuery(),
     workspaceOptions(workspaceKey, {headers:{"X-VoxelQC-Bootstrap":"1"}}));
   data = await response.json();
-  await setup();
+  if (data.generated && data.generated.state !== "ready") {
+    setupTableHeader();
+    show("load-status", false);
+    if (metricJobStatus(data.generated)) pollMetricJob();
+  } else {
+    if (data.generated) metricJobStatus(data.generated);
+    await setup();
+  }
 } catch (error) {
   text("load-status",`Could not load the group table. ${error.message}`);
   show("load-status",true);

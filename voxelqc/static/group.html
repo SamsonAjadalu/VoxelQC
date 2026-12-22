@@ -27,6 +27,15 @@
         </dl>
       </details>
       <p id="load-status" role="status">Loading table…</p>
+      <section id="generated-metrics" class="chart-panel" aria-label="Generated QC metrics" hidden>
+        <p id="generated-status" role="status"></p>
+        <div class="queue-actions">
+          <button id="generate-metrics" type="button">Compute metrics</button>
+          <button id="cancel-metrics" type="button" hidden>Cancel</button>
+          <a id="download-metrics" hidden>Export metrics CSV</a>
+          <a id="download-metric-provenance" hidden>Provenance</a>
+        </div>
+      </section>
       <p id="bookmark-status" role="status" hidden></p>
       <ul id="table-messages" hidden></ul>
       <div id="explorer" hidden>
