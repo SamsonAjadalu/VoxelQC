@@ -41,7 +41,7 @@ export function supportingFigureViewer(host, fetchAsset, filename) {
     const {signal} = loading;
     message(session, "Loading figure…");
     try {
-      const response = await fetchAsset(asset, signal);
+      const response = await fetchAsset(asset, signal, session.item, id);
       const revision = response.headers.get("ETag")?.match(/^"([a-f0-9]{64})"$/)?.[1];
       if (saved && revision !== saved.revision) {
         await response.body?.cancel();

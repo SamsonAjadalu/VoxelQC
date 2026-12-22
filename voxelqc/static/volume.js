@@ -68,13 +68,33 @@ async function readNiftiBuffer(response, name, signal, textureLimit) {
   return bytes;
 }
 
+function validateWindowPrecision(low, high, name) {
+  if (high > low && (!Number.isFinite(Math.fround(low)) || !Number.isFinite(Math.fround(high)) ||
+      Math.fround(low) === Math.fround(high)))
+    throw new Error(name + " needs more intensity precision than Interactive can display.");
+}
+
+function displayLimits(window, automatic, name) {
+  const explicitLow = window.low != null, explicitHigh = window.high != null;
+  let low = explicitLow ? Number(window.low) : automatic[0];
+  let high = explicitHigh ? Number(window.high) : automatic[1];
+  // Match Mosaic when the supplied endpoint lies outside the automatic range.
+  // Preserve an explicitly chosen limit and extend the unspecified endpoint.
+  if (explicitLow && !explicitHigh && (!Number.isFinite(high) || high <= low))
+    high = low + Math.max(Math.abs(low) * .01, 1);
+  if (!explicitLow && explicitHigh && (!Number.isFinite(low) || low >= high))
+    low = high - Math.max(Math.abs(high) * .01, 1);
+  if ((explicitLow || explicitHigh) && (!Number.isFinite(low) || !Number.isFinite(high) || low >= high))
+    throw new Error(name + " needs a finite, increasing intensity window.");
+  validateWindowPrecision(low, high, name);
+  return [low, high];
+}
+
 function validateDisplayPrecision(image, name) {
-  const {cal_min:low, cal_max:high} = image;
+  validateWindowPrecision(image.cal_min, image.cal_max, name);
   const {scl_slope:slope = 1, scl_inter:intercept = 0} = image.hdr;
   const scaledSlope = Math.fround(slope || 1);
-  if (!Number.isFinite(scaledSlope) || scaledSlope === 0 || !Number.isFinite(Math.fround(intercept)) ||
-      (high > low && (!Number.isFinite(Math.fround(low)) || !Number.isFinite(Math.fround(high)) ||
-        Math.fround(low) === Math.fround(high))))
+  if (!Number.isFinite(scaledSlope) || scaledSlope === 0 || !Number.isFinite(Math.fround(intercept)))
     throw new Error(name + " needs more intensity precision than Interactive can display.");
   if (image.img instanceof Float64Array) {
     // WebGL uses a float32 texture. Catch a texture that would lose finite
@@ -89,6 +109,52 @@ function validateDisplayPrecision(image, name) {
     }
     if (min < max && Math.fround(min) === Math.fround(max))
       throw new Error(name + " needs more intensity precision than Interactive can display.");
+  }
+}
+
+function physicalDisplay(image, name) {
+  const slope = image.hdr.scl_slope || 1, intercept = image.hdr.scl_inter || 0;
+  if (slope === 1 && intercept === 0) return image;
+  const source = Object.assign(Object.create(image), {img:image.img, hdr:image.hdr});
+  // Apply the NIfTI scaling in double precision before the GPU converts to
+  // float32. Applying a large intercept after that conversion can erase real
+  // contrast, even if the physical intensity range is small.
+  const physical = new Float32Array(source.img.length);
+  let min = Infinity, max = -Infinity;
+  for (let i = 0; i < physical.length; i++) {
+    const value = source.img[i] * slope + intercept;
+    const displayed = Math.fround(value);
+    if (Number.isFinite(value) && value !== 0) {
+      if (!Number.isFinite(displayed) || displayed === 0)
+        throw new Error(name + " needs more intensity precision than Interactive can display.");
+      min = Math.min(min, value);
+      max = Math.max(max, value);
+    }
+    physical[i] = displayed;
+  }
+  if (min < max && Math.fround(min) === Math.fround(max))
+    throw new Error(name + " needs more intensity precision than Interactive can display.");
+  image.img = physical;
+  image.hdr = Object.assign(Object.create(source.hdr), {
+    datatypeCode:NIFTI_FLOAT32, numBitsPerVoxel:32, scl_slope:1, scl_inter:0,
+  });
+  return source;
+}
+
+function calibratePhysicalWindow(image) {
+  // NiiVue's integer calibration fast path counts zero padding despite
+  // ignoreZeroVoxels. Use the same floating-point calibration population for
+  // scalar integers, without replacing their actual native rendering data.
+  const values = image.img;
+  if (values instanceof Float32Array || values instanceof Float64Array) {
+    image.calMinMax();
+    return;
+  }
+  image.img = Float32Array.from(values);
+  try {
+    image.calMinMax();
+  } finally {
+    image.img = values;
   }
 }
 
@@ -401,7 +467,7 @@ export async function mountVolume(canvas, location, layers, settings, signal, ti
 
   function windowFor(layer, index, defaults = settings, overrides = layerSettings) {
     const overlay = layer.role === "overlay";
-    const custom = overrides[layer.id] ?? {};
+    const custom = Object.hasOwn(overrides, layer.id) ? overrides[layer.id] : {};
     return {
       cmap: custom.cmap ?? (overlay ? defaults.overlay_cmap || "jet" : defaults.underlay_cmap || "gray"),
       low: custom.low ?? (overlay ? defaults.vmin : defaults.underlay_vmin),
@@ -612,20 +678,24 @@ export async function mountVolume(canvas, location, layers, settings, signal, ti
     });
     readSignal.throwIfAborted();
     if (!image.img?.length) throw new Error("Empty or unreadable NIfTI image");
-    validateDisplayPrecision(image, layer.title);
-    let source = image;
+    let source = window.signed ? image : physicalDisplay(image, layer.title);
+    let recalibrate = source !== image;
     let unavailable = false;
     if (image.img instanceof Float32Array || image.img instanceof Float64Array) {
       unavailable = !image.img.some(Number.isFinite);
       if (unavailable && index === 0 && !layer.frameUrl) throw new Error(layer.name + " contains no finite voxels");
       if (unavailable || image.img.some(value => value === Infinity || value === -Infinity)) {
-        source = Object.create(image);
-        source.img = image.img;
-        image.img = unavailable ? new source.img.constructor(source.img.length)
-          : source.img.map(value => Number.isFinite(value) ? value : NaN);
-        image.calMinMax();
+        if (source === image) source = Object.assign(Object.create(image), {img:image.img, hdr:image.hdr});
+        image.img = unavailable ? new image.img.constructor(image.img.length)
+          : image.img.map(value => Number.isFinite(value) ? value : NaN);
+        recalibrate = true;
       }
     }
+    // Automatic windows use physical zero as the background for scaled
+    // images, just as they do for the equivalent unscaled floating array.
+    if (recalibrate || (!window.signed && !(image.img instanceof Float32Array || image.img instanceof Float64Array)))
+      calibratePhysicalWindow(image);
+    validateDisplayPrecision(image, layer.title);
     const {low, high, signed} = window;
     const {scl_slope:slope, scl_inter:intercept} = source.hdr;
     const empty = !unavailable && (index > 0 || layer.role === "overlay") && !source.img.some(raw => {
@@ -637,8 +707,7 @@ export async function mountVolume(canvas, location, layers, settings, signal, ti
       empty ? ` · ${frameTitle} contains no nonzero finite voxels.` : "";
     const automaticRange = !signed && !unavailable ? [image.cal_min, image.cal_max] : null;
     if (index === 0) nv.fixedIntensityWindow = signed || low !== undefined || high !== undefined;
-    if (low !== undefined) image.cal_min = Number(low);
-    if (high !== undefined) image.cal_max = Number(high);
+    if (!signed) [image.cal_min, image.cal_max] = displayLimits(window, [image.cal_min, image.cal_max], layer.title);
     if (signed) {
       // Keep the complete voxel values even when the display threshold hides all of them.
       source = Object.assign(Object.create(image), {img:source.img, hdr:source.hdr});
@@ -656,9 +725,7 @@ export async function mountVolume(canvas, location, layers, settings, signal, ti
     const key = layerKey(layer);
     const previous = frameWindows.get(key);
     if (previous) {
-      const {low, high} = windowFor(layer, index);
-      if (low === undefined) image.cal_min = previous[0];
-      if (high === undefined) image.cal_max = previous[1];
+      [image.cal_min, image.cal_max] = displayLimits(windowFor(layer, index), previous, layer.title);
     } else if (automaticRange[1] > automaticRange[0]) {
       frameWindows.set(key, automaticRange);
     }
@@ -731,6 +798,9 @@ export async function mountVolume(canvas, location, layers, settings, signal, ti
     hasFiniteVoxels(index) {
       return !unavailableFrames[index];
     },
+    layerEnabled(index) {
+      return windowFor(layers[index], index).opacity > 0;
+    },
     voxel(index) {
       return nativeVoxel(sourceVolumes[index], position());
     },
@@ -750,6 +820,12 @@ export async function mountVolume(canvas, location, layers, settings, signal, ti
         return {before, after};
       });
       if (updates.some(update => update && update.before.signed !== update.after.signed)) return;
+      const limits = updates.map((update, index) => {
+        if (!update || update.after.signed) return null;
+        const image = nv.volumes[index];
+        const range = frameWindows.get(layerKey(layers[index])) || automaticWindows[index] || [image.cal_min, image.cal_max];
+        return displayLimits(update.after, range, layers[index].title);
+      });
       const maps = await Promise.all(updates.map(update => update && !update.after.signed ? colormap(nv, update.after.cmap) : null));
       return () => {
         settings = {...next};
@@ -764,12 +840,13 @@ export async function mountVolume(canvas, location, layers, settings, signal, ti
             if (!emptyFrames[index]) layerNotices[index] = notice;
           }
           if (maps[index]) {
-            const range = frameWindows.get(layerKey(layer)) || automaticWindows[index];
             const previouslyDarkest = image.cal_min;
             const previousBrightest = image.cal_max;
-            image.colormap = maps[index];
-            image.cal_min = after.low ?? range?.[0] ?? image.cal_min;
-            image.cal_max = after.high ?? range?.[1] ?? image.cal_max;
+            if (image.colormap !== maps[index]) {
+              image.colormap = maps[index];
+              if (!(image.img instanceof Float32Array || image.img instanceof Float64Array)) calibratePhysicalWindow(image);
+            }
+            [image.cal_min, image.cal_max] = limits[index];
             if (previouslyDarkest !== image.cal_min || previousBrightest !== image.cal_max)
               updatePadding(nv.volumes, index, is3D());
           }

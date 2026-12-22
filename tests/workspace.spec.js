@@ -193,16 +193,6 @@ test("Group QC opens the exact run for review, notes, reload and CSV", async ({
   await expect(b(p, "Flag")).toHaveCount(0);
 });
 test("participant and visit tasks match across missing identifiers only when unambiguous", async ({page: p}) => {
-  await p.route("**/api/workspace", async route => {
-    const model = await (await route.fetch()).json();
-    const scans = model.tasks.find(t => t.name === "Motion QC");
-    const cases = ["001", "010"].map(subject => {
-      const c = scans.cases.find(c => c.key[0] === subject);
-      return {...c, key: [subject, "", ""]};
-    });
-    model.tasks.push({...scans, name: "Participants", cases});
-    await route.fulfill({json: model});
-  });
   await visit(p);
   await task(p, "Participants");
   await p.locator('#cases button[aria-label="010"]').click();

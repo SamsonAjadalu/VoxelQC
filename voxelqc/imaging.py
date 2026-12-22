@@ -1,6 +1,7 @@
 """Header-only geometry checks, lazy pixel reads, and atomic render caching."""
 import fcntl
 import gzip
+import hashlib
 import math
 import os
 import shutil
@@ -14,8 +15,9 @@ from threading import Lock
 
 import nibabel as nib
 import numpy as np
+from PIL import Image
 
-from .catalog import digest
+from .catalog import digest, version
 from .config import RENDER, mosaic, render_settings
 
 RENDERER = digest([Path(mosaic.__file__).read_text(), Path(__file__).read_text(),
@@ -27,19 +29,27 @@ def wide_integer(dtype):
     return dtype.kind in "iu" and dtype.itemsize >= 4
 
 
+def checked_integers(values):
+    if wide_integer(values.dtype) and values.dtype.itemsize == 8 and (
+            np.any(values > 2**53 - 1) or (values.dtype.kind == "i" and np.any(values < -(2**53 - 1)))):
+        raise ValueError("Image contains integers outside the exact 53-bit range")
+    return values
+
+
+def image_values(image, frame=None):
+    proxy = image.dataobj
+    # Validate wide integers before the proxy applies scaling, which can round
+    # an out-of-range integer even when the resulting physical value is small.
+    if wide_integer(proxy.dtype) and proxy.dtype.itemsize == 8 and hasattr(proxy, "get_unscaled"):
+        raw = proxy.get_unscaled() if frame is None else proxy._get_unscaled((..., frame))
+        return checked_integers(raw).astype(np.float64) * proxy.slope + proxy.inter
+    return checked_integers(np.asanyarray(proxy if frame is None else proxy[..., frame]))
+
+
 def float_view_values(img):
     # NiiVue's integer conversion drops the final voxel for these storage types.
-    values = img.dataobj.get_unscaled()
-    largest_exact = 2**53 - 1
-    if values.dtype.itemsize == 8 and (np.any(values > largest_exact) or
-            (values.dtype.kind == "i" and np.any(values < -largest_exact))):
-        raise ValueError("Interactive view cannot represent integer voxels outside the exact 53-bit range")
+    values = checked_integers(img.dataobj.get_unscaled())
     return values.reshape(mosaic.spatial_shape(img)).astype(np.float64)
-
-
-def version(path):
-    s = path.stat()
-    return str(path), s.st_size, s.st_mtime_ns, s.st_ctime_ns, s.st_ino
 
 
 @lru_cache(maxsize=256)
@@ -284,18 +294,14 @@ def series_frame(path, index, mask=None, interactive=False):
     if not 0 <= index < info["frames"] or info["frames"] == 1:
         raise ValueError("Frame is outside the 4D series")
     img = series_image(stamp)
-    data = np.asanyarray(img.dataobj[..., index])
+    data = image_values(img, index)
     if interactive and wide_integer(data.dtype):
-        largest_exact = 2**53 - 1
-        if data.dtype.itemsize == 8 and (np.any(data > largest_exact) or
-                (data.dtype.kind == "i" and np.any(data < -largest_exact))):
-            raise ValueError("Interactive view cannot represent integer voxels outside the exact 53-bit range")
         data = data.astype(np.float64)
     if mask is not None:
         mask_stamp = version(mask)
         if not aligned(info, header(mask_stamp)):
             raise ValueError("Mask grid differs from volume")
-        mask_data = np.asanyarray(mosaic.load_spatial_image(mask).dataobj)
+        mask_data = image_values(mosaic.load_volume(mask)).reshape(info["shape"])
         validate_mask(mask_data)
         if np.isfinite(data).any():
             mosaic.validate_mask_coverage(data, mask_data)
@@ -311,10 +317,13 @@ def series_frame(path, index, mask=None, interactive=False):
 
 
 def pixels(path, frame_index=None, allow_empty=False, canonical=True):
-    image = mosaic.load_spatial_image(path) if frame_index is None else series_frame(path, frame_index)
+    image = mosaic.load_volume(path) if frame_index is None else series_frame(path, frame_index)
+    shape = mosaic.spatial_shape(image)
+    values = image_values(image).reshape(shape)
+    image = type(image)(values, image.affine, image.header.copy())
     if canonical:
         image = nib.as_closest_canonical(image)
-    data = np.asarray(image.dataobj, dtype=np.result_type(image.get_data_dtype(), np.float32))
+    data = np.asarray(image.dataobj, dtype=np.result_type(values.dtype, np.float32))
     if not allow_empty and not np.isfinite(data).any():
         raise ValueError(f"{path.name} contains no finite voxels")
     return image, data
@@ -523,15 +532,33 @@ def draw_named(path, sources, underlay, overlays, names, settings, layer_setting
         mosaic.plt.close("all")
 
 
+@lru_cache(maxsize=256)
+def _png_ok(stamp):
+    try:
+        with Image.open(stamp[0]) as image:
+            if image.format != "PNG":
+                return False
+            image.verify()
+        return version(Path(stamp[0])) == stamp
+    except (OSError, SyntaxError, ValueError):
+        return False
+
+
 def png_ok(path):
     try:
-        with path.open("rb") as f:
-            if f.read(8) != b"\x89PNG\r\n\x1a\n":
-                return False
-            f.seek(-12, os.SEEK_END)
-            return f.read() == b"\0\0\0\0IEND\xaeB\x60\x82"
+        return _png_ok(version(path))
     except OSError:
         return False
+
+
+@lru_cache(maxsize=256)
+def file_checksum(stamp):
+    path = Path(stamp[0])
+    with path.open("rb") as source:
+        checksum = hashlib.file_digest(source, "sha256").hexdigest()
+    if version(path) != stamp:
+        raise ValueError("Cached asset changed while checking its contents")
+    return checksum
 
 
 class Cache:
@@ -542,31 +569,50 @@ class Cache:
 
     def get(self, key, suffix, writer, valid, writer_lock=draw_lock):
         dest = self.root / (key + suffix)
-        if valid(dest):
+        checksum_path = dest.with_name(dest.name + ".sha256")
+
+        def matches():
+            try:
+                expected = checksum_path.read_text(encoding="ascii").strip()
+                if not expected.startswith(key + " "):
+                    return False
+                stamp = version(dest)
+                return (expected == f"{key} {file_checksum(stamp)}" and
+                        valid(dest) and version(dest) == stamp)
+            except (OSError, ValueError):
+                return False
+
+        if matches():
             return dest, "hit"
         # Bounded lock files and OS-released locks survive worker interruption.
         with (self.root / (key[:2] + ".lock")).open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            if valid(dest):
+            if matches():
                 return dest, "hit"
             for stale in self.root.glob(key + ".tmp.*"):
                 stale.unlink(missing_ok=True)
             fd, name = tempfile.mkstemp(dir=self.root, prefix=key + ".tmp.", suffix=suffix)
             os.close(fd)
             tmp = Path(name)
+            tmp_checksum = tmp.with_name(tmp.name + ".sha256")
             try:
                 with writer_lock:
                     writer(tmp)
                 if not valid(tmp):
                     raise ValueError("Incomplete generated asset")
+                tmp_checksum.write_text(f"{key} {file_checksum(version(tmp))}\n", encoding="ascii")
                 tmp.replace(dest)
+                tmp_checksum.replace(checksum_path)
                 self.generated += 1
             finally:
                 tmp.unlink(missing_ok=True)
+                tmp_checksum.unlink(missing_ok=True)
         return dest, "generated"
 
     def voxel_trace(self, path, voxel, mask=None):
+        original = path
         stamp = version(path)
+        mask_stamp = version(mask) if mask is not None else None
         info = header(stamp, allow_series=True)
         if info["frames"] < 2 or any(not 0 <= i < n for i, n in zip(voxel, info["shape"])):
             raise ValueError("Select a voxel inside a 4D image")
@@ -578,28 +624,29 @@ class Cache:
                     raise ValueError("Source image changed while opening the voxel trace")
             path = self.get(digest(("uncompressed-series", stamp)), ".nii", decompress,
                             lambda p: p.is_file() and p.stat().st_size > 0, nullcontext())[0]
-        proxy = series_image(version(path)).dataobj
+        read_stamp = stamp if path == original else version(path)
+        proxy = series_image(read_stamp).dataobj
         # With an uncompressed NIfTI, this is a memmap. Read the strided voxel
         # directly instead of asking the proxy to materialize adjacent planes.
-        raw = proxy.get_unscaled()[voxel]
-        if wide_integer(raw.dtype) and raw.dtype.itemsize == 8 and (
-            np.any(raw > 2**53 - 1) or (raw.dtype.kind == "i" and np.any(raw < -(2**53 - 1)))
-        ):
-            raise ValueError("Voxel trace contains integers outside the exact 53-bit range")
+        raw = checked_integers(proxy.get_unscaled()[voxel])
         values = raw.astype(np.float64) * proxy.slope + proxy.inter
         if mask is not None:
-            if not aligned(info, header(version(mask))):
+            if not aligned(info, header(mask_stamp)):
                 raise ValueError("Mask grid differs from volume")
-            mask_data = np.asanyarray(mosaic.load_spatial_image(mask).dataobj).reshape(info["shape"])
+            mask_data = image_values(mosaic.load_volume(mask)).reshape(info["shape"])
             validate_mask(mask_data)
             if mask_data[voxel] == 0:
                 values[np.isfinite(values)] = 0
+        if (version(original) != stamp or version(path) != read_stamp or
+                (mask is not None and version(mask) != mask_stamp)):
+            raise ValueError("Source image changed while reading the voxel trace")
         return dict(values=[float(v) if np.isfinite(v) else None for v in values],
                     seconds_per_frame=info.get("seconds_per_frame"))
 
     def mosaic(self, paths, task, mode, changes, mask_on, config, paired=False, columns=None, frames=None,
                allow_prepared=True):
         settings = settings_for(task, changes)
+        initial = {role: version(path) for role, path in paths.items() if path.exists()}
         geom = geometry(paths)
         role = "underlay" if mode == "combined" else mode
         if mode not in {"combined", "overlay", "underlay"}:
@@ -646,16 +693,19 @@ class Cache:
         resampling = resampling_plan(geom["headers"], "underlay", ["overlay"]) if mode == "combined" else None
         stamps = {k: version(p) for k, p in sources.items()}
         key = digest((RENDERER, mode, paired, columns, stamps, settings, frame_indices, resampling))
-        if resampling:
-            def write(dest):
+        if any(initial.get(role) != stamp for role, stamp in stamps.items()):
+            raise ValueError("Source image changed while checking mosaic geometry")
+
+        def write(dest):
+            if resampling:
                 draw_named(dest, sources, "underlay", ["overlay"],
                            {role: task.get("options", {}).get(role + "_name", role.title()) for role in ("underlay", "overlay")},
                            settings, {}, frame_indices, columns, None, False, resampling)
-                if any(version(source) != stamps[role] for role, source in sources.items()):
-                    raise ValueError("Source image changed while drawing the mosaic")
-            return self.get(key, ".png", write, png_ok)
-        return self.get(key, ".png", lambda p: draw(p, sources, mode, settings, paired, columns, frame_indices),
-                        png_ok)
+            else:
+                draw(dest, sources, mode, settings, paired, columns, frame_indices)
+            if any(version(source) != stamps[role] for role, source in sources.items()):
+                raise ValueError("Source image changed while drawing the mosaic")
+        return self.get(key, ".png", write, png_ok)
 
     def named_mosaic(self, paths, task, underlay, overlays, changes, layer_settings, columns=None, frames=None,
                      paired_reference=None, overlay_pane=False):
@@ -727,7 +777,7 @@ class Cache:
             validate_payload(image_stamp)
             validate_payload(mask_stamp)
             img = mosaic.load_volume(image)
-            m = np.asanyarray(mosaic.load_spatial_image(mask).dataobj)
+            m = image_values(mosaic.load_volume(mask)).reshape(info["shape"])
             validate_mask(m)
             if wide_integer(img.get_data_dtype()):
                 data = float_view_values(img)

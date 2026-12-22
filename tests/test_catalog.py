@@ -67,6 +67,49 @@ def test_repeated_placeholder_and_missing_files(data):
     assert set(discover(data,"{subject}/{subject}.nii"))=={("001","","")}
 
 
+@pytest.mark.parametrize("inventory", [False, True])
+@pytest.mark.parametrize("same_slot", [False, True])
+def test_one_file_cannot_represent_two_incompatible_case_ids(tmp_path, inventory, same_slot):
+    path = tmp_path / "sub-001" / "scan.png"
+    path.parent.mkdir()
+    path.touch()
+    config = tmp_path / "workspace.yaml"
+    if same_slot:
+        figures = '      - {name: Scan, path: ["{subject}/scan.png", "sub-{subject}/scan.png"]}\n'
+    else:
+        figures = ('      - {name: First, path: "{subject}/scan.png"}\n'
+                   '      - {name: Second, path: "sub-{subject}/scan.png"}\n')
+    config.write_text(("dataset: {inventory: files.txt}\n" if inventory else "") +
+                      "tasks:\n  Review:\n    figures:\n" + figures)
+    if inventory:
+        (tmp_path / "files.txt").write_text("sub-001/scan.png\n")
+    with pytest.raises(ValueError, match="different case identifiers"):
+        Catalog(config)
+
+
+@pytest.mark.parametrize("use_inventory", [False, True])
+def test_path_capture_rejects_multiple_assignments_to_same_file(tmp_path, use_inventory):
+    from voxelqc.catalog import FileInventory
+    path = tmp_path / "A_B_C" / "scan.png"
+    path.parent.mkdir()
+    path.touch()
+    if use_inventory:
+        (tmp_path / "files.txt").write_text("A_B_C/scan.png\n")
+        inventory = FileInventory(tmp_path / "files.txt")
+    else:
+        inventory = None
+    with pytest.raises(ValueError, match="ambiguous case identifiers"):
+        discover(tmp_path, "{subject}_{session}/scan.png", inventory=inventory)
+
+    identified = tmp_path / "A_B_C" / "A_B.png"
+    identified.touch()
+    if use_inventory:
+        (tmp_path / "files.txt").write_text("A_B_C/A_B.png\n")
+        inventory = FileInventory(tmp_path / "files.txt")
+    assert discover(tmp_path, "{subject}_{session}/{subject}.png", inventory=inventory) == {
+        ("A_B", "C", ""): identified}
+
+
 @pytest.mark.parametrize("use_inventory", [False, True])
 @pytest.mark.parametrize("archive_copies", [1, 2])
 def test_literal_brackets_and_exact_reference_paths(tmp_path, monkeypatch, use_inventory, archive_copies):

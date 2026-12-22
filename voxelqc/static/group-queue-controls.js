@@ -1,4 +1,4 @@
-import {categoryValue, parseNumber} from "./chart-values.js";
+import {categoryValue, identifierText, parseNumber} from "./chart-values.js";
 import {fetchOk, workspaceOptions} from "./http.js";
 import {saveReviewQueue} from "./group-review-queue.js";
 
@@ -24,10 +24,10 @@ function exportRows(data, rows, reviews) {
   while (reviewFields.some(field => fields.includes(prefix + field))) prefix = "_" + prefix;
   const lines = [[...reviewFields.map(field => prefix + field), ...fields]];
   for (const index of rows) {
-    const {values, case_id: id} = data.rows[index];
-    const review = reviews[id];
+    const {values, case_id: id, reviewable} = data.rows[index];
+    const review = reviewable !== false ? reviews[id] : undefined;
     const activeFlag = review?.status === "Flagged";
-    lines.push([index + 1, id, id ? review?.status || "Unreviewed" : "No linked case",
+    lines.push([index + 1, id, id ? reviewable === false ? "Inspection only" : review?.status || "Unreviewed" : "No linked case",
       activeFlag ? review.reason : "", activeFlag ? review.notes : "", ...fields.map(field => values[field])]);
   }
   const blob = new Blob([lines.map(row => row.map(csvCell).join(",")).join("\r\n") + "\r\n"], {type: "text/csv;charset=utf-8"});
@@ -47,9 +47,12 @@ export function createGroupQueue(data, query, label, {onLaunch, onChange}) {
   const summary = byId("queue-summary"), message = byId("queue-message");
   const columns = new Set(data.fields.map(field => field.name));
   const metrics = new Set(data.fields.filter(field => field.kind === "metric").map(field => field.name));
+  const identifiers = new Set(data.fields.filter(field => field.kind === "identifier").map(field => field.name));
   const numeric = new Set(data.numeric_fields || metrics);
   const missingCells = new Set(data.missing_cells);
-  const missing = (value, column) => categoryValue(value, metrics.has(column), missingCells) === null;
+  const missing = (value, column) => categoryValue(value, metrics.has(column), missingCells, identifiers.has(column)) === null;
+  const cellText = (value, column) => identifiers.has(column) ? (value ?? "") : (value ?? "").trim();
+  const hasInspectionOnly = data.rows.some(row => row.case_id && row.reviewable === false);
   let filter, matches, entries = [], dirty = false, checking = false, stale = "";
   let filterVersion = 0;
   const setMessage = text => { message.textContent = stale || text; };
@@ -58,7 +61,7 @@ export function createGroupQueue(data, query, label, {onLaunch, onChange}) {
   for (const column of columns) controls.column.add(new Option(label(column), column));
   function readControls() {
     const values = Object.fromEntries(fields.map(field => [field, controls[field].value]));
-    values.value = exactValue(values.value).trim();
+    values.value = cellText(exactValue(values.value), values.column);
     for (const key of ["min", "max"]) values[key] = values[key].trim();
     return values;
   }
@@ -77,11 +80,12 @@ export function createGroupQueue(data, query, label, {onLaunch, onChange}) {
     if (exact && column) {
       const values = new Set();
       for (const row of data.rows) {
-        const value = row.values[column]?.trim();
+        const value = cellText(row.values[column], column);
         if (!missing(value, column)) values.add(displayValue(value));
         if (values.size === 100) break;
       }
-      suggestions.append(...Array.from(values).sort().map(value => new Option(value, value)));
+      suggestions.append(...Array.from(values).sort().map(value =>
+        new Option(identifiers.has(column) ? identifierText(value) : value, value)));
       whitespaceHint.hidden = ![...values].some(value => value.includes("\\"));
     }
   }
@@ -103,19 +107,19 @@ export function createGroupQueue(data, query, label, {onLaunch, onChange}) {
     matches = new Set();
     const byCase = new Map();
     for (const [index, row] of data.rows.entries()) {
-      const cell = row.values[column]?.trim() ?? "";
+      const cell = cellText(row.values[column], column);
       const measurement = match === "range" ? parseNumber(cell) : null;
       const included = match === "exact" ? cell === value : match === "missing" ? missing(cell, column) :
         measurement !== null && measurement >= lower && measurement <= upper;
       if (!included) continue;
       matches.add(index);
-      if (row.case_id && row.row_key && !byCase.has(row.case_id)) {
+      if (row.case_id && row.reviewable !== false && row.row_key && !byCase.has(row.case_id)) {
         byCase.set(row.case_id, {id: row.case_id, key: row.row_key, row: index});
       }
     }
     entries = [...byCase.values()];
     dirty = false;
-    summary.textContent = `${matches.size.toLocaleString()} matching rows · ${entries.length.toLocaleString()} linked cases. Charts keep all rows for reference.`;
+    summary.textContent = `${matches.size.toLocaleString()} matching rows · ${entries.length.toLocaleString()} ${hasInspectionOnly ? "reviewable" : "linked"} cases. Charts keep all rows for reference.`;
     updateActions();
   }
 

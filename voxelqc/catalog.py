@@ -26,6 +26,18 @@ def digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
 
+def version(path):
+    s = path.stat()
+    return str(path), s.st_size, s.st_mtime_ns, s.st_ctime_ns, s.st_ino
+
+
+def source_stamp(path):
+    try:
+        return version(path)
+    except OSError:
+        return str(path), None
+
+
 class FileInventory:
     """An operator-supplied snapshot of verified files, relative to the dataset."""
     def __init__(self, path):
@@ -58,7 +70,7 @@ class FileInventory:
             yield from matches
 
 
-def discover(root, pattern, legacy_reference=False, inventory=None):
+def discover(root, pattern, legacy_reference=False, inventory=None, candidate=None):
     legacy_reference = legacy_reference and Path(pattern).name == pattern
     pattern = Path(pattern).as_posix()
     parts, glob_parts, fields = [], [], set()
@@ -71,7 +83,11 @@ def discover(root, pattern, legacy_reference=False, inventory=None):
         parts.append(f"(?P={field})" if field in fields else f"(?P<{field}>[^/]+?)")
         fields.add(field)
         end = token.end()
-    if inventory is not None:
+    if candidate is not None:
+        if not fields:
+            return {("", "", ""):root / candidate} if candidate == pattern else {}
+        candidates = (candidate,)
+    elif inventory is not None:
         candidates = inventory.candidates(pattern, legacy_reference)
         if not fields:
             return {("", "", ""): root / name for name in candidates}
@@ -88,6 +104,11 @@ def discover(root, pattern, legacy_reference=False, inventory=None):
     else:
         candidates = (p.relative_to(root).as_posix() for p in root.glob("".join(glob_parts) + escape(pattern[end:])))
     expression = re.compile("".join(parts) + re.escape(pattern[end:]))
+    # With literal separators and backreferences, lazy and greedy captures
+    # select the shortest and longest possible capture lengths in field order.
+    # Different assignments of the same filename cannot identify one case.
+    alternate = (re.compile("".join(part.replace("[^/]+?", "[^/]+") if part.startswith("(?P<") else part
+                                    for part in parts) + re.escape(pattern[end:])) if len(fields) > 1 else None)
     filename = Path(pattern).name
     checked_fields = [match.lastgroup for match in BIDS_PLACEHOLDER.finditer(filename)] if filename.startswith("sub-") else []
     found = {}
@@ -106,6 +127,9 @@ def discover(root, pattern, legacy_reference=False, inventory=None):
                     raise ValueError(f"Pattern {pattern!r} would include BIDS entity {entity[1]!r} in the {field} "
                                      f"ID for {name!r}. Specify the entity literally in the path, or give each "
                                      "image a distinct named entry.")
+            if alternate is not None and alternate.fullmatch(name).groupdict() != values:
+                raise ValueError(f"Pattern {pattern!r} has ambiguous case identifiers for {name!r}. "
+                                 "Add a literal directory or an identifier repeated in the path to disambiguate the case.")
             key = tuple(values.get(field, "") for field in IDS)
             if key in found and found[key] != path:
                 raise ValueError(f"Ambiguous path for {key} in {pattern}")
@@ -121,17 +145,39 @@ def subset_keys(key):
 
 def discover_slot(scan, patterns, task_name, slot, legacy_reference=False, warnings=None):
     found = {}
+    identities = {}
     for pattern in patterns:
         for key, path in scan(pattern, legacy_reference).items():
             if key in found and found[key] != path:
                 raise ValueError(f"[{task_name}] {slot} collision for {key}: {found[key]} and {path}")
+            if path in identities and identities[path] != key:
+                raise ValueError(f"[{task_name}] {slot}: alternate patterns assign {path} to different case identifiers "
+                                 f"{identities[path]} and {key}. Make the patterns unambiguous.")
             found[key] = path
+            identities[path] = key
     fixed_paths = [p for p in patterns if not TOKEN.search(p)]
     if not found and fixed_paths and warnings is not None:
         paths = ", ".join(map(repr, fixed_paths))
         warnings.append(f"[{task_name}] {slot}: could not find a readable reference at {paths}. "
                         "Check the path relative to the dataset root.")
     return found
+
+
+def slot_identity_conflicts(slots, task_name, exact=False):
+    identities = {}
+    for role, found in slots.items():
+        for key, path in found.items():
+            for previous, previous_role in identities.get(path, ()):
+                compatible = previous == key if exact else previous in subset_keys(key) or key in subset_keys(previous)
+                if not compatible:
+                    yield previous_role, role, (f"[{task_name}] {previous_role} and {role} assign {path} to different case "
+                                                f"identifiers {previous} and {key}. Make the paths unambiguous.")
+            identities.setdefault(path, []).append((key, role))
+
+
+def check_slot_identities(slots, task_name):
+    for _, _, message in slot_identity_conflicts(slots, task_name):
+        raise ValueError(message)
 
 
 def matching_path(found, key, task_name, role, exact=False):
@@ -163,7 +209,7 @@ def unique_columns(fields, reserved, task_name):
 
 
 def comparable_id(key):
-    return tuple(normalize("NFC", value).casefold() for value in key)
+    return tuple(normalize("NFC", value.strip()).casefold() for value in key)
 
 
 def warn_identifier_spelling(warnings, title, cases, table=None):
@@ -177,14 +223,14 @@ def warn_identifier_spelling(warnings, title, cases, table=None):
         folded = comparable_id(key)
         if table is None and folded in seen:
             warnings.append(f"[{title}] Image identifiers {seen[folded]!r} and {key!r} differ only in "
-                            "letter case or Unicode spelling. Check that these should be separate cases.")
+                            "letter case or Unicode spelling or surrounding whitespace. Check that these should be separate cases.")
             return
         seen[folded] = key
     if table is not None:
         for key in other:
             if (case := seen.get(comparable_id(key))) is not None:
                 warnings.append(f"[{title}] Image identifier {case!r} and metadata identifier {key!r} "
-                                f"in {table.filename!r} differ only in letter case or Unicode spelling. "
+                                f"in {table.filename!r} differ only in letter case or Unicode spelling or surrounding whitespace. "
                                 "Use the exact same identifiers in the files and the table.")
                 return
 
@@ -217,7 +263,7 @@ class Table:
                 raise ValueError("Configured column missing from table")
             duplicates = incomplete = 0
             for row in rows:
-                key = tuple(row[c].strip() for c in columns.values())
+                key = tuple(row[c] for c in columns.values())
                 if not all(key):
                     incomplete += 1
                 elif key in self.rows:
@@ -252,6 +298,7 @@ class WorkspaceCatalog:
 class Catalog(WorkspaceCatalog):
     def __init__(self, config, root=None, *, progress=None):
         self.config = Path(config).resolve()
+        self.source_stamps = {self.config:source_stamp(self.config)}
         dataset, self.tasks, specs = read_workspace_options(self.config)
         self.table_specs = specs
         directory = Path(root) if root is not None else self.config.parent / dataset.get("root", ".")
@@ -259,7 +306,15 @@ class Catalog(WorkspaceCatalog):
         if not self.root.is_dir():
             raise ValueError(f"Dataset root must be a directory: {self.root}")
         self.warnings, self.assets, self.cases = [], {}, {}
-        self.inventory = FileInventory(self.root / dataset["inventory"]) if "inventory" in dataset else None
+        self.ambiguous_timelines = defaultdict(set)
+        inventory = self.root / dataset["inventory"] if "inventory" in dataset else None
+        sources = {self.root / spec["file"] for spec in specs.values()}
+        sources.update(self.root / task["options"]["flag_list"] for task in self.tasks.values()
+                       if task["options"].get("flag_list"))
+        if inventory is not None:
+            sources.add(inventory)
+        self.source_stamps.update((path, source_stamp(path)) for path in sources if path not in self.source_stamps)
+        self.inventory = FileInventory(inventory) if inventory is not None else None
         scan = lru_cache(maxsize=None)(lambda p, legacy: discover(self.root, p, legacy, self.inventory))
         tables = {k: Table(self.root, spec, self.warnings, k) for k, spec in specs.items()}
         self.shared_columns = tables["metadata"].fields if "metadata" in tables else []
@@ -289,8 +344,19 @@ class Catalog(WorkspaceCatalog):
                     slots[role] = discover_slot(scan, patterns, name, role, legacy, warnings=self.warnings)
                 if named or role != "mask":
                     anchors.update(key for key in slots[role] if any(key) or task["scope"] != "case")
-            timelines = {role: discover_slot(scan, patterns, name, role + " timeline")
-                         for role, patterns in task["timeline_paths"].items()}
+            check_slot_identities(slots, name)
+            timelines = {}
+            for role, patterns in task["timeline_paths"].items():
+                try:
+                    timelines[role] = discover_slot(scan, patterns, name, role + " timeline")
+                except ValueError as exc:
+                    self.warnings.append(str(exc))
+                    self.ambiguous_timelines[name].add(role)
+            for first, second, message in slot_identity_conflicts(timelines, name, exact=True):
+                self.warnings.append(message)
+                self.ambiguous_timelines[name].update((first, second))
+            for role in self.ambiguous_timelines[name]:
+                timelines.pop(role, None)
             figures = {}
             for role, patterns in task.get("figure_paths", {}).items():
                 try:
@@ -298,6 +364,12 @@ class Catalog(WorkspaceCatalog):
                 except ValueError as exc:
                     # A supporting figure may be ambiguous independently of its MRI inputs.
                     self.warnings.append(str(exc))
+            ambiguous_figures = set()
+            for first, second, message in slot_identity_conflicts(figures, name):
+                self.warnings.append(message)
+                ambiguous_figures.update((first, second))
+            for role in ambiguous_figures:
+                figures.pop(role, None)
             items = task["cases"] = []
             # A coarser input shared by finer cases is a reference. Do not
             # create an extra review row for that reference alone.
@@ -375,6 +447,8 @@ class Catalog(WorkspaceCatalog):
         self.namespace = digest(str(self.root))
 
     def timeline_source(self, task, item, role):
+        if role in self.ambiguous_timelines[task["name"]]:
+            raise ValueError(f"[{task['name']}] ambiguous {role} timeline identifiers. Check the configured paths and restart VoxelQC.")
         if self.inventory is not None:
             return self.assets.get(item.get("timelines", {}).get(role))
         identity = {field: value for field, value in zip(IDS, item["key"]) if value}
@@ -387,4 +461,15 @@ class Catalog(WorkspaceCatalog):
                 matches.add(exact)
         if len(matches) > 1:
             raise ValueError(f"[{task['name']}] multiple {role} timeline files for this exact case")
-        return next(iter(matches), None)
+        source = next(iter(matches), None)
+        if source is not None:
+            # Newly added files may be retried without restarting. Verify that
+            # no other configured timeline pattern interprets that same file
+            # as another case before assigning it to this one.
+            relative_path = source.relative_to(self.root).as_posix()
+            for patterns in task["timeline_paths"].values():
+                for pattern in patterns:
+                    keys = discover(self.root, pattern, candidate=relative_path)
+                    if keys and set(keys) != {tuple(item["key"])}:
+                        raise ValueError(f"[{task['name']}] ambiguous timeline case identifiers for {source}")
+        return source

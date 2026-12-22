@@ -1,13 +1,18 @@
 import csv
 import io
+import json
+import os
 import sqlite3
 
 import nibabel as nib
 import numpy as np
+import pytest
 from PIL import Image
 
 from voxelqc.catalog import digest
-from voxelqc.server import create_app
+from voxelqc.group_table import GroupTable
+from voxelqc.group_workspace import observation_keys
+from voxelqc.server import create_app, review_source
 from review_client import put_current_review
 
 
@@ -18,6 +23,15 @@ def client_for(path, root=None):
 def write_rows(path, rows):
     with path.open("w", newline="") as stream:
         csv.writer(stream).writerows(rows)
+
+
+@pytest.mark.parametrize("headers", [("subject", "Subject"), ("observation_id", "Observation_ID")])
+def test_standalone_rejects_ambiguous_identity_headers(tmp_path, headers):
+    Image.new("RGB", (3, 3)).save(tmp_path / "scan.png")
+    config = tmp_path / "scores.csv"
+    write_rows(config, [[*headers, "image"], ["A", "B", "scan.png"]])
+    with pytest.raises(ValueError, match="Ambiguous identity columns"):
+        client_for(config)
 
 
 def test_review_queue_rejects_a_changed_table_after_restart(tmp_path):
@@ -94,6 +108,74 @@ def test_csv_opens_exact_assets_and_keeps_rows_without_images(tmp_path):
     restarted = client_for(table, root)
     assert restarted.get("/api/group/table").json["rows"][-2]["case_id"] == second["case_id"]
     assert restarted.get("/api/workspace").json["reviews"][second["case_id"]]["status"] == "Passed"
+
+
+def test_standalone_preserves_literal_paths_and_distinct_whitespace_observation_ids(tmp_path):
+    red, blue = tmp_path / "image.png", tmp_path / " image.png"
+    Image.new("RGB", (4, 4), "red").save(red)
+    Image.new("RGB", (4, 4), "blue").save(blue)
+    config = tmp_path / "scores.csv"
+    header = ["observation_id", "participant_id", "image", "score"]
+    first, second = ["obs", "001", red.name, "1"], ["obs ", "002", blue.name, "2"]
+    write_rows(config, [header, first, second])
+    client = client_for(config)
+    rows = client.get("/api/group/table").json["rows"]
+    assert all(row["case_id"] for row in rows)
+    assert rows[0]["case_id"] != rows[1]["case_id"]
+    assert client.get(rows[0]["preview"]).data == red.read_bytes()
+    assert client.get(rows[1]["preview"]).data == blue.read_bytes()
+
+    # Simulate a decision from a build which resolved the leading-space path to red.
+    old_anchor = observation_keys(GroupTable(config), root=tmp_path, legacy_whitespace=True)[0][1]
+    old_case = digest(("Review images", old_anchor[:24]))[:24]
+    assert old_case != rows[1]["case_id"]
+    revision = review_source({"kind":"figure", "scope":"case", "options":{}}, {"figure_1":red})
+    with sqlite3.connect(tmp_path / "state/reviews.sqlite") as con:
+        con.execute("INSERT INTO review_versions VALUES(?,?,?,?)", (
+            digest((str(config), str(tmp_path))), old_case, revision,
+            json.dumps({"status":"Passed", "reason":"", "notes":"Old red image"})))
+    reopened = client_for(config)
+    assert reopened.get("/api/workspace").json["reviews"] == {}
+    assert reopened.get("/?case=" + old_case).status_code == 404
+    assert "Old red image" in reopened.get("/api/review-history.csv").text
+    assert put_current_review(reopened, "/api/review/" + rows[1]["case_id"], json={"status":"Flagged"}).status_code == 200
+    second[-1] = "3"
+    write_rows(config, [header, second, first])
+    reopened = client_for(config)
+    assert reopened.get("/api/group/table").json["rows"][0]["case_id"] == rows[1]["case_id"]
+    assert reopened.get("/api/workspace").json["reviews"][rows[1]["case_id"]]["status"] == "Flagged"
+
+
+def test_workspace_metadata_flags_and_group_links_preserve_exact_identifier_whitespace(tmp_path):
+    keys = [("Study X", "Visit A", "01"), ("Study X ", "Visit A", "01"),
+            ("Study X", "Visit A ", "01"), ("Study X", "Visit A", "01 ")]
+    for key in keys:
+        scan = tmp_path.joinpath(*key, "scan.nii")
+        scan.parent.mkdir(parents=True, exist_ok=True)
+        nib.save(nib.Nifti1Image(np.ones((3, 3, 3)), np.eye(4)), scan)
+    metadata = ["subject", "session", "run", "score"]
+    write_rows(tmp_path / "qc.csv", [metadata, *([*key, i + 10] for i, key in enumerate(keys))])
+    write_rows(tmp_path / "flags.csv", [["subject", "session", "run", "reason"], [*keys[-1], "Motion"]])
+    config = tmp_path / "review.yaml"
+    config.write_text('''metadata:
+  file: qc.csv
+  subject_column: subject
+  session_column: session
+  run_column: run
+tasks:
+  Review:
+    images:
+      scan: {name: Scan, path: "{subject}/{session}/{run}/scan.nii"}
+    flag_list: flags.csv
+''')
+    client = client_for(config)
+    workspace = client.get("/api/workspace").json
+    cases = {tuple(case["key"]):case for case in workspace["tasks"][0]["cases"]}
+    assert len(cases) == len(keys)
+    assert {key:case["meta"]["score"] for key, case in cases.items()} == {key:str(i + 10) for i, key in enumerate(keys)}
+    assert set(workspace["pipeline_flags"]) == {cases[keys[-1]]["id"]}
+    table = client.get("/api/group/table?task=Review").json
+    assert [row["case_id"] for row in table["rows"]] == [cases[key]["id"] for key in keys]
 
 
 def test_named_group_tables_inherit_or_override_scan_metadata(tmp_path):
@@ -443,6 +525,107 @@ def test_stale_catalog_cannot_save_or_export_when_case_set_changes(tmp_path):
     fresh_id = review_cases(identified)["base"]["case_id"]
     assert fresh_id != row["case_id"]
     assert identified.put("/api/review/" + fresh_id, json={"status": "Flagged", "notes": "fresh"}).status_code == 200
+
+
+def test_standalone_reorder_and_score_edits_invalidate_open_snapshot(tmp_path):
+    for name in ("alpha.png", "beta.png"):
+        Image.new("L", (2, 2)).save(tmp_path / name)
+    table = tmp_path / "scores.csv"
+    header = ["observation_id", "subject", "image", "score"]
+    a, b = ["a", "A", "alpha.png", "1"], ["b", "B", "beta.png", "2"]
+    write_rows(table, [header, a, b])
+    original = client_for(table)
+    case = original.get("/api/group/table").json["rows"][0]["case_id"]
+    url = "/api/review/" + case
+    assert put_current_review(original, url, json={"status":"Passed"}).status_code == 200
+    previous = table.stat()
+    write_rows(table, [header, b, a])
+    os.utime(table, ns=(previous.st_atime_ns, previous.st_mtime_ns))
+    for endpoint in ("/api/workspace", "/api/group/table", "/api/export.csv", url + "/context"):
+        assert original.get(endpoint).status_code == 409
+    assert original.put(url, json={"status":"Flagged"}).status_code == 409
+    restarted = client_for(table)
+    assert restarted.get("/api/workspace").json["reviews"][case]["status"] == "Passed"
+    export = list(csv.DictReader(io.StringIO(restarted.get("/api/export.csv").text)))
+    assert next(row for row in export if row["case_id"] == case)["table_row"] == "2"
+
+
+def test_configured_metadata_and_flag_changes_never_mix_table_and_case_snapshots(tmp_path):
+    for subject in ("A", "B"):
+        Image.new("L", (2, 2)).save(tmp_path / f"{subject}.png")
+    metadata, flags = tmp_path / "qc.csv", tmp_path / "flags.csv"
+    write_rows(metadata, [["subject", "score"], ["A", "1"], ["B", "2"]])
+    write_rows(flags, [["subject"], ["A"]])
+    config = tmp_path / "workspace.yaml"
+    config.write_text('''metadata: {file: qc.csv, subject_column: subject}
+tasks:
+  Review:
+    figures:
+      - {path: "{subject}.png"}
+    flag_list: flags.csv
+''')
+    old = client_for(config)
+    model = old.get("/api/workspace").json
+    a, b = model["tasks"][0]["cases"]
+    assert a["meta"]["score"] == "1" and set(model["pipeline_flags"]) == {a["id"]}
+    write_rows(metadata, [["subject", "score"], ["A", "9"], ["B", "8"]])
+    # Even a Group QC table which was not accessed before the edit must refuse
+    # to mix a new table with the older case metadata.
+    assert old.get("/api/group/table?task=Review").status_code == 409
+    assert old.get("/api/workspace").status_code == 409
+    recent = client_for(config)
+    write_rows(flags, [["subject"], ["B"]])
+    assert recent.get("/api/export.csv").status_code == 409
+    assert recent.put("/api/review/" + a["id"], json={"status":"Flagged"}).status_code == 409
+    refreshed = client_for(config).get("/api/workspace").json
+    assert refreshed["tasks"][0]["cases"][0]["meta"]["score"] == "9"
+    assert set(refreshed["pipeline_flags"]) == {b["id"]}
+
+
+def test_standalone_symlink_retarget_requires_new_case_identity(tmp_path):
+    red, blue, link = (tmp_path / name for name in ("red.png", "blue.png", "current.png"))
+    Image.new("RGB", (2, 2), "red").save(red)
+    Image.new("RGB", (2, 2), "blue").save(blue)
+    link.symlink_to(red.name)
+    table = tmp_path / "scores.csv"
+    write_rows(table, [["observation_id", "subject", "image"], ["row", "A", link.name]])
+    old = client_for(table)
+    row = old.get("/api/group/table").json["rows"][0]
+    url = "/api/review/" + row["case_id"]
+    assert old.get(row["preview"]).data == red.read_bytes()
+    assert put_current_review(old, url, json={"status":"Passed"}).status_code == 200
+    link.unlink()
+    link.symlink_to(blue.name)
+    for endpoint in (row["preview"], url + "/context", "/api/group/table", "/api/export.csv"):
+        assert old.get(endpoint).status_code == 409
+    assert old.put(url, json={"status":"Flagged"}).status_code == 409
+    fresh = client_for(table)
+    new = fresh.get("/api/group/table").json["rows"][0]
+    assert new["case_id"] != row["case_id"]
+    assert fresh.get(new["preview"]).data == blue.read_bytes()
+    assert fresh.get("/api/workspace").json["reviews"] == {}
+    assert row["case_id"] in fresh.get("/api/review-history.csv").text
+
+
+def test_observation_id_only_legacy_record_is_not_attributed_to_reused_id(tmp_path):
+    Image.new("RGB", (2, 2), "blue").save(tmp_path / "blue.png")
+    table = tmp_path / "scores.csv"
+    write_rows(table, [["observation_id", "subject", "image"], ["old-key", "B", "blue.png"]])
+    state = tmp_path / "state"
+    state.mkdir()
+    old_case = digest(("Review images", digest(("observation_id", "old-key"))[:24]))[:24]
+    with sqlite3.connect(state / "reviews.sqlite") as con:
+        con.execute("""CREATE TABLE reviews (dataset TEXT, id TEXT, status TEXT, reason TEXT, notes TEXT,
+                    PRIMARY KEY(dataset,id))""")
+        con.execute("INSERT INTO reviews VALUES(?,?,?,?,?)", (digest((str(table), str(tmp_path))), old_case,
+                    "Flagged", "Motion", "Earlier acquisition A"))
+    client = client_for(table)
+    row = client.get("/api/group/table").json["rows"][0]
+    assert row["case_id"] != old_case
+    assert client.get("/?case=" + old_case).status_code == 404
+    assert client.get("/api/workspace").json["reviews"] == {}
+    history, = list(csv.DictReader(io.StringIO(client.get("/api/review-history.csv").text)))
+    assert (history["case_id"], history["subject"], history["notes"]) == (old_case, "", "Earlier acquisition A")
 
 
 def test_generation_stays_distinct_when_identical_case_set_returns(tmp_path):

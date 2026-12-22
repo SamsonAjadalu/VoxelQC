@@ -15,9 +15,14 @@ def read_flags(path):
         if "subject" not in names or len(set(names)) != len(names):
             raise ValueError(f"{path.name} needs a subject column and unique column names")
         for row in rows:
-            if None in row:
+            missing = {key for key, value in row.items() if value is None}
+            # Optional trailing notes may be omitted, but an absent identity
+            # cell must never silently turn into a wildcard.
+            if None in row or missing - {"reason", "note"}:
                 raise ValueError(f"{path.name}, line {rows.line_num} has the wrong number of fields")
-            fields = {key: (row.get(key) or "").strip() for key in FIELDS}
+            fields = {key: row.get(key) or "" for key in FIELDS}
+            for key in ("reason", "note"):
+                fields[key] = fields[key].strip()
             if not fields["subject"]:
                 raise ValueError(f"{path.name}, line {rows.line_num} needs a subject")
             by_subject[fields["subject"]].append({key: value for key, value in fields.items() if value})

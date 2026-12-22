@@ -1,5 +1,5 @@
 import { bindViewResize, fitImage, holdCaseViewport, keepFocusedScanVisible, keepImageCenter, linkMosaicScroll, viewResizeHandle } from "./case-viewport.js";
-import { formatNumber } from "./chart-values.js";
+import { formatNumber, identifierText } from "./chart-values.js";
 import { fetchOk, workspaceOptions } from "./http.js";
 import { mountTimeline, mountVoxelTrace } from "./timeline.js";
 import { drawSignedScale, mountDisplayScale } from "./display-scale.js";
@@ -14,6 +14,7 @@ import {supportingFigureViewer} from "./supporting-figures.js";
 migrateBrowserStorage();
 
 const $ = (id) => document.getElementById(id);
+const own = (object, key) => object && Object.hasOwn(object, key) ? object[key] : undefined;
 const el = (tag, text, attrs = {}) => {
   const n = document.createElement(tag);
   if (text != null) n.textContent = text;
@@ -40,8 +41,32 @@ async function json(url, opts) {
 }
 const fetchForWorkspace = (url, options) => fetchOk(url, workspaceOptions(model?.workspace_key, options));
 const supportingFigures = supportingFigureViewer($("supporting-figures"),
-  (asset, signal) => fetchForWorkspace(assetUrl(asset), {signal, cache:"no-cache"}), asset => model.filenames[asset]);
-const identity = (c) => c?.label || c?.key.filter(Boolean).join(" / ") || "";
+  (asset, signal, c, role) => {
+    const headers = {"X-VoxelQC-Case":c.id, "X-VoxelQC-Supporting-Figure":role};
+    if (c.reviewContext?.revision) headers["X-VoxelQC-Review-Revision"] = c.reviewContext.revision;
+    return fetchForWorkspace(assetUrl(asset), {signal, headers, cache:"no-cache"});
+  }, asset => model.filenames[asset]);
+const caseLabels = new WeakMap();
+const visibleKey = key => key.map(identifierText).filter(Boolean).join(" / ");
+const identity = c => caseLabels.get(c)?.full || c?.label || (c?.key ? visibleKey(c.key) : "");
+function labelCases(cases) {
+  const collisions = new Map();
+  for (const c of cases) {
+    const label = visibleKey(c.key);
+    if (!collisions.has(label)) collisions.set(label, new Set());
+    collisions.get(label).add(JSON.stringify(c.key));
+  }
+  for (const c of cases) {
+    const ids = c.key.map(identifierText);
+    const [subject, session, run] = ids;
+    const duplicate = collisions.get(ids.filter(Boolean).join(" / ")).size > 1;
+    const detail = [session && (duplicate ? `Session ${session}` : session),
+      run && (duplicate ? `Run ${run}` : run)].filter(Boolean).join(" / ");
+    const suffix = c.label?.endsWith(` · Row ${c.table_row}`) ? ` · Row ${c.table_row}` : "";
+    const full = [subject, detail].filter(Boolean).join(" / ") + suffix;
+    caseLabels.set(c, {full, detail, ids});
+  }
+}
 const same = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
 const label = (t, k) =>
   t.options[k + "_name"] ||
@@ -169,7 +194,7 @@ function matchingCases() {
   if (task.scope === "direct") return task.cases;
   const q = $("query").value.toLowerCase().trim();
   return task.cases.filter(c => (!pipelineQueue || pipelineAlerts(c).length) &&
-    identity(c).toLowerCase().includes(q));
+    (identity(c).toLowerCase().includes(q) || c.key.filter(Boolean).join(" / ").toLowerCase().includes(q)));
 }
 function ordered() {
   if (queuedCases || task.scope === "direct") return matchingCases();
@@ -180,12 +205,15 @@ function ordered() {
     .sort((a, b) => compare(a, b, col));
 }
 function compare(a, b, col) {
-  const tie =
-    collator.compare(identity(a), identity(b)) ||
-    identity(a).localeCompare(identity(b));
+  // Resolve a natural-sort tie within each identifier before comparing the
+  // next component. Distinct subjects such as 001 and 1 must remain grouped.
+  const exactOrder = (x, y) => collator.compare(x, y) || x.localeCompare(y) || (x < y ? -1 : x > y ? 1 : 0);
+  const tie = exactOrder(a.key[0] || "", b.key[0] || "") ||
+    exactOrder(a.key[1] || "", b.key[1] || "") ||
+    exactOrder(a.key[2] || "", b.key[2] || "") || exactOrder(identity(a), identity(b));
   if (!col) return ascending ? tie : -tie;
-  const x = a.meta?.[col]?.trim(),
-    y = b.meta?.[col]?.trim();
+  const x = own(a.meta, col)?.trim(),
+    y = own(b.meta, col)?.trim();
   const missing = (v) => !v || /^(nan|na|n\/a|null)$/i.test(v);
   if (missing(x) || missing(y))
     return Number(missing(x)) - Number(missing(y)) || tie;
@@ -245,7 +273,7 @@ function releaseCaseViewport(restore) {
 function rememberCase(c) {
   anchor = c.key;
   anchorRow = c.table_row;
-  anchorMeta = Object.fromEntries((model.shared_columns || []).map(k => [k, c.meta[k]]));
+  anchorMeta = Object.fromEntries((model.shared_columns || []).map(k => [k, own(c.meta, k)]));
 }
 function updateCaseLink(c, rememberURL = true) {
   if (!c || task.scope === "cohort") return;
@@ -313,7 +341,7 @@ function switchTask(name, exactCase) {
   $("task").value = task.name;
   const link = $("group-link");
   const groupTask = model.tasks.find(t => t.kind === "group" && t.options.case_task === name);
-  const table = groupTask?.name || model.group_table_for_task[name];
+  const table = groupTask?.name || own(model.group_table_for_task, name);
   link.hidden = !groupReturnURL && !model.standalone_table && !model.group_tables.length;
   link.setAttribute("aria-label", groupReturnURL ? "Back to Group QC" : "Group QC");
   link.href = groupReturnURL || (table ? "/group?" + new URLSearchParams({task:table}) : "/group");
@@ -413,7 +441,7 @@ function sidebar(rows) {
     let node = list;
     if (groupBySubject && (c.key[1] || c.key[2])) {
       if (!groups.has(c.key[0])) {
-        const group = panel(c.key[0]);
+        const group = panel(caseLabels.get(c)?.ids[0] ?? identifierText(c.key[0]));
         group.dataset.subject = c.key[0];
         group.open = !collapsed.has(c.key[0]);
         list.append(group);
@@ -431,7 +459,7 @@ function sidebar(rows) {
     b.setAttribute("aria-label", identity(c));
     b.dataset.caseId = c.id;
     b.setAttribute("aria-description", caseDescription(c));
-    b.append(el("span", node === list || c.label ? identity(c) : c.key.slice(1).filter(Boolean).join(" / ")));
+    b.append(el("span", node === list || c.label ? identity(c) : caseLabels.get(c)?.detail));
     b.className = "case" + (item === c ? " active" : "");
     b.setAttribute("aria-current", item === c);
     b.prepend(
@@ -518,7 +546,8 @@ function selectors() {
     const s = el("select", null, { "aria-label": title });
     options(
       s,
-      ids.map((id) => [id, id || "Unspecified"]),
+      ids.map((id) => [id, id ? caseLabels.get(siblings.find(c => c.key[index] === id))?.ids[index] ?? identifierText(id)
+        : "Unspecified"]),
       item.key[index],
     );
     s.onchange = () => {
@@ -581,26 +610,63 @@ function updateFlagFields(c, review, previous) {
 const emptyReview = () => ({status:"Unreviewed", reason:"", notes:""});
 let reviewView;
 function reviewReady(c) {
-  return reviewView?.case === c && reviewView.context && !metricViewMismatch(c) &&
+  return reviewView?.case === c && reviewView.context && !reviewView.error && !metricViewMismatch(c) &&
     [...reviewView.panes.values()].some(isReady => isReady(reviewView.context.required_role));
 }
 function syncReviewReadiness() {
   const ready = item && reviewReady(item);
   const changed = metricViewMismatch(item);
+  const contextError = reviewView?.case === item && reviewView?.error;
   const pass = $("pass-review");
   if (pass) pass.disabled = !ready;
   const flag = $("flag-review");
-  if (flag) flag.disabled = changed;
+  if (flag) flag.disabled = changed || Boolean(contextError);
+  const reload = $("reload-review-case");
+  if (reload) reload.hidden = !contextError;
+  for (const control of $("flag-settings").querySelectorAll('[data-view-action="save"], [data-save-details]'))
+    control.disabled = changed || Boolean(contextError);
   for (const select of $("rating-settings").querySelectorAll("select")) select.disabled = !ready;
   const notice = $("review-readiness");
   if (notice) {
     notice.hidden = Boolean(ready);
-    notice.textContent = changed ? "Reload the changed scan before reviewing it." :
-      "Display the required review image to pass or score this case.";
+    notice.textContent = contextError || (changed ? "Reload the changed scan before reviewing it." :
+      "Display the required review image to pass or score this case.");
   }
 }
+function reloadReviewCase(c) {
+  if (item !== c) return;
+  geom = null;
+  void showView(new Map(), true);
+}
+function scanChanged(view, message = "The scan inputs changed. Reload this case to review the current images.") {
+  if (reviewView !== view) return;
+  view.error = message;
+  syncReviewReadiness();
+  if (task.scope !== "case") {
+    $("view-notice").replaceChildren(el("span", message), button("Reload scan", () => reloadReviewCase(view.case)));
+  }
+}
+function scanFetcher(geometry, c, view) {
+  const assetRevisions = new Map(Object.entries(c.assets).map(([role, asset]) => [asset, geometry.asset_revisions[role]]));
+  return async (url, options) => {
+    const headers = new Headers(options?.headers);
+    headers.set("X-VoxelQC-Review-Revision", geometry.review_revision);
+    if (url.startsWith("/api/assets/")) {
+      const revision = assetRevisions.get(url.split("/")[3]);
+      if (!revision) throw new Error("This image does not belong to the loaded case.");
+      headers.set("X-VoxelQC-Source-Revision", revision);
+      headers.set("X-VoxelQC-Case", c.id);
+    }
+    try {
+      return await fetchForWorkspace(url, {...options, headers, cache:"no-cache"});
+    } catch (error) {
+      if (error.status === 409 && !options?.signal?.aborted) scanChanged(view, error.message);
+      throw error;
+    }
+  };
+}
 function beginReviewView(c, signal, geometryLoaded) {
-  const context = geometryLoaded ? c?.reviewContext : undefined;
+  const context = geometryLoaded && reviewView && reviewView.case === c && !reviewView.error ? reviewView.context : undefined;
   const view = {case:c, panes:new Map(), context};
   reviewView = view;
   syncReviewReadiness();
@@ -609,6 +675,7 @@ function beginReviewView(c, signal, geometryLoaded) {
     c.reviewContextPending = Promise.resolve(context);
     return view;
   }
+  const reviewAtRequest = model.reviews[c.id];
   c.reviewContextPending = json("/api/review/" + c.id + "/context", {signal}).then(context => {
     if (reviewView !== view || signal.aborted) return;
     const current = c.reviewContext;
@@ -617,10 +684,22 @@ function beginReviewView(c, signal, geometryLoaded) {
     if (!current || current.revision !== context.revision) {
       $("flag-settings").replaceChildren();
       updateSavedReview(c, context.record || emptyReview());
+    } else if (!reviewIntents.has(c.id) && model.reviews[c.id] === reviewAtRequest) {
+      const saved = context.record || emptyReview();
+      if (JSON.stringify(reviewAtRequest ?? emptyReview()) !== JSON.stringify(saved)) {
+        if (!flagDraft(c)) updateFlagFields(c, saved);
+        updateSavedReview(c, saved);
+      }
     }
     syncReviewReadiness();
     return context;
-  }).catch(() => undefined);
+  }).catch(() => {
+    if (reviewView === view && !signal.aborted) {
+      view.error = "Could not check the review inputs. Reload this case.";
+      syncReviewReadiness();
+    }
+    return undefined;
+  });
   return view;
 }
 function flagDraftKey(c) {
@@ -708,8 +787,9 @@ async function persist(c, record, taskName, expected, contextPromise) {
   if (reviewIntents.get(c.id) !== record) return;
   expected ??= model.reviews[c.id] || emptyReview();
   const deadline = AbortSignal.timeout(20000);
+  let context;
   try {
-    const context = await contextPromise;
+    context = await contextPromise;
     if (!context) throw new Error("Reopen the case to check the current review inputs.");
     const queue = reviewQueue?.has(c.id) && caseAddress.has("queue_revision") ? {
       queue_revision:caseAddress.get("queue_revision"), queue_task:caseAddress.get("queue_task"),
@@ -733,39 +813,94 @@ async function persist(c, record, taskName, expected, contextPromise) {
     }
     const error = $(errorId) || el("div", null, {id:errorId, class:"toolbar"});
     const message = deadline.aborted ? "The server did not confirm the review in time." : e.message;
+    const missingContext = !context;
     const staleFigure = e.status === 422 && e.message === "The displayed supporting figure changed or is unavailable";
-    error.toggleAttribute("data-stale-figure", staleFigure);
+    const staleTimeline = e.status === 422 && e.message === "The displayed timeline changed or is unavailable";
+    const staleEvidence = staleFigure || staleTimeline;
+    const staleInputs = e.status === 409 && /review inputs changed/i.test(e.message);
+    if (staleInputs && item === c && task.name === taskName) scanChanged(reviewView, e.message);
+    let timelineReloaded = false;
     const feedback = el("span", `Could not save ${record.status ?? "ratings"} for ${identity(c)} (${taskName}). ${message}`);
-    const guidance = el("span", staleFigure ? "Reopen or close the supporting figure, then save the current view." : "",
+    const guidance = el("span", staleInputs ? "The attempted review was not saved. Reopen the case and review the current scan." :
+      staleTimeline ? "Reload the timeline, inspect it, then save the current view." :
+      staleFigure ? "Reopen or close the supporting figure, then save the current view." :
+      missingContext ? "Reload the case, review the scan, then retry saving." : "",
       {role:"status"});
-    guidance.hidden = !staleFigure;
-    error.replaceChildren(
-      feedback, guidance,
-      button(staleFigure ? "Save current view" : "Retry save", () => {
-        if (reviewIntents.get(c.id) !== record) return;
-        if (!staleFigure) {
-          save(c, record, taskName, expected, contextPromise);
-          return;
-        }
+    guidance.hidden = !staleEvidence && !missingContext && !staleInputs;
+    const retry = button(staleInputs ? "Review current scan" : staleEvidence ? "Save current view" : "Retry save", () => {
+      if (reviewIntents.get(c.id) !== record) return;
+      if (staleInputs) {
         if (item !== c || task.name !== taskName) {
-          guidance.textContent = "Return to this case to review and save its current view.";
+          guidance.textContent = "Return to this case to review the current scan.";
           return;
         }
-        const figure = supportingFigures.capture();
-        const previous = record.evidence.supporting_figure;
-        if ($("supporting-figures").querySelector("details[open]") &&
-            (!figure || (figure.id === previous.id && figure.revision === previous.revision))) {
-          guidance.textContent = "Reopen the supporting figure to load its current version, or close it.";
+        clearReviewIntent(c);
+        removeReviewError(c);
+        reloadReviewCase(c);
+        return;
+      }
+      if (missingContext) {
+        if (item !== c || task.name !== taskName) {
+          guidance.textContent = "Return to this case to review its current scan.";
           return;
         }
-        for (const stop of stopFramePlayback) stop();
-        const evidence = captureEvidence();
-        if (!evidence) {
-          guidance.textContent = "Wait for the scan to finish loading before saving the current view.";
+        if (!reviewView?.context || reviewView.error) {
+          reloadReviewCase(c);
           return;
         }
-        save(c, {...record, evidence}, taskName, expected);
-      }),
+        const sources = record.evidence?.sources;
+        if (sources && !geom) {
+          guidance.textContent = "Wait for the scan to finish loading before retrying.";
+          return;
+        }
+        if (sources && Object.entries(sources).some(([role, revision]) =>
+          evidenceRevision(geom, role, record.evidence.mode) !== revision)) {
+          guidance.textContent = "The original displayed inputs changed. Dismiss this attempt and review the current scan.";
+          return;
+        }
+        save(c, record, taskName, expected, c.reviewContextPending);
+        return;
+      }
+      if (!staleEvidence) {
+        save(c, record, taskName, expected, contextPromise);
+        return;
+      }
+      if (item !== c || task.name !== taskName) {
+        guidance.textContent = "Return to this case to review and save its current view.";
+        return;
+      }
+      const figure = supportingFigures.capture();
+      const previous = record.evidence.supporting_figure;
+      if (staleFigure && $("supporting-figures").querySelector("details[open]") &&
+          (!figure || (figure.id === previous.id && figure.revision === previous.revision))) {
+        guidance.textContent = "Reopen the supporting figure to load its current version, or close it.";
+        return;
+      }
+      if (staleTimeline) {
+        const timelines = volumes.flatMap(volume => [...(volume.timelines ?? new Map()).entries()]);
+        const involved = timelines.filter(([role]) => Object.hasOwn(record.evidence.timeline_revisions, role));
+        if (!timelineReloaded && involved.some(([role, timeline]) => timeline.revision() === record.evidence.timeline_revisions[role])) {
+          timelineReloaded = true;
+          for (const [, timeline] of involved) timeline.reload();
+          guidance.textContent = "Inspect the reloaded timeline, then save the current view.";
+          return;
+        }
+        if (involved.some(([, timeline]) => timeline.node.open && (timeline.loading() || !timeline.revision()))) {
+          guidance.textContent = "Wait for the timeline, or close an unavailable timeline before saving.";
+          return;
+        }
+      }
+      for (const stop of stopFramePlayback) stop();
+      const evidence = captureEvidence();
+      if (!evidence) {
+        guidance.textContent = "Wait for the scan to finish loading before saving the current view.";
+        return;
+      }
+      save(c, {...record, evidence}, taskName, expected);
+    });
+    retry.dataset.reviewRetry = "";
+    error.replaceChildren(
+      feedback, guidance, retry,
       button("Dismiss", () => {
         clearReviewIntent(c);
         removeReviewError(c);
@@ -835,7 +970,8 @@ function toggleReviewStatus(c, selected) {
   const next = active === selected ? "Unreviewed" : selected;
   if (next === "Flagged") for (const stop of stopFramePlayback) stop();
   if (failed && intended.status === next) {
-    if (failed.hasAttribute("data-stale-figure")) failed.querySelector("button")?.click();
+    const retry = failed.querySelector("[data-review-retry]");
+    if (retry) retry.click();
     else save(c, intended);
   }
   else {
@@ -953,10 +1089,25 @@ async function openEvidence(c, evidence, output) {
     const fresh = await json("/api/geometry/" + c.id + (evidence.timeline_revisions ? "?timeline_revisions=1" : ""),
       {signal:request.view?.signal});
     if (!isCurrent()) return;
+    const context = await json("/api/review/" + c.id + "/context", {signal:request.view?.signal});
+    if (!isCurrent()) return;
+    const changedSources = Object.entries(evidence.sources).some(([role, revision]) =>
+      evidenceRevision(fresh, role, evidence.mode) !== revision);
+    if (context.revision !== c.reviewContext?.revision || context.revision !== fresh.review_revision) {
+      reviewView.error = "The review inputs changed. Reload this case to review the current images.";
+      syncReviewReadiness();
+      if (changedSources) throw new Error("An image used by this saved view has changed or is unavailable.");
+      throw new Error("This saved view belongs to an earlier version of the review inputs.");
+    }
+    if (!reviewIntents.has(c.id) && JSON.stringify(context.record?.evidence) !== JSON.stringify(evidence)) {
+      reviewView.error = "The saved review changed. Reload this case to see its current review.";
+      syncReviewReadiness();
+      throw new Error("This saved view has changed in another session.");
+    }
     const traces = Object.entries(evidence.timeline_revisions ?? {}).filter(([role, revision]) =>
       fresh.timeline_revisions?.[role] !== revision).map(([role]) => layerLabel(role));
     const opened = "Saved view opened." + (traces.length ? ` Timeline changed or is unavailable · ${traces.join(", ")}.` : "");
-    if (Object.entries(evidence.sources).some(([role, revision]) => evidenceRevision(fresh, role, evidence.mode) !== revision))
+    if (changedSources)
       throw new Error("An image used by this saved view has changed or is unavailable.");
     if (usesNamedLayers()) {
       if (!evidence.layers) throw new Error("This saved view uses a previous image configuration.");
@@ -1089,13 +1240,16 @@ function review() {
   pass.setAttribute("aria-describedby", "review-readiness");
   const flag = button("Flag", () => toggleReviewStatus(c, "Flagged"), s === "Flagged");
   flag.id = "flag-review";
+  const reload = button("Reload case", () => reloadReviewCase(c));
+  reload.id = "reload-review-case";
+  reload.hidden = true;
   bar.append(
     el("strong", s),
     pass,
     flag,
   );
   bar.append(el("small", "Display the required review image to pass or score this case.",
-    {id:"review-readiness", class:"muted"}));
+    {id:"review-readiness", class:"muted"}), reload);
   if (c.reviewContext?.previous) {
     const archived = el("a", "Previous reviews", {
       href:"/api/review-history.csv?" + new URLSearchParams({workspace_key:model.workspace_key}),
@@ -1133,6 +1287,7 @@ function review() {
   }
   if (keepDetails) {
     flagEvidenceControls(c, record, flags.querySelector(".flag-evidence"));
+    syncReviewReadiness();
     return;
   }
   if (!c.reviewContext) return;
@@ -1170,6 +1325,7 @@ function review() {
     if (notes.reportValidity()) save(c, {status:"Flagged", notes:notes.value, reason:reason.value}, task.name,
       flagDraft(c)?.expected);
   });
+  saveDetails.dataset.saveDetails = "";
   const evidenceControls = el("div", null, {class:"flag-evidence"});
   flagEvidenceControls(c, record, evidenceControls);
   const details = panel(
@@ -1195,6 +1351,7 @@ function review() {
   };
   flags.dataset.case = c.id;
   flags.append(details);
+  syncReviewReadiness();
 }
 function disclosureOpen(node, initial = false) {
   if (node.firstElementChild) node.dataset.open = node.firstElementChild.open;
@@ -1210,11 +1367,11 @@ function metricViewMismatch(c) {
   if (!metric) return false;
   if (c.reviewContext && metric.review_revision && metric.review_revision !== c.reviewContext.revision) return true;
   return Object.entries(metric.source_revisions ?? {}).some(([role, revision]) =>
-    geom.headers[role] && geom.headers[role].source_revision !== revision);
+    own(geom.headers, role) && geom.headers[role].source_revision !== revision);
 }
 function caseMetricValue(c, column) {
   if (task.generated_metric_columns?.includes(column) && metricViewMismatch(c)) return "";
-  return c.meta[column];
+  return own(c.meta, column);
 }
 function showCaseMetricStatus() {
   metadata();
@@ -1235,7 +1392,7 @@ function applyGeneratedMetrics(t, fresh) {
   for (const c of t.cases) {
     for (const column of columns) delete c.meta[column];
     const source = values.get(c.id);
-    if (source) for (const column of columns) c.meta[column] = source[column];
+    if (source) for (const column of columns) c.meta[column] = own(source, column);
   }
   t.generated_metric_revision = fresh?.generated_metric_revision;
   if (!fresh) return;
@@ -1291,7 +1448,7 @@ function metadata() {
   const changed = metricViewMismatch(item);
   const fields = visibleCaseFields(task).filter(key => (!changed && item.generatedMetricStatus?.state === "ready") ||
     !task.generated_metric_columns?.includes(key));
-  const generated = model.generated_metric_tables?.[task.name];
+  const generated = own(model.generated_metric_tables, task.name);
   const generatedLink = generated && el("a", "Generated QC metrics", {href:"/group?" + new URLSearchParams({
     task:generated, workspace_case:item.id, workspace_key:model.workspace_key
   })});
@@ -1337,7 +1494,7 @@ function metadata() {
     const visible = fields.filter((k) => selected.has(k));
     table.replaceChildren(...visible.map((k) => {
       const row = el("div");
-      row.append(el("dt", k), el("dd", item.meta[k] || "—"));
+      row.append(el("dt", k), el("dd", own(item.meta, k) || "—"));
       return row;
     }));
     chooser.querySelector("summary").textContent = "Choose columns · " + visible.length + " of " + fields.length;
@@ -1361,7 +1518,7 @@ function metadata() {
   node.append(d);
 }
 function showImageHeader(role, trigger) {
-  const header = geom?.headers[role];
+  const header = own(geom?.headers, role);
   if (!header) return;
   const dialog = el("dialog", null, {class:"image-header", "aria-labelledby":"image-header-title"});
   const title = el("h2", "Image header", {id:"image-header-title"});
@@ -1406,7 +1563,7 @@ function assetInfo() {
   for (const [role, id] of Object.entries(item.assets)) {
     const row = el("div");
     row.append(el("dt", layerLabel(role)), el("dd", model.filenames[id]));
-    const header = geom?.headers[role];
+    const header = own(geom?.headers, role);
     if (header) {
       const facts = el("dd", header.shape.join(" × ") + " voxels · " + header.axes +
         (header.frames > 1 ? " · " + header.frames + " frames" : ""));
@@ -1444,7 +1601,7 @@ function togglePipelineQueue() {
   applyFilter();
 }
 function showTaskSource() {
-  const coverage = model.review_coverage?.[task.name];
+  const coverage = own(model.review_coverage, task.name);
   const type = task.kind === "mri" ? "MRI" : "Figure";
   const purpose = task.scope === "case" ? type + " case review" : type + " inspection";
   $("source-task").textContent = `${task.name} · ${purpose}`;
@@ -1693,7 +1850,7 @@ function unavailableImageReason(id) {
   return Object.hasOwn(geom.errors, id) ? "Image unreadable" : "Image missing";
 }
 function separateImageReason(id) {
-  return geom.stack_errors[namedView.base]?.[id] ?? "Incompatible coordinates";
+  return own(own(geom.stack_errors, namedView.base), id) ?? "Incompatible coordinates";
 }
 function showNamedLayerDisplays(signal, changeDisplay) {
   const target = $("displays");
@@ -2371,8 +2528,8 @@ function mosaicUrl(role, draft = changes, useMask = maskOn, columns = mosaicColu
   if (!allowPrepared) params.set("prepared", "0");
   return "/api/mosaic/" + item.id + "/" + role + ".png?" + params;
 }
-async function fetchImage(url, signal) {
-  const response = await fetchForWorkspace(url, {signal});
+async function fetchImage(url, signal, fetchData = scanFetcher(geom, item, reviewView)) {
+  const response = await fetchData(url, {signal});
   const stackStatus = JSON.parse(response.headers.get("X-VoxelQC-Stack-Status") ?? "{}");
   return {blob:await response.blob(), preparedMosaic:response.headers.get("X-VoxelQC-Cache") === "prepared", stackStatus};
 }
@@ -2412,8 +2569,8 @@ function refreshMosaicLayout() {
       viewer.querySelector(".comparison-resizer")?.focus({preventScroll:true});
   });
 }
-async function loadImage(target, url, title, signal, prepared, fitWidth) {
-  const {blob, preparedMosaic, stackStatus} = prepared ?? await fetchImage(url, signal);
+async function loadImage(target, url, title, signal, prepared, fitWidth, fetchData) {
+  const {blob, preparedMosaic, stackStatus} = prepared ?? await fetchImage(url, signal, fetchData);
   signal.throwIfAborted();
   const objectURL = URL.createObjectURL(blob);
   signal.addEventListener("abort", () => URL.revokeObjectURL(objectURL), {
@@ -2662,7 +2819,7 @@ function mountVoxelPanel(viewer, signal) {
     },
   };
 }
-function frameControls(layer, view, index, signal, showLayerName, timelineParent, voxelPanel) {
+function frameControls(layer, view, index, signal, showLayerName, timelineParent, voxelPanel, fetchData) {
   const repeatsTitle = displayedLayers().some(role => role !== layer.role && layerLabel(role) === layer.title);
   if (repeatsTitle) {
     const qualifier = usesNamedLayers() ? layer.role : layer.role === "underlay" ? "Underlay" : "Overlay";
@@ -2686,18 +2843,18 @@ function frameControls(layer, view, index, signal, showLayerName, timelineParent
     if (playing) requestFrame(shown + 1 === layer.frames ? 0 : shown + 1);
     else select(shown);
   });
-  const timeline = task.timelines?.[layer.role] && mountTimeline(
+  const timeline = own(task.timelines, layer.role) && mountTimeline(
     "/api/timeline/" + item.id + "/" + layer.role, layer.title, shown, () => target, frame => {
       activate();
       select(frame);
-    }, signal, fetchForWorkspace,
+    }, signal, fetchData,
   );
   const volumePrefix = usesNamedLayers() ? "/image/" : "/";
   const voxel = mountVoxelTrace(`/api/volume/${item.id}${volumePrefix}${layer.source}/voxel/`, layer.title,
     layer.frames, shown, () => target, frame => {
       activate();
       select(frame);
-    }, () => view.voxel(index), signal, fetchForWorkspace);
+    }, () => view.voxel(index), signal, fetchData);
   voxelPanel.add(layer.role, voxel, signal);
   view.onChange(voxel.sample);
   if (timeline) {
@@ -2902,15 +3059,23 @@ async function showView(prepared = new Map(), retryPosition = false, preserveSet
     if (task.scope === "case" && !reviewing.context) {
       await item.reviewContextPending;
       signal.throwIfAborted();
-      if (priorRevision && reviewing.context?.revision !== priorRevision) geom = null;
+      if (priorRevision && reviewing.context?.revision !== priorRevision) {
+        geom = null;
+        prepared.clear();
+      }
     }
-    if (task.kind === "mri" && !geom) {
+    if (!geom) {
       const next = await json("/api/geometry/" + item.id, { signal });
       signal.throwIfAborted();
       geom = next;
       assetInfo();
       if (task.generated_metric_columns?.length) showCaseMetricStatus();
     }
+    if (reviewing.context && reviewing.context.revision !== geom.review_revision) {
+      scanChanged(reviewing);
+      throw new Error(reviewing.error);
+    }
+    const fetchData = scanFetcher(geom, item, reviewing);
     const named = usesNamedLayers();
     if (named) namedView = resolveNamedLayers(task.images, geom, layerChoices());
     if (named) display = namedDisplay();
@@ -3117,6 +3282,7 @@ async function showView(prepared = new Map(), retryPosition = false, preserveSet
           signal,
           prepared.get(r),
           Boolean(columns),
+          fetchData,
         );
         frame.toggleAttribute("data-prepared-mosaic", replayPrepared || preparedMosaic);
         mosaicStatuses.set(r, stackStatus);
@@ -3163,7 +3329,7 @@ async function showView(prepared = new Map(), retryPosition = false, preserveSet
           settings:Object.hasOwn(layerSettings, layer.role) ? layerSettings[layer.role] : {},
         })) : layers;
         const v = await mountVolume(canvas, position, renderLayers, settings, signal, title, setZoom,
-          volumeFrameWindows, fetchForWorkspace);
+          volumeFrameWindows, fetchData);
         signal.throwIfAborted();
         const separateMask = r !== "combined" || item.assets.mask !== item.assets.overlay;
         const outlineMask = r !== "overlay" && separateMask && geom.mask && item.assets.mask
@@ -3189,7 +3355,7 @@ async function showView(prepared = new Map(), retryPosition = false, preserveSet
         });
         layers.forEach((layer, index) => {
           if (layer.frameUrl)
-            frame.insertBefore(frameControls(layer, v, index, signal, layers.length > 1, frame, voxelPanel), canvas);
+            frame.insertBefore(frameControls(layer, v, index, signal, layers.length > 1, frame, voxelPanel, fetchData), canvas);
         });
         if (layers.length === 1) {
           const activate = () => selectLayer(layers[0].role);
@@ -3249,7 +3415,8 @@ async function showView(prepared = new Map(), retryPosition = false, preserveSet
         const failure = loadError("Cannot display " + title + ". " + error.message, "Retry " + title, () => {
           frame.tabIndex = -1;
           frame.focus({preventScroll:true});
-          void loadPane(index, true);
+          if (reviewing.error) reloadReviewCase(reviewing.case);
+          else void loadPane(index, true);
         });
         if (interactive) failure.append(button("Switch to Mosaic", () => changeMode("mosaic")));
         const restoreFocus = frame.contains(document.activeElement);
@@ -3282,8 +3449,10 @@ async function showView(prepared = new Map(), retryPosition = false, preserveSet
         const index = shownRoles.indexOf(role);
         if (index < 0) return false;
         const active = volume?.comparison?.visibleLayer();
-        return volume ? ((!active || active === role) && volume.hasFiniteVoxels(index))
-          : mosaicStatuses.get(r)?.[role] !== "no-finite";
+        if (volume) return (!active || active === role) && volume.hasFiniteVoxels(index) && volume.layerEnabled(index);
+        const opacity = named ? own(layerSettings, role)?.opacity : undefined;
+        const defaultOpacity = r === "combined" && index > 0 ? changes.overlay_alpha ?? task.settings.overlay_alpha ?? .5 : 1;
+        return Number(opacity ?? defaultOpacity) > 0 && mosaicStatuses.get(r)?.[role] !== "no-finite";
       }
       reviewing.panes.set(r, isReviewRoleReady);
       if (volume && reviewing.context) {
@@ -3368,6 +3537,7 @@ async function showView(prepared = new Map(), retryPosition = false, preserveSet
     return !signal.aborted && loaded.size === selected.length;
   } catch (e) {
     if (signal.aborted) return;
+    if (e.status === 409) scanChanged(reviewing, e.message);
     const viewer = $("viewer");
     const error = "Cannot display this view. " + e.message;
     if (task.kind === "mri" && !geom) {
@@ -3376,7 +3546,7 @@ async function showView(prepared = new Map(), retryPosition = false, preserveSet
     }
     const failure = loadError(error, "Retry view", () => {
       viewer.focus({preventScroll:true});
-      if (task.kind === "mri") geom = null;
+      geom = null;
       void showView(new Map(), true);
     });
     viewer.replaceChildren(failure);
@@ -3395,10 +3565,13 @@ async function start() {
   $("config-name").textContent = model.config_file.split(/[\\/]/).pop();
   $("config-file").textContent = model.config_file;
   $("dataset-root").textContent = model.dataset_root;
-  for (const t of model.tasks)
+  for (const t of model.tasks) {
+    for (const c of t.cases) c.meta = Object.assign(Object.create(null), c.meta);
+    labelCases(t.cases);
     caseFields.set(t.name, [
       ...new Set(t.cases.flatMap((c) => Object.keys(c.meta))),
     ]);
+  }
   if (model.warnings.length) {
     $("warnings").hidden = false;
     $("warnings")

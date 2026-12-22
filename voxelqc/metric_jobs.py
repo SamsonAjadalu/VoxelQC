@@ -42,7 +42,14 @@ def read_json(path):
 
 @lru_cache(maxsize=2)
 def _read_metric_table(file_version):
-    return read_json(Path(file_version[0]))
+    path = Path(file_version[0])
+    data = read_json(path)
+    if not isinstance(data, dict):
+        return None
+    checksum = data.pop("checksum", None)
+    if checksum != digest(data) or version(path) != file_version:
+        return None
+    return data
 
 
 def read_metric_table(path):
@@ -57,7 +64,7 @@ def write_json(path, data):
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as output:
-            json.dump(data, output, ensure_ascii=False, allow_nan=False)
+            json.dump({**data, "checksum":digest(data)}, output, ensure_ascii=False, allow_nan=False)
         os.replace(tmp, path)
     finally:
         Path(tmp).unlink(missing_ok=True)
@@ -119,6 +126,9 @@ class MetricPlan:
         return (isinstance(row, dict) and row.get("case_id") == item["id"] and
                 isinstance(row.get("values"), dict) and set(row["values"]) == set(self.fields) and
                 all(isinstance(value, str) for value in row["values"].values()) and
+                [row["values"][column] for column in IDS] == list(item["key"]) and
+                all(row["values"][alias] == item["meta"].get(column, "")
+                    for column, alias in self.metadata_columns.items()) and
                 isinstance(row.get("source_revision"), str))
 
 
@@ -177,11 +187,11 @@ class MetricJobs:
         stored = read_metric_table(plan.path)
         if plan.matches_table(stored):
             try:
-                _, revision = self.snapshot(name)
+                inputs, revision = self.snapshot(name)
                 rows = stored.get("rows")
                 if (stored["revision"] == revision and len(rows) == total and
-                        all(plan.valid_row(row, item)
-                            for row, item in zip(rows, plan.task["cases"], strict=True)) and
+                        all(plan.valid_row(row, item) and row["source_revision"] == digest(source["sources"])
+                            for row, item, source in zip(rows, plan.task["cases"], inputs, strict=True)) and
                         isinstance(stored.get("unavailable"), int)):
                     with self.lock:
                         self.invalidated.pop(name, None)

@@ -5,6 +5,34 @@ const groupURL = "/group?task=Group+QC";
 const button = (page, name) => page.getByRole("button", {name, exact: true});
 const empty = {status: "Unreviewed", reason: "", notes: "", evidence: null};
 
+test("exact identifier filters distinguish whitespace and inspection-only rows cannot launch reviews", async ({page, request}) => {
+  const payload = await (await request.get("/api/group/table?task=Group+QC")).json();
+  const column = "Exact identifier";
+  payload.fields.push({name:column, kind:"identifier"});
+  for (const [index, row] of payload.rows.entries()) row.values[column] = index === 0 ? "Study X" : index === 1 ? "Study X " : String(index);
+  payload.rows[1].reviewable = false;
+  await page.route("**/api/group/table?*", route => route.fulfill({json:payload}));
+  await page.goto(groupURL);
+  await page.getByLabel("Group by").selectOption(column);
+  await expect(page.locator("#legend")).toContainText("Study X (1)");
+  await expect(page.locator("#legend")).toContainText('"Study X " (1)');
+  await page.getByText("Build a review queue", {exact:true}).click();
+  await page.getByRole("combobox", {name:"Column", exact:true}).selectOption(column);
+  await page.locator("#queue-value").fill("Study X ");
+  await button(page, "Apply filter").click();
+  await expect(page.locator("#queue-summary")).toContainText("1 matching rows · 0 reviewable cases");
+  await expect(button(page, "Start review queue")).toBeDisabled();
+  const download = page.waitForEvent("download");
+  await button(page, "Export queue CSV").click();
+  const csv = await readFile(await (await download).path(), "utf8");
+  expect(csv).toContain('"Inspection only"');
+  expect(csv).toContain('"Study X "');
+  await page.locator("#queue-value").fill("Study X");
+  await button(page, "Apply filter").click();
+  await expect(page.locator("#queue-summary")).toContainText("1 matching rows · 1 reviewable cases");
+  await expect(button(page, "Start review queue")).toBeEnabled();
+});
+
 test("a numeric queue limits navigation and exports the selected reviews", async ({page, request}) => {
   await page.setViewportSize({width: 390, height: 760});
   const {rows} = await (await request.get("/api/group/table?task=Group+QC")).json();

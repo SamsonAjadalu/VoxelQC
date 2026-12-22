@@ -70,6 +70,7 @@ tasks:
     ("subject,reason,reason\n001,Motion,Other\n", "unique column names"),
     ("subject,reason\n,Motion\n", "line 2 needs a subject"),
     ("subject,reason\n001,Motion,Other\n", "wrong number of fields"),
+    ("subject,session,run,reason\n001,V1\n", "wrong number of fields"),
 ])
 def test_invalid_flags_report_a_helpful_error(tmp_path, contents, error):
     flags = tmp_path / "bad_flags.csv"

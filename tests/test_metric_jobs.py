@@ -1,5 +1,7 @@
 import csv
 import io
+import json
+import shutil
 import time
 from threading import Event
 
@@ -164,6 +166,59 @@ def test_cancel_does_not_publish_partial_table(metric_workspace, monkeypatch):
     assert client.get("/api/metrics/export.csv", query_string={"task":name}).status_code == 409
     client.post("/api/metrics/job", json={"task":name, "action":"start"})
     assert wait_for_table(client, url).status_code == 200
+
+
+def test_cached_measurements_and_table_cannot_be_relabelled(metric_workspace):
+    config, state, cache = metric_workspace
+    app = create_app(config, None, state, cache)
+    client = app.test_client()
+    jobs = app.extensions["metric_jobs"]
+    name, = jobs.plans
+    url = "/api/group/table?task=" + name
+    client.post("/api/metrics/job", json={"task":name, "action":"start"})
+    table = wait_for_table(client, url).json
+    first = next(row for row in table["rows"] if row["values"]["subject"] == "001" and row["values"]["run"] == "01")
+    assert first["values"]["Intensity / mean"] == "3.5"
+    plan = jobs.plans[name]
+    stored = json.loads(plan.path.read_text())
+    stored["rows"][0]["values"]["Intensity / mean"] = "999"
+    plan.path.write_text(json.dumps(stored))
+    assert client.get(url).status_code == 202
+    assert client.get("/api/metrics/export.csv", query_string={"task":name}).status_code == 409
+
+    values = {}
+    for path in jobs.cache.root.glob("*.json"):
+        result = json.loads(path.read_text())["values"]
+        if "mean" in result:
+            values[result["mean"]] = path
+    for suffix in ("", ".sha256"):
+        shutil.copyfile(str(values[7.0]) + suffix, str(values[3.5]) + suffix)
+    client.post("/api/metrics/job", json={"task":name, "action":"start"})
+    restored = wait_for_table(client, url).json
+    assert next(row for row in restored["rows"] if row["case_id"] == first["case_id"])["values"]["Intensity / mean"] == "3.5"
+
+
+def test_generated_metrics_for_a_fixed_image_link_to_inspection_only(tmp_path):
+    save(tmp_path / "contrast.nii", np.arange(8).reshape((2, 2, 2)))
+    config = tmp_path / "workspace.yaml"
+    config.write_text('''tasks:
+  Analysis:
+    images:
+      raw: {name: Contrast, path: contrast.nii}
+    metrics:
+      Intensity: {type: image, image: raw}
+''')
+    client = create_app(config, None, tmp_path / "state", tmp_path / "cache").test_client()
+    workspace = client.get("/api/workspace").json
+    task, = workspace["tasks"]
+    assert task["scope"] == "direct"
+    name = workspace["generated_metric_tables"]["Analysis"]
+    client.post("/api/metrics/job", json={"task":name, "action":"start"})
+    row, = wait_for_table(client, "/api/group/table?task=" + name).json["rows"]
+    assert row["case_id"] == task["cases"][0]["id"]
+    assert row["reviewable"] is False
+    assert row["values"]["Intensity / mean"] == "3.5"
+    assert client.get("/", query_string={"case":row["case_id"]}).status_code == 200
 
 
 def test_csv_downloads_escape_formula_like_text_without_changing_source_values(metric_workspace):

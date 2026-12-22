@@ -3,6 +3,7 @@ import os
 import sys
 import nibabel as nib
 import numpy as np
+from PIL import Image
 from functools import partial as bind
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -19,6 +20,17 @@ with TemporaryDirectory(prefix="voxelqc-browser-") as d:
     (root / "dataset/qc/participants.csv").write_text(
         "id,site,expert_rating,mask_score\n001,East,Pass,0.9\n002,West,Artifact,0.6\n010,East,Pass,0.8\n"
     )
+    participants = root / "dataset" / "participant-figures"
+    participants.mkdir()
+    for subject in ("001", "010"):
+        source = root / "dataset" / subject / "visit-A/func/01/carpet.png"
+        (participants / f"{subject}.png").write_bytes(source.read_bytes())
+    for run, names in (("01", ("carpet", "movement", "summary")), ("02", ("movement", "summary"))):
+        folder = root / "dataset" / "figure-collection" / "001" / "visit-A" / run
+        folder.mkdir(parents=True)
+        for index, name in enumerate(names):
+            values = np.tile((np.arange(192) * (index + 3) % 256).astype(np.uint8), (92, 1))
+            Image.fromarray(values).save(folder / f"{name}.png")
     signed = root/"dataset/001/visit-A/signed.nii"
     original = nib.load(signed)
     values = np.asarray(original.dataobj).copy()
@@ -53,6 +65,26 @@ with TemporaryDirectory(prefix="voxelqc-browser-") as d:
         image.header.set_xyzt_units("mm")
         image.set_sform(np.eye(4), 1)
         nib.save(image, padding / name)
+    precision = root / "dataset" / "precision"
+    precision.mkdir()
+    x, y, z = np.indices((8, 8, 8))
+    stored = np.where(x < 2, 1 + x + y + z, 1e9 + 1 + (x + y + z) % 16)
+    for subject, values, intercept in (("001", stored, -1e9), ("002", stored - 1e9, 0)):
+        image = nib.Nifti2Image(values, np.eye(4))
+        image.header.set_xyzt_units("mm")
+        image.set_sform(np.eye(4), 1)
+        image.header.set_slope_inter(1, intercept)
+        nib.save(image, precision / f"{subject}.nii")
+    automatic = root / "dataset" / "automatic-precision"
+    automatic.mkdir()
+    native = np.where(x < 4, 0, 20 + 2 * (x + y + z))
+    for subject, values, intercept in (("001", (native + 100).astype(np.int16), -100),
+                                       ("002", native.astype(np.int16), 0), ("003", native.astype(np.float64), 0)):
+        image = nib.Nifti2Image(values, np.eye(4))
+        image.header.set_xyzt_units("mm")
+        image.set_sform(np.eye(4), 1)
+        image.header.set_slope_inter(1, intercept)
+        nib.save(image, automatic / f"{subject}.nii")
     series = root / "dataset" / "series"
     series.mkdir()
     for participant in ("001", "002"):
@@ -271,6 +303,19 @@ with TemporaryDirectory(prefix="voxelqc-browser-") as d:
                    '    metrics:\n'
                    '      Raw: {type: image, image: raw}\n'
                    '      Temporal: {type: temporal, image: raw}\n'
+                   '  Scaled intensity:\n'
+                   '    images: {scan: {name: T1, path: "precision/{subject}.nii"}}\n'
+                   '    default_mode: interactive\n    underlay_vmin: 0\n    underlay_vmax: 16\n'
+                   '  Automatic intensity:\n'
+                   '    images: {scan: {name: T1, path: "automatic-precision/{subject}.nii"}}\n'
+                   '    default_mode: interactive\n'
+                   '  Participants:\n'
+                   '    figures: [{name: Participant, path: "participant-figures/{subject}.png"}]\n'
+                   '  Figure collection:\n'
+                   '    figures:\n'
+                   '      - {name: Carpet plot, path: "figure-collection/{subject}/{session}/{run}/carpet.png"}\n'
+                   '      - {name: Movement, path: "figure-collection/{subject}/{session}/{run}/movement.png"}\n'
+                   '      - {name: Summary, path: "figure-collection/{subject}/{session}/{run}/summary.png"}\n'
                    'group_qc:\n'
                    '  Anatomy measurements:\n    case_task: Anatomy\n')
     workspace_config.yaml_sections = bind(legacy_fixture_sections,

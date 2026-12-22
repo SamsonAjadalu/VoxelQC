@@ -54,6 +54,28 @@ test("supporting figures follow the scan in both modes and reopen with saved fla
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 });
 
+test("a supporting figure link cannot borrow a different case's image", async ({page, request}) => {
+  const model = await (await request.get("/api/workspace")).json();
+  const [first, second] = model.tasks.find(task => task.name === "MRI with supporting figures").cases;
+  await page.route("**/api/workspace", async route => {
+    const response = await route.fetch();
+    const workspace = await response.json();
+    const task = workspace.tasks.find(entry => entry.name === "MRI with supporting figures");
+    task.cases[0].figures.figure_1 = second.figures.figure_1;
+    await route.fulfill({response, json:workspace});
+  }, {times:1});
+  await page.goto("/?case=" + first.id);
+  const panel = page.locator("#supporting-figures details");
+  await panel.locator("summary").click();
+  await expect(panel).toContainText("The supporting figure does not belong to this case.");
+  await expect(panel.locator("img")).toHaveCount(0);
+  await expect(page.getByRole("button", {name:"Pass", exact:true})).toBeEnabled();
+  await page.reload();
+  await panel.locator("summary").click();
+  await expect(panel.locator("img")).toHaveAttribute("alt", "Carpet plot");
+  await expect(panel).toContainText("001-carpet.png");
+});
+
 test("a changed supporting figure can be reviewed again before saving a flag", async ({page, request}) => {
   await page.goto("/");
   await page.locator("#task").selectOption("MRI with supporting figures");

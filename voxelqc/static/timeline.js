@@ -137,9 +137,13 @@ export function mountTimeline(url, title, frame, targetFrame, select, signal, fe
   summary.textContent = `${title} timeline`;
   body.id = `timeline-plots-${url.split("/").at(-1)}`;
   node.append(summary, body);
-  let update = () => {}, revision;
+  let update = () => {}, revision, loading = false;
 
   async function load() {
+    if (loading || signal.aborted) return;
+    loading = true;
+    revision = undefined;
+    update = () => {};
     const progress = document.createElement("p");
     progress.setAttribute("role", "status");
     progress.textContent = "Loading timeline…";
@@ -211,6 +215,8 @@ export function mountTimeline(url, title, frame, targetFrame, select, signal, fe
       retry.textContent = "Retry timeline";
       retry.onclick = load;
       body.replaceChildren(progress, retry);
+    } finally {
+      loading = false;
     }
   }
   const open = () => {
@@ -219,5 +225,9 @@ export function mountTimeline(url, title, frame, targetFrame, select, signal, fe
     void load();
   };
   node.addEventListener("toggle", open);
-  return {node, revision:() => revision, setFrame(value) { frame = value; update(); }};
+  return {node, revision:() => revision, loading:() => loading, reload() {
+    node.removeEventListener("toggle", open);
+    node.open = true;
+    void load();
+  }, setFrame(value) { frame = value; update(); }};
 }

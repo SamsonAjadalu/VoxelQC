@@ -257,22 +257,8 @@ test("an early scroll in the last mosaic to load wins over the restored position
 
 test("a saved figure collection compares and exports any two figures", async ({page}) => {
   await page.setViewportSize({width:390, height:844});
-  await page.route("**/api/workspace", async route => {
-    const response = await route.fetch();
-    const data = await response.json();
-    const motion = data.tasks.find(task => task.name === "Motion QC");
-    const [first, second, third] = motion.cases;
-    motion.options.figure_2_name = "Movement";
-    motion.options.figure_3_name = "Summary";
-    first.assets.figure_2 = second.assets.figure_1;
-    first.assets.figure_3 = third.assets.figure_1;
-    second.assets.figure_2 = second.assets.figure_1;
-    second.assets.figure_3 = third.assets.figure_1;
-    delete second.assets.figure_1;
-    await route.fulfill({response, json:data});
-  });
   await page.goto("/");
-  await page.locator("#task").selectOption("Motion QC");
+  await page.locator("#task").selectOption("Figure collection");
   const button = name => page.getByRole("button", {name, exact:true});
   await button("Summary").click();
   await button("Side by side").click();

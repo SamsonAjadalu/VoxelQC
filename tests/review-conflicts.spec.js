@@ -1,4 +1,111 @@
 const {test, expect} = require("@playwright/test");
+const {readFileSync, writeFileSync} = require("node:fs");
+const {join} = require("node:path");
+
+test("revisiting a case adopts another session's review while preserving its local draft", async ({page, request}) => {
+  const workspace = await (await request.get("/api/workspace")).json();
+  const [first] = workspace.tasks.find(task => task.name === "Manual ratings").cases;
+  const url = "/api/review/" + first.id;
+  const original = workspace.reviews[first.id] ?? {status:"Unreviewed", reason:"", notes:""};
+  const button = name => page.getByRole("button", {name, exact:true});
+  const notes = page.getByLabel("Optional notes");
+  const coverage = page.getByLabel("Coverage", {exact:true});
+  async function externalReview(record) {
+    const {revision} = await (await request.get(url + "/context")).json();
+    const response = await request.put(url, {data:{...record, review_revision:revision}});
+    expect(response.ok(), await response.text()).toBe(true);
+  }
+  async function showDetails() {
+    if (!await notes.isVisible()) await page.getByText("Flag details (optional)", {exact:true}).click();
+    if (!await coverage.isVisible()) await page.locator("#rating-settings summary").click();
+  }
+  try {
+    await externalReview({status:"Unreviewed", reason:"", notes:"", ratings:{coverage:null}});
+    await page.goto("/?case=" + first.id);
+    await expect(page.locator("#reviewbar strong")).toHaveText("Unreviewed");
+    await expect(button("Pass")).toBeEnabled();
+    await button("Next case").click();
+    await externalReview({status:"Flagged", reason:"Other", notes:"Saved in another session", ratings:{coverage:{label:"Partial"}}});
+    await button("Previous case").click();
+    await expect(page.locator("#reviewbar strong")).toHaveText("Flagged");
+    await showDetails();
+    await expect(notes).toHaveValue("Saved in another session");
+    await expect(coverage.locator("option:checked")).toHaveText("Partial");
+
+    await notes.fill("Local draft");
+    await button("Next case").click();
+    await externalReview({status:"Flagged", notes:"New saved note", ratings:{coverage:{label:"Complete"}}});
+    await button("Previous case").click();
+    await showDetails();
+    await expect(notes).toHaveValue("Local draft");
+    await expect(coverage.locator("option:checked")).toHaveText("Complete");
+    const conflict = page.waitForResponse(response => response.url().endsWith(url) && response.request().method() === "PUT");
+    await button("Save details").click();
+    expect((await conflict).status()).toBe(409);
+    await expect(page.locator("#review-errors")).toContainText("New saved note");
+    await button("Use saved review").click();
+    await expect(notes).toHaveValue("New saved note");
+  } finally {
+    await externalReview({...original, evidence:original.evidence ?? null, ratings:{coverage:original.ratings?.coverage ?? null}});
+  }
+});
+
+test("an interrupted review-context request can be reopened and the queued flag retried", async ({page, request}) => {
+  const workspace = await (await request.get("/api/workspace")).json();
+  const id = workspace.tasks.find(task => task.name === "Anatomy").cases[0].id;
+  const url = "/api/review/" + id;
+  const original = {status:"Unreviewed", reason:"", notes:"", evidence:null, ...workspace.reviews[id]};
+  const arrived = Promise.withResolvers();
+  const button = name => page.getByRole("button", {name, exact:true});
+  try {
+    await request.put(url, {data:{status:"Unreviewed", reason:"", notes:"", evidence:null}});
+    await page.route("**" + url + "/context", route => arrived.resolve(route), {times:1});
+    await page.goto("/?case=" + id);
+    const pending = await arrived.promise;
+    await button("Flag").click();
+    await pending.fulfill({status:503, json:{error:"Temporary context failure"}});
+    await expect(page.locator("#review-errors")).toContainText("Reopen the case to check the current review inputs");
+    await expect(button("Flag")).toBeDisabled();
+    await expect(button("Reload case")).toBeVisible();
+    await button("Retry save").click();
+    await expect(button("Pass")).toBeEnabled();
+    await button("Retry save").click();
+    await expect(page.locator("#reviewbar strong")).toHaveText("Flagged");
+    await expect(page.locator("#review-errors")).toBeEmpty();
+  } finally {
+    await request.put(url, {data:original});
+  }
+});
+
+test("opening a saved view checks the complete review revision, including unchecked images", async ({page, request}) => {
+  const workspace = await (await request.get("/api/workspace")).json();
+  const second = workspace.tasks.find(task => task.name === "Named layers").cases[1];
+  const url = "/api/review/" + second.id;
+  const shifted = join(workspace.dataset_root, "series/002-shifted.nii.gz");
+  const original = readFileSync(shifted);
+  const button = name => page.getByRole("button", {name, exact:true});
+  try {
+    await request.put(url, {data:{status:"Unreviewed", reason:"", notes:"", evidence:null}});
+    await page.goto("/?case=" + second.id);
+    await expect(button("Export image")).toBeVisible();
+    const saved = page.waitForResponse(response => response.url().endsWith(url) && response.request().method() === "PUT");
+    await button("Flag").click();
+    const record = await (await saved).json();
+    expect(record.evidence.sources).not.toHaveProperty("shifted");
+    await page.getByText("Flag details (optional)", {exact:true}).click();
+    writeFileSync(shifted, readFileSync(join(workspace.dataset_root, "series/001-mask.nii.gz")));
+    await button("Open saved view").click();
+    await expect(page.getByText("This saved view belongs to an earlier version of the review inputs.")).toBeVisible();
+    await expect(button("Pass")).toBeDisabled();
+    await expect(button("Flag")).toBeDisabled();
+    await button("Reload case").click();
+    await expect(page.locator("#reviewbar strong")).toHaveText("Unreviewed");
+    await expect(page.getByRole("link", {name:"Previous reviews"})).toBeVisible();
+    await expect(button("Pass")).toBeEnabled();
+  } finally {
+    writeFileSync(shifted, original);
+  }
+});
 
 test("a case can be flagged while the required review pane fails to load", async ({page, request}) => {
   const workspace = await (await request.get("/api/workspace")).json();

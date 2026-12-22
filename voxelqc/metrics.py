@@ -6,7 +6,7 @@ from pathlib import Path
 import nibabel as nib
 import numpy as np
 
-from .imaging import aligned, header, validate_payload, version
+from .imaging import aligned, header, image_values, validate_payload, version
 from .mosaic import load_volume
 
 
@@ -72,11 +72,7 @@ class MetricImage:
                       else load_volume(self.path))
 
     def frame(self, index=0):
-        data = self.image.dataobj[..., index] if self.info["frames"] > 1 else self.image.dataobj
-        values = np.asanyarray(data)
-        if values.dtype.kind in "iu" and values.dtype.itemsize == 8 and (
-                np.any(values > 2**53 - 1) or (values.dtype.kind == "i" and np.any(values < -(2**53 - 1)))):
-            raise ValueError("Intensity values outside the exact 53-bit integer range")
+        values = image_values(self.image, index if self.info["frames"] > 1 else None)
         return values.reshape(self.info["shape"]).astype(np.float64, copy=False)
 
     def single_volume(self):

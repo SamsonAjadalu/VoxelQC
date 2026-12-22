@@ -4,18 +4,40 @@ from threading import Event
 
 import numpy as np
 import nibabel as nib
+import pytest
 import yaml
 from PIL import Image
 from werkzeug.test import Client
 from werkzeug.wrappers import Response
 
 from voxelqc.catalog import Catalog
-from voxelqc.workspace_builder import WorkspaceBuilder, suggested_paths
+from voxelqc.workspace_builder import WorkspaceBuilder, preview_catalog, preview_scope_warnings, preview_signature, suggested_paths
 
 
 RAW = "sub-{subject}/ses-{session}/anat/sub-{subject}_ses-{session}_T1w.nii.gz"
 MASK = "sub-{subject}/ses-{session}/anat/sub-{subject}_ses-{session}_mask.nii.gz"
 FIGURE = "sub-{subject}/ses-{session}/qc.png"
+
+
+def test_preview_reports_skipped_scope_and_detects_same_path_replacements(tmp_path):
+    root = tmp_path / "dataset"
+    for name in ("001", ".hidden"):
+        folder = root / name
+        folder.mkdir(parents=True)
+        Image.new("RGB", (3, 3), "red").save(folder / "scan.png")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    Image.new("RGB", (3, 3), "blue").save(outside / "scan.png")
+    (root / "linked").symlink_to(outside, target_is_directory=True)
+    document = {"dataset":{"root":str(root)}, "tasks":{"Review":{
+        "figures":[{"name":"Scan", "path":"{subject}/scan.png"}]}}}
+    catalog = preview_catalog(document)
+    warnings = preview_scope_warnings(catalog)
+    assert any("1 hidden" in warning for warning in warnings)
+    assert any("1 files in linked" in warning for warning in warnings)
+    signature = preview_signature(catalog)
+    Image.new("RGB", (3, 3), "green").save(root / "001/scan.png")
+    assert preview_signature(preview_catalog(document)) != signature
 
 
 def create_dataset(root):
@@ -99,6 +121,60 @@ def test_sparse_assets_follow_subject_and_run_folders_already_established_by_oth
                       query_string={"token":preview["token"], "task":"Anatomy"}).json["cases"]
     assert rows[1]["key"] == ["002", "", ""]
     assert rows[1]["files"] == {"raw_t1":"002/t1.nii.gz", "reference":"templates/reference.nii.gz"}
+
+
+@pytest.mark.parametrize("files, raw, report, keys", [
+    (["ALPHA/sub-ALPHA_T1w.nii.gz", "BETA/sub-BETA_T1w.nii.gz", "ALPHA/report.png"],
+     "{subject}/sub-{subject}_T1w.nii.gz", "{subject}/report.png", [("ALPHA", "", ""), ("BETA", "", "")]),
+    (["sub-001/Baseline/sub-001_ses-Baseline_T1w.nii.gz", "sub-001/FollowUp/sub-001_ses-FollowUp_T1w.nii.gz",
+      "sub-001/Baseline/report.png"], "sub-{subject}/{session}/sub-{subject}_ses-{session}_T1w.nii.gz",
+     "sub-{subject}/{session}/report.png", [("001", "Baseline", ""), ("001", "FollowUp", "")]),
+    (["sub-001/01/sub-001_run-01_T1w.nii.gz", "sub-001/02/sub-001_run-02_T1w.nii.gz", "sub-001/01/report.png"],
+     "sub-{subject}/{run}/sub-{subject}_run-{run}_T1w.nii.gz", "sub-{subject}/{run}/report.png",
+     [("001", "", "01"), ("001", "", "02")]),
+    (["ALPHA/Baseline/01/sub-ALPHA_ses-Baseline_run-01_T1w.nii.gz",
+      "ALPHA/Baseline/02/sub-ALPHA_ses-Baseline_run-02_T1w.nii.gz", "ALPHA/Baseline/01/report.png"],
+     "{subject}/{session}/{run}/sub-{subject}_ses-{session}_run-{run}_T1w.nii.gz",
+     "{subject}/{session}/{run}/report.png", [("ALPHA", "Baseline", "01"), ("ALPHA", "Baseline", "02")]),
+])
+def test_sparse_assets_use_bare_directories_identified_by_filename_entities(tmp_path, files, raw, report, keys):
+    for relative in files:
+        path = tmp_path / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    suggestions, warnings = suggested_paths(files)
+    assert not warnings
+    assert {entry["path"]:entry["count"] for entry in suggestions} == {raw:2, report:1}
+    config = tmp_path / "workspace.yaml"
+    config.write_text(yaml.safe_dump({"tasks":{"Anatomy":{"images":{"raw":{"name":"T1", "path":raw}},
+                      "figures":[{"name":"QC report", "path":report}]}}}))
+    cases = Catalog(config).tasks["Anatomy"]["cases"]
+    assert [case["key"] for case in cases] == keys
+    assert cases[0]["figures"] and not cases[1]["figures"]
+
+
+def test_builder_marks_unresolved_folder_roles_instead_of_guessing():
+    files = ["001/01/sub-001_ses-01_run-01_T1w.nii.gz", "001/02/sub-001_ses-02_run-02_T1w.nii.gz",
+             "001/01/report.png"]
+    suggestions, _ = suggested_paths(files)
+    report = next(row for row in suggestions if row["kind"] == "figure")
+    assert "multiple possible identifiers" in report["note"]
+
+
+def test_builder_keeps_leading_spaces_in_selected_literal_paths(tmp_path):
+    for filename in ("raw.nii.gz", " raw.nii.gz", "report.png", " report.png"):
+        (tmp_path / filename).touch()
+    client_builder = WorkspaceBuilder(tmp_path, tmp_path / "state", tmp_path / "cache")
+    client = Client(client_builder, Response)
+    headers = {"X-VoxelQC-Builder":client_builder.token}
+    document = {"root":str(tmp_path), "tasks":[{"name":"Analysis", "underlay":"raw", "files":[
+        {"key":"raw", "kind":"image", "name":"Scan", "path":" raw.nii.gz"},
+        {"key":"report", "kind":"figure", "name":"Figure", "path":" report.png"},
+    ]}]}
+    preview = client.post("/api/builder/preview", headers=headers, json=document).json
+    rows = client.get("/api/builder/preview", headers=headers,
+                      query_string={"token":preview["token"], "task":"Analysis"}).json["cases"]
+    assert rows[0]["files"] == {"scan":" raw.nii.gz", "figure_1":" report.png"}
 
 
 def definitions(root):

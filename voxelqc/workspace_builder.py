@@ -7,6 +7,7 @@ import secrets
 import sqlite3
 import tempfile
 from collections import defaultdict
+from functools import lru_cache
 from pathlib import Path
 from threading import Event, Lock, Thread
 
@@ -14,8 +15,8 @@ import yaml
 from flask import Flask, abort, jsonify, render_template, request
 from werkzeug.exceptions import HTTPException
 
-from .catalog import Catalog, digest
-from .config import FIGURE_SUFFIXES, TOKEN, VOLUME_SUFFIXES
+from .catalog import Catalog, digest, source_stamp
+from .config import FIGURE_SUFFIXES, IDS, TOKEN, VOLUME_SUFFIXES
 from .server import create_app
 from .workspace_yaml import mapping, sequence, text
 
@@ -46,6 +47,25 @@ def asset_kind(path):
     return None
 
 
+def case_directories(parts, field):
+    """Find bare folders between already identified earlier and later entities."""
+    earlier, later = IDS[:IDS.index(field)], IDS[IDS.index(field) + 1:]
+    lower = max((i for i, p in enumerate(parts[:-1])
+                 if any("{" + name + "}" in p for name in earlier)), default=-1)
+    upper = min((i for i, p in enumerate(parts[:-1])
+                 if any("{" + name + "}" in p for name in later)), default=len(parts) - 1)
+    return [i for i in range(lower + 1, upper) if not TOKEN.search(parts[i])]
+
+
+def directory_pattern(parts, index, field):
+    return "/".join([*parts[:index], "{" + field + "}", *parts[index + 1:]])
+
+
+def known_directory_patterns(parts, original, field, known):
+    return [directory_pattern(parts, i, field) for i in case_directories(parts, field)
+            if "/".join(original[:i + 1]) in known]
+
+
 def explicit_pattern(path):
     """Use explicit directory and BIDS filename entities, checking repeated IDs."""
     identities = {}
@@ -65,16 +85,19 @@ def explicit_pattern(path):
     parts[-1] = FILE_ENTITY.sub(lambda match: match[1] + match[2] + "-" + token(match[2], match[3]), parts[-1])
     # A bare folder can repeat an explicit filename identifier. Retain a
     # placeholder there too, so files in that same case folder can be grouped.
-    for field in ("subject", "run"):
+    matches = {}
+    for field in IDS:
         if field not in identities or any("{" + field + "}" in part for part in parts[:-1]):
             continue
-        boundary = next((i for i, part in enumerate(parts[:-1])
-                         if "{session}" in part or "{run}" in part), len(parts) - 1)
-        candidates = [i for i, part in enumerate(parts[:-1]) if part == identities[field] and
-                      (i < boundary if field == "subject" else i > boundary)]
-        if len(candidates) == 1:
+        matches[field] = [i for i in case_directories(parts, field) if parts[i] == identities[field]]
+    ambiguous = set()
+    original = path.split("/")
+    for field, candidates in matches.items():
+        if len(candidates) == 1 and not any(candidates[0] in peers for name, peers in matches.items() if name != field):
             parts[candidates[0]] = "{" + field + "}"
-    return parts, identities
+        else:
+            ambiguous.update("/".join(original[:i + 1]) for i in candidates)
+    return parts, identities, ambiguous
 
 
 def established_folders(groups, variants):
@@ -89,75 +112,105 @@ def established_folders(groups, variants):
 
 def suggested_paths(files):
     """Suggest only explicit IDs or a repeated, unambiguous numeric/ID folder."""
-    prepared, variants = [], defaultdict(set)
+    explicit, prepared, variants = [], [], defaultdict(set)
     warnings = []
-    known_subjects, known_runs = set(), set()
+    known = {field:set() for field in IDS}
+    uncertain = set()
     for path in files:
         if any(char in path for char in "{}*?"):
             if len(warnings) < 10:
                 warnings.append(f"Path needs manual handling because it contains a reserved character: {path}")
             continue
         try:
-            parts, ids = explicit_pattern(path)
+            parts, ids, ambiguous = explicit_pattern(path)
         except ValueError as exc:
-            prepared.append((path, path.split("/"), {}, [], str(exc)))
+            explicit.append((path, path.split("/"), {}, str(exc)))
             continue
         original = path.split("/")
+        uncertain.update(ambiguous)
         for index, part in enumerate(parts[:-1]):
             directory = "/".join(original[:index + 1])
-            if "{subject}" in part:
-                known_subjects.add(directory)
-            if "{run}" in part:
-                known_runs.add(directory)
-        candidates = []
-        if "subject" not in ids:
-            # A bare directory after an explicit session/run is not a subject.
-            for index, part in enumerate(parts[:-1]):
-                if "{session}" in part or "{run}" in part:
-                    break
-                if BARE_ID.fullmatch(part):
-                    variant = "/".join([*parts[:index], "{subject}", *parts[index + 1:]])
-                    variants[variant].add(part)
-                    candidates.append((variant, "/".join(original[:index + 1])))
-        prepared.append((path, parts, ids, candidates, None))
+            for field in IDS:
+                if "{" + field + "}" in part:
+                    known[field].add(directory)
+        explicit.append((path, parts, ids, None))
 
-    known_subjects.update(established_folders((row[3] for row in prepared), variants))
+    conflicts = {directory for field, folders in known.items() for directory in folders
+                 if any(directory in peers for other, peers in known.items() if other != field)}
+    for folders in known.values():
+        folders.difference_update(conflicts)
+    uncertain.difference_update(set().union(*known.values()))
+    uncertain.update(conflicts)
+    explicit_subjects, explicit_runs = known["subject"].copy(), known["run"].copy()
+    non_subject_folders = known["session"] | known["run"] | uncertain
+    for path, parts, ids, problem in explicit:
+        original = path.split("/")
+        candidates = []
+        if "subject" not in ids and not problem:
+            # A bare directory after an explicit session/run is not a subject.
+            for index in case_directories(parts, "subject"):
+                part = parts[index]
+                directory = "/".join(original[:index + 1])
+                if BARE_ID.fullmatch(part) and directory not in non_subject_folders:
+                    variant = directory_pattern(parts, index, "subject")
+                    variants[variant].add(part)
+                    candidates.append((variant, directory))
+        prepared.append((path, parts, ids, candidates, problem))
+
+    known["subject"].update(established_folders((row[3] for row in prepared), variants))
+    non_run_folders = known["subject"] | known["session"] | uncertain
     resolved, run_variants = [], defaultdict(set)
     for path, parts, ids, candidates, problem in prepared:
         pattern, note = "/".join(parts), None
         if problem:
             note = problem + ". Choose the intended identifiers manually."
         elif "subject" not in ids:
-            supported = [variant for variant, directory in candidates
-                         if len(variants[variant]) >= 2 or directory in known_subjects]
+            original = path.split("/")
+            supported = (known_directory_patterns(parts, original, "subject", explicit_subjects)
+                         or known_directory_patterns(parts, original, "subject", known["subject"])
+                         or [variant for variant, _ in candidates if len(variants[variant]) >= 2])
             if len(supported) == 1:
                 pattern = supported[0]
                 note = "Subject inferred from the dataset's case folders. Verify the IDs in Preview."
             else:
                 pattern = path
-                if ids or candidates:
+                if ids or candidates or supported:
                     note = "The subject folder is ambiguous. Edit the path to specify the IDs."
         runs = []
-        if "{subject}" in pattern and "session" in ids and "run" not in ids:
+        if "{subject}" in pattern and "{session}" not in pattern and not problem:
+            sessions = known_directory_patterns(pattern.split("/"), path.split("/"), "session", known["session"])
+            if len(sessions) == 1:
+                pattern = sessions[0]
+                note = "Identifiers inferred from the dataset's case folders. Verify the subject, session and run in Preview."
+            elif sessions:
+                note = "The session folder is ambiguous. Edit the path to specify the intended session."
+        if "{subject}" in pattern and "{run}" not in pattern and not problem:
             parts = pattern.split("/")
             session = next((i for i, part in enumerate(parts[:-1]) if "{session}" in part), len(parts))
-            for index in range(session + 1, len(parts) - 1):
-                if re.fullmatch(r"[0-9]+", parts[index]):
-                    variant = "/".join([*parts[:index], "{run}", *parts[index + 1:]])
+            for index in case_directories(parts, "run"):
+                directory = "/".join(path.split("/")[:index + 1])
+                if directory in known["run"] or (index > session and directory not in non_run_folders
+                                                 and re.fullmatch(r"[0-9]+", parts[index])):
+                    variant = directory_pattern(parts, index, "run")
                     run_variants[variant].add(parts[index])
-                    runs.append((variant, "/".join(path.split("/")[:index + 1])))
+                    runs.append((variant, directory))
         resolved.append((path, pattern, note, runs))
 
-    known_runs.update(established_folders((row[3] for row in resolved), run_variants))
+    known["run"].update(established_folders((row[3] for row in resolved), run_variants))
     grouped = {}
     for path, pattern, note, runs in resolved:
-        supported_runs = [variant for variant, directory in runs
-                          if len(run_variants[variant]) >= 2 or directory in known_runs]
+        supported_runs = ([variant for variant, directory in runs if directory in explicit_runs]
+                          or [variant for variant, directory in runs if directory in known["run"]]
+                          or [variant for variant, _ in runs if len(run_variants[variant]) >= 2])
         if len(supported_runs) == 1:
             pattern = supported_runs[0]
             note = "Identifiers inferred from the dataset's case folders. Verify the subject, session and run in Preview."
         elif runs:
             note = "The run folder is ambiguous. Edit the path to specify the intended run."
+        original = path.split("/")
+        if any("/".join(original[:i + 1]) in uncertain and not TOKEN.search(part)
+               for i, part in enumerate(pattern.split("/")[:-1])):
+            note = "A folder matches multiple possible identifiers. Edit the path to specify the intended case IDs."
         if pattern not in grouped:
             grouped[pattern] = {"path":pattern, "kind":asset_kind(path), "count":0, "example":path, "note":note}
         elif note and not grouped[pattern]["note"]:
@@ -246,7 +299,7 @@ def workspace_document(data):
         for row in sequence(definition.get("files"), f"{name} files"):
             row = mapping(row, f"{name} image")
             label = text(row.get("name"), "Image or figure name").strip()
-            path = text(row.get("path"), label + " path").strip()
+            path = text(row.get("path"), label + " path")
             kind = asset_kind(path)
             if kind != row.get("kind") or kind is None:
                 raise ValueError(f"{label}: choose a supported MRI or figure path")
@@ -300,8 +353,26 @@ def case_files(catalog, case):
 
 
 def preview_signature(catalog):
-    return digest([(name, [(case["key"], case_files(catalog, case)) for case in task["cases"]])
-                   for name, task in catalog.tasks.items()])
+    cases = [(name, [(case["key"], case_files(catalog, case)) for case in task["cases"]])
+             for name, task in catalog.tasks.items()]
+    return digest((cases, {asset:source_stamp(path) for asset, path in catalog.assets.items()}))
+
+
+def preview_scope_warnings(catalog):
+    @lru_cache(maxsize=None)
+    def linked(directory):
+        return directory != catalog.root and (directory.is_symlink() or linked(directory.parent))
+
+    hidden = linked_files = 0
+    for path in set(catalog.assets.values()):
+        hidden += int(any(part.startswith(".") for part in path.relative_to(catalog.root).parts))
+        linked_files += int(linked(path.parent))
+    warnings = []
+    if hidden:
+        warnings.append(f"Preview matches {hidden} hidden files or files in hidden folders skipped during discovery. Check the matched cases before saving.")
+    if linked_files:
+        warnings.append(f"Preview matches {linked_files} files in linked directories skipped during discovery. Check the matched cases before saving.")
+    return warnings
 
 
 def preview_summary(catalog):
@@ -454,7 +525,7 @@ class WorkspaceBuilder:
             summaries = preview_summary(catalog)
             with self.lock:
                 self.preview = (token, document, catalog, preview_signature(catalog))
-            return jsonify(token=token, tasks=summaries, warnings=catalog.warnings, yaml=yaml_text(document),
+            return jsonify(token=token, tasks=summaries, warnings=[*catalog.warnings, *preview_scope_warnings(catalog)], yaml=yaml_text(document),
                            save_path=str(Path(document["dataset"]["root"]) / "workspace.yaml"))
 
         @app.get("/api/builder/preview")

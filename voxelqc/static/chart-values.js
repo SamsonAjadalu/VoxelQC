@@ -14,9 +14,20 @@ export function parseNumber(raw) {
   return Number.isFinite(number) ? number : null;
 }
 
-export function categoryValue(raw, metric, missingCells) {
-  const value = String(raw ?? "").trim();
+export function categoryValue(raw, metric, missingCells, exact = false) {
+  const text = String(raw ?? "");
+  const value = exact ? text : text.trim();
   return !value || (metric && missingCells.has(value.toLowerCase())) ? null : value;
+}
+
+export function identifierText(raw) {
+  const value = String(raw ?? "");
+  // Visually equivalent Unicode forms and collapsed whitespace must remain
+  // distinguishable in case selectors, chart legends and row details.
+  if (value !== value.normalize("NFC") || / {2,}|[^\S ]/u.test(value))
+    return JSON.stringify(value).replace(/[^\x20-\x7e]| {2,}/gu, text =>
+      Array.from(text, character => `\\u{${character.codePointAt(0).toString(16)}}`).join(""));
+  return value === value.trim() ? value : JSON.stringify(value);
 }
 
 export const mix = (lo, hi, t) => lo*(1-t) + hi*t;

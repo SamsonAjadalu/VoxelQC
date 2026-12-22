@@ -70,6 +70,30 @@ def test_sparse_indexed_data_checked_against_the_exact_run(tmp_path):
     assert client.get(first).status_code == 422
 
 
+def test_new_flag_cannot_capture_a_replaced_timeline(tmp_path):
+    args = workspace(tmp_path)
+    trace = args[1] / "alpha.one.tsv"
+    trace.write_text("volume\tdifference\texcluded\n0\t1\t0\n")
+    app = create_app(*args)
+    case = app.extensions["catalog"].tasks["Functional review"]["cases"][0]["id"]
+    client = app.test_client()
+    revision = client.get(f"/api/timeline/{case}/underlay").json["revision"]
+    geometry = client.get(f"/api/geometry/{case}").json
+    evidence = dict(display="underlay", positions={"underlay":[1, 1, 1]}, frames={"underlay":1}, mask=False,
+                    sources={"underlay":geometry["headers"]["underlay"]["interactive_revision"]}, settings={},
+                    timeline_revisions={"underlay":revision})
+    trace.write_text("volume\tdifference\texcluded\n0\t9\t0\n")
+    url = f"/api/review/{case}"
+    response = put_current_review(client, url, json={"status":"Flagged", "evidence":evidence})
+    assert response.status_code == 422 and "timeline changed" in response.json["error"]
+    assert case not in client.get("/api/workspace").json["reviews"]
+    evidence["timeline_revisions"]["underlay"] = client.get(f"/api/timeline/{case}/underlay").json["revision"]
+    assert put_current_review(client, url, json={"status":"Flagged", "evidence":evidence}).status_code == 200
+    trace.write_text("volume\tdifference\texcluded\n0\t12\t0\n")
+    assert put_current_review(client, url, json={"status":"Flagged", "evidence":evidence}).status_code == 422
+    assert client.get("/api/workspace").json["reviews"][case]["evidence"] == evidence
+
+
 def test_timeline_retry_discovers_only_exact_case_paths(tmp_path):
     args = workspace(tmp_path)
     config, root, *_ = args

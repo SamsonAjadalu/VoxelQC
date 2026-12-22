@@ -20,7 +20,7 @@ def validate_resampling(evidence, headers, base, overlays):
         raise ValueError("Invalid saved view resampling")
 
 
-def validate_evidence(evidence, task, paths, supporting_figures=None):
+def validate_evidence(evidence, task, paths, supporting_figures=None, timelines=None):
     if isinstance(evidence, dict) and "supporting_figure" in evidence:
         evidence = evidence.copy()
         figure = evidence.pop("supporting_figure")
@@ -42,6 +42,8 @@ def validate_evidence(evidence, task, paths, supporting_figures=None):
                 or revisions.keys() - frames.keys() or not all(
                     isinstance(value, str) and re.fullmatch(r"[a-f0-9]{64}", value) for value in revisions.values())):
             raise ValueError("Invalid saved timeline revisions")
+        if any((timelines or {}).get(role) != revision for role, revision in revisions.items()):
+            raise ValueError("The displayed timeline changed or is unavailable")
     if task.get("images"):
         return validate_named_evidence(evidence, task, paths)
     if isinstance(evidence, dict) and evidence.get("mode") == "mosaic":

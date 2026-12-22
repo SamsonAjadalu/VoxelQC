@@ -5,6 +5,29 @@ from voxelqc.catalog import Catalog
 from voxelqc.server import create_app
 
 
+def test_conflicting_supporting_figure_ids_do_not_attach_to_cases(tmp_path):
+    for subject in ("001", "sub-001"):
+        directory = tmp_path / subject
+        directory.mkdir()
+        (directory / "raw.nii").touch()
+        (directory / "unique.png").touch()
+    (tmp_path / "sub-001/report.png").touch()
+    config = tmp_path / "workspace.yaml"
+    config.write_text('''tasks:
+  Review:
+    images: {raw: {name: Raw, path: "{subject}/raw.nii"}}
+    figures:
+      - {name: First, path: "{subject}/report.png"}
+      - {name: Second, path: "sub-{subject}/report.png"}
+      - {name: Unique, path: "{subject}/unique.png"}
+''')
+    catalog = Catalog(config)
+    assert any("different case identifiers" in warning for warning in catalog.warnings)
+    for case in catalog.tasks["Review"]["cases"]:
+        assert set(case["figures"]) == {"figure_3"}
+        assert catalog.assets[case["figures"]["figure_3"]].parent.name == case["key"][0]
+
+
 def test_mri_supporting_figures_follow_existing_cases_and_keep_review_sources(data, tmp_path):
     config = tmp_path / "workspace.yaml"
     config.write_text('''tasks:
@@ -39,6 +62,11 @@ def test_mri_supporting_figures_follow_existing_cases_and_keep_review_sources(da
         assert first["figures"]["figure_1"] != second["figures"]["figure_1"]
         assert first["figures"]["figure_2"] == second["figures"]["figure_2"]
         assert "figure_2" not in missing["figures"]
+        figure_headers = {"X-VoxelQC-Case":first["id"], "X-VoxelQC-Supporting-Figure":"figure_1"}
+        wrong = second["figures"]["figure_1"]
+        assert client.get(f"/api/assets/{wrong}/carpet.png", headers=figure_headers).status_code == 409
+        correct = first["figures"]["figure_1"]
+        assert client.get(f"/api/assets/{correct}/carpet.png", headers=figure_headers).status_code == 200
         direct_case, = direct["cases"]
         assert direct["scope"] == "direct" and direct_case["figures"]
         geometry = client.get(f"/api/geometry/{first['id']}").json
