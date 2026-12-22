@@ -1,0 +1,177 @@
+import re
+import time
+from threading import Event
+
+import numpy as np
+import nibabel as nib
+import yaml
+from PIL import Image
+from werkzeug.test import Client
+from werkzeug.wrappers import Response
+
+from voxelqc.catalog import Catalog
+from voxelqc.workspace_builder import WorkspaceBuilder, suggested_paths
+
+
+RAW = "sub-{subject}/ses-{session}/anat/sub-{subject}_ses-{session}_T1w.nii.gz"
+MASK = "sub-{subject}/ses-{session}/anat/sub-{subject}_ses-{session}_mask.nii.gz"
+FIGURE = "sub-{subject}/ses-{session}/qc.png"
+
+
+def create_dataset(root):
+    for subject, session in (("001", "A"), ("001", "B"), ("010", "A")):
+        base = root / f"sub-{subject}/ses-{session}"
+        anat = base / "anat"
+        anat.mkdir(parents=True, exist_ok=True)
+        for suffix, values in [("T1w", np.arange(64).reshape((4, 4, 4))), ("mask", np.ones((4, 4, 4)))]:
+            if (subject, session, suffix) == ("010", "A", "mask"):
+                continue
+            image = nib.Nifti1Image(values.astype(np.float32), np.eye(4))
+            image.header.set_xyzt_units("mm")
+            image.set_sform(np.eye(4), 1)
+            nib.save(image, anat / f"sub-{subject}_ses-{session}_{suffix}.nii.gz")
+        if session == "A":
+            Image.new("RGB", (16, 12), "blue").save(base / "qc.png")
+
+
+def test_suggestions_preserve_bids_labels_and_use_only_supported_bare_patterns():
+    files = [
+        RAW.format(subject="001", session="A"), RAW.format(subject="001", session="B"),
+        RAW.format(subject="010", session="A"),
+        "raw/001/T1.nii.gz", "raw/002/T1.nii.gz", "001/visit-A/func/01/bold.nii",
+        "002/visit-A/func/01/bold.nii", "001/visit-A/func/02/bold.nii", "002/visit-A/func/02/bold.nii",
+        "sub-001/ses-A/func/sub-001_ses-A_task-rest_run-01_bold.nii.gz",
+        "sub-001/ses-A/func/sub-001_ses-A_task-rest_run-02_bold.nii.gz",
+        "sub-001/sub-002_T1w.nii", "single/scan.nii", "name[one].png", "ambiguous?.nii",
+    ]
+    suggestions, warnings = suggested_paths(files)
+    by_path = {row["path"]:row for row in suggestions}
+    assert by_path[RAW]["count"] == 3
+    assert by_path["raw/{subject}/T1.nii.gz"]["count"] == 2
+    assert by_path["{subject}/visit-{session}/func/{run}/bold.nii"]["count"] == 4
+    assert by_path["sub-{subject}/ses-{session}/func/sub-{subject}_ses-{session}_task-rest_run-{run}_bold.nii.gz"]["count"] == 2
+    assert "Conflicting subject" in by_path["sub-001/sub-002_T1w.nii"]["note"]
+    assert by_path["single/scan.nii"]["count"] == 1
+    assert "name[one].png" in by_path
+    assert "reserved character" in warnings[0]
+
+
+def definitions(root):
+    return {"root":str(root), "tasks":[{
+        "name":"Anatomy", "mode":"interactive", "display":"grid", "underlay":"1", "overlays":["2"],
+        "files":[{"key":"1", "kind":"image", "name":"Raw T1", "path":RAW},
+                 {"key":"2", "kind":"image", "name":"Brain mask", "path":MASK},
+                 {"key":"3", "kind":"figure", "name":"Motion", "path":FIGURE}]
+    }]}
+
+
+def test_builder_previews_exact_cases_without_overwriting_and_opens_saved_yaml(tmp_path):
+    root = tmp_path / "data with spaces"
+    create_dataset(root)
+    builder = WorkspaceBuilder(tmp_path, tmp_path / "state", tmp_path / "cache")
+    client = Client(builder, Response)
+    assert client.get("/").status_code == 200
+    assert client.get("/api/builder/folders").status_code == 403
+    token = re.search(r'<meta name="voxelqc-builder" content="([^"]+)"', client.get("/").text)[1]
+    headers = {"X-VoxelQC-Builder":token}
+    assert root.name in client.get("/api/builder/folders", headers=headers).json["names"]
+    assert client.post("/api/builder/discovery", headers=headers, json={"root":str(root)}).status_code == 200
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        discovery = client.get("/api/builder/discovery", headers=headers).json
+        if discovery["state"] == "done":
+            break
+        time.sleep(.02)
+    assert discovery["files"] == 7
+    assert {row["path"] for row in discovery["suggestions"]} == {RAW, MASK, FIGURE}
+    options = definitions(root)
+    preview = client.post("/api/builder/preview", headers=headers, json=options).json
+    assert preview["tasks"][0]["roles"] == [{"id":"raw_t1", "name":"Raw T1", "matched":3},
+                                            {"id":"brain_mask", "name":"Brain mask", "matched":2},
+                                            {"id":"figure_1", "name":"Motion", "matched":2}]
+    cases = client.get("/api/builder/preview", headers=headers,
+                       query_string={"token":preview["token"], "task":"Anatomy"}).json["cases"]
+    assert [item["key"] for item in cases] == [["001","A",""], ["001","B",""], ["010","A",""]]
+    assert "figure_1" not in cases[1]["files"]
+    assert "brain_mask" not in cases[2]["files"]
+    assert cases[2]["files"]["raw_t1"] == RAW.format(subject="010", session="A")
+
+    destination = tmp_path / "workspace.yaml"
+    destination.write_text("existing file")
+    save = {"token":preview["token"], "path":str(destination)}
+    assert client.post("/api/builder/save", headers=headers, json=save).status_code == 422
+    assert destination.read_text() == "existing file"
+    destination = tmp_path / "new.yaml"
+    save["path"] = str(destination)
+    # A file added after preview changes the case/layer match.
+    new = root / MASK.format(subject="010", session="A")
+    new.write_bytes((root / MASK.format(subject="001", session="A")).read_bytes())
+    assert client.post("/api/builder/save", headers=headers, json=save).status_code == 409
+    assert not destination.exists()
+    preview = client.post("/api/builder/preview", headers=headers, json=options).json
+    save["token"] = preview["token"]
+    assert client.post("/api/builder/save", headers=headers, json=save).json["url"] == "/"
+    assert "New workspace" not in client.get("/").text
+    assert client.get("/api/workspace").json["tasks"][0]["cases"][2]["key"] == ["010","A",""]
+    yaml_doc = yaml.safe_load(destination.read_text())
+    assert yaml_doc["dataset"]["root"] == str(root)
+    assert yaml_doc["tasks"]["Anatomy"]["default_underlay"] == "raw_t1"
+    assert yaml_doc["tasks"]["Anatomy"]["default_overlays"] == ["brain_mask"]
+    assert Catalog(destination).tasks["Anatomy"]["cases"][2]["figures"]
+    assert client.get("/api/builder/folders", headers=headers).status_code == 409
+
+
+def test_builder_reports_empty_or_ambiguous_matches_and_supports_fixed_tasks(tmp_path):
+    root = tmp_path / "data"
+    create_dataset(root)
+    builder = WorkspaceBuilder(root, tmp_path / "state", tmp_path / "cache")
+    client = Client(builder, Response)
+    headers = {"X-VoxelQC-Builder":builder.token}
+    doc = definitions(root)
+    original = root / RAW.format(subject="001", session="A")
+    extra = original.with_name("sub-001_ses-A_acq-high_T1w.nii.gz")
+    extra.write_bytes(original.read_bytes())
+    doc["tasks"][0]["files"][0]["path"] = "sub-{subject}/ses-A/anat/sub-{subject}_ses-{session}_T1w.nii.gz"
+    ambiguous = client.post("/api/builder/preview", headers=headers, json=doc)
+    assert ambiguous.status_code == 422
+    assert "would include BIDS entity 'acq-high'" in ambiguous.json["error"]
+    doc["tasks"][0]["files"][0]["path"] = "sub-{subject}/ses-A/anat/sub-{subject}_ses-{session}_acq-high_T1w.nii.gz"
+    corrected = client.post("/api/builder/preview", headers=headers, json=doc).json
+    assert corrected["tasks"][0]["roles"][0]["matched"] == 1
+    doc["tasks"] = [{"name":"Missing", "files":[{"key":"1", "name":"Missing", "path":"missing.nii.gz", "kind":"image"}],
+                     "underlay":"1", "overlays":[]}]
+    preview = client.post("/api/builder/preview", headers=headers, json=doc).json
+    assert preview["tasks"][0]["cases"] == 0
+    assert client.post("/api/builder/save", headers=headers,
+                       json={"token":preview["token"], "path":str(tmp_path / "missing.yaml")}).status_code == 422
+    doc["tasks"][0]["files"][0]["path"] = RAW.format(subject="001", session="A")
+    fixed = client.post("/api/builder/preview", headers=headers, json=doc).json
+    assert fixed["tasks"][0]["scope"] == "direct"
+    assert fixed["tasks"][0]["cases"] == 1
+
+
+def test_discovery_cancel_and_retry(tmp_path, monkeypatch):
+    from voxelqc import workspace_builder
+    started = Event()
+    original = workspace_builder.discover_files
+
+    def block(root, stop, progress):
+        started.set()
+        assert stop.wait(5)
+        raise InterruptedError
+
+    monkeypatch.setattr(workspace_builder, "discover_files", block)
+    builder = WorkspaceBuilder(tmp_path, tmp_path / "state", tmp_path / "cache")
+    client = Client(builder, Response)
+    headers = {"X-VoxelQC-Builder":builder.token}
+    assert client.post("/api/builder/discovery", json={"root":str(tmp_path)}, headers=headers).status_code == 200
+    assert started.wait(5)
+    assert client.post("/api/builder/discovery/cancel", json={}, headers=headers).json["state"] == "cancelling"
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        if client.get("/api/builder/discovery", headers=headers).json["state"] == "cancelled":
+            break
+        time.sleep(.02)
+    assert client.get("/api/builder/discovery", headers=headers).json["state"] == "cancelled"
+    monkeypatch.setattr(workspace_builder, "discover_files", original)
+    assert client.post("/api/builder/discovery", json={"root":str(tmp_path)}, headers=headers).status_code == 200

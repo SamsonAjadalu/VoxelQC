@@ -1,0 +1,31 @@
+.builder { max-width: 66rem; }
+.builder > header { padding-bottom: .8rem; }
+.builder-section { display: grid; gap: .75rem; }
+.builder-section label { display: grid; gap: .25rem; font-size: .9rem; }
+.builder-actions { display: flex; align-items: end; gap: .55rem; flex-wrap: wrap; }
+.builder-actions .grow { flex: 1 1 16rem; min-width: 0; }
+.builder-actions > span { align-self: center; }
+.builder-section input, .builder-section select { width: 100%; }
+.builder-section select[size] { padding: .2rem; }
+.builder-suggestions { display: grid; gap: .5rem; }
+.builder-files { display: grid; gap: .45rem; }
+.builder-file { display: grid; grid-template-columns: 4.5rem minmax(8rem, 1fr) minmax(12rem, 2fr) auto; align-items: end; gap: .5rem; padding: .6rem; border: 1px solid var(--edge); border-radius: .4rem; }
+.builder-file > span { align-self: center; font-size: .85rem; }
+.builder-view { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: .6rem; }
+.builder-view fieldset { border: 1px solid var(--edge); min-width: 0; margin: 0; padding: .35rem .6rem; border-radius: .45rem; }
+#starting-overlays { display: flex; flex-wrap: wrap; gap: .5rem; }
+#starting-overlays label { display: flex; align-items: center; }
+#starting-overlays input { width: auto; }
+.builder-table { overflow: auto; max-height: 22rem; border: 1px solid var(--edge); border-radius: .4rem; }
+.builder-table table { border-collapse: collapse; width: 100%; font-size: .83rem; text-align: left; }
+.builder-table th, .builder-table td { padding: .35rem .5rem; border-bottom: 1px solid var(--edge); vertical-align: top; min-width: 5rem; }
+.builder-table th { position: sticky; top: 0; background: #34383a; }
+.builder-table td.muted { font-style: italic; }
+#workspace-yaml { display: block; width: 100%; margin: .5rem 0; font-family: monospace; resize: vertical; }
+#save-workspace, #preview-workspace { border-color: #74a8ae; color: var(--accent); }
+@media (max-width: 42rem) {
+  .builder-file { grid-template-columns: minmax(0, 1fr) auto; }
+  .builder-file label { grid-column: 1 / -1; }
+  .builder-file button { grid-column: 2; }
+  .builder-view { grid-template-columns: minmax(0,1fr); }
+}

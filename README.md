@@ -48,6 +48,8 @@ Leave the command running. When the terminal prints **Running on**, open <http:/
 
 ## Review MRI
 
+To create a workspace in your browser, run `voxelqc` and open <http://127.0.0.1:8842>. Choose a local dataset folder, review the suggested scan paths, and save the YAML. See the [workspace setup guide](docs/configuration.md#create-a-workspace-from-a-folder).
+
 Save this as `workspace.yaml`.
 
 ```yaml

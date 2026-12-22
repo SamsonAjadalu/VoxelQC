@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="voxelqc-builder" content="{{ token }}">
+  <title>New workspace · VoxelQC</title>
+  <link rel="stylesheet" href="/static/style.css">
+  <link rel="stylesheet" href="/static/workspace-builder.css">
+</head>
+<body>
+  <div class="app builder">
+    <header class="brand"><strong>VoxelQC</strong></header>
+    <main>
+      <h1>New workspace</h1>
+      <section class="panel builder-section" aria-labelledby="folder-heading">
+        <h2 id="folder-heading">Dataset folder</h2>
+        <form id="browse-form" class="builder-actions">
+          <label class="grow">Local folder<input id="folder-path" value="{{ initial }}" autocomplete="off"></label>
+          <button type="submit">Browse</button>
+          <button id="parent-folder" type="button">Parent folder</button>
+        </form>
+        <div class="builder-actions">
+          <label class="grow">Subfolders<select id="folder-list" size="4"></select></label>
+          <button id="open-folder" type="button">Open folder</button>
+        </div>
+        <p id="folder-status" role="status" class="muted"></p>
+        <div class="builder-actions">
+          <button id="find-files" type="button">Use this folder and find files</button>
+          <button id="cancel-scan" type="button" hidden>Cancel discovery</button>
+          <span id="scan-status" role="status"></span>
+        </div>
+        <ul id="scan-warnings" class="muted" hidden></ul>
+      </section>
+      <section id="task-setup" class="panel builder-section" aria-labelledby="tasks-heading" hidden>
+        <h2 id="tasks-heading">Review tasks</h2>
+        <p id="selected-root" class="muted"></p>
+        <div class="builder-actions">
+          <label class="grow">Task<select id="task-picker"></select></label>
+          <button id="add-task" type="button">Add task</button>
+          <button id="remove-task" type="button">Remove task</button>
+        </div>
+        <label>Task name<input id="task-name" autocomplete="off"></label>
+        <div class="builder-suggestions">
+          <label>Find a file pattern<input id="pattern-search" type="search" placeholder="Filter discovered paths"></label>
+          <div class="builder-actions">
+            <label class="grow">Path suggestions<select id="path-suggestions"></select></label>
+            <button id="add-suggestion" type="button">Add to task</button>
+          </div>
+          <p id="suggestion-detail" class="muted" role="status"></p>
+        </div>
+        <div id="task-files" class="builder-files"></div>
+        <div class="builder-actions">
+          <button id="add-image" type="button">Add MRI path</button>
+          <button id="add-figure" type="button">Add figure path</button>
+        </div>
+        <div id="starting-view" class="builder-view" hidden>
+          <label>Underlay<select id="starting-underlay"></select></label>
+          <fieldset><legend>Overlays</legend><div id="starting-overlays"></div></fieldset>
+          <label>Mode<select id="starting-mode"><option value="mosaic">Mosaic</option><option value="interactive">Interactive</option></select></label>
+          <label>Display<select id="starting-display"><option value="grid">View separately</option><option value="combined">Stack</option></select></label>
+        </div>
+        <p class="muted">Edit paths using {subject}, {session} and {run}. Fixed paths open a single image or can provide a shared reference.</p>
+        <div class="builder-actions">
+          <button id="preview-workspace" type="button">Preview matches</button>
+          <span id="preview-status" role="status"></span>
+        </div>
+      </section>
+      <section id="workspace-preview" class="panel builder-section" aria-labelledby="preview-heading" hidden>
+        <h2 id="preview-heading">Matched cases</h2>
+        <ul id="preview-warnings" class="muted" hidden></ul>
+        <label>Preview task<select id="preview-task"></select></label>
+        <p id="preview-counts" role="status"></p>
+        <div class="builder-table" tabindex="0" aria-label="Matched files">
+          <table id="preview-table"></table>
+        </div>
+        <div class="builder-actions">
+          <button id="preview-prev" type="button">Previous</button>
+          <span id="preview-page"></span>
+          <button id="preview-next" type="button">Next</button>
+        </div>
+        <details>
+          <summary>Workspace YAML</summary>
+          <textarea id="workspace-yaml" aria-label="Workspace YAML" rows="12" readonly></textarea>
+          <button id="download-yaml" type="button">Download YAML</button>
+        </details>
+        <form id="save-form" class="builder-actions">
+          <label class="grow">Save YAML to<input id="save-path" required autocomplete="off"></label>
+          <button id="save-workspace" type="submit">Save and open workspace</button>
+        </form>
+        <p id="save-status" role="status"></p>
+      </section>
+    </main>
+  </div>
+  <script type="module" src="/static/workspace-builder.js"></script>
+</body>
+</html>

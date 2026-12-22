@@ -2,6 +2,17 @@
 
 Save a plain-text file with a `.yaml` or `.yml` extension. Use spaces for indentation and quote paths containing placeholders. Start with the MRI example in the README. The [development guide](development.md) shows how to generate a synthetic workspace with additional examples.
 
+## Create a workspace from a folder
+
+Run `voxelqc` without a file and open the printed local address. You can start the folder browser in a particular directory with `voxelqc --root /path/to/data`.
+
+1. Browse to the dataset folder and choose **Use this folder and find files**. Discovery reports progress and can be cancelled. It suggests MRI and saved figure paths based on explicit subject, session and run identifiers or repeated folder layouts. It skips hidden entries and linked directories. Browse a linked directory directly when its contents are needed.
+2. Name the review task. Select suggestions or enter your own paths, and choose the starting underlay, overlays and view. Add more tasks if needed. Check inferred identifiers and edit the patterns when the folder or filenames have another meaning.
+3. Choose **Preview matches** to inspect the exact subject, session and run values and their file paths. Missing images are marked per case. Ambiguous path matches are reported using the same discovery rules as a YAML workspace. Correct the definitions and preview again when necessary.
+4. Open **Workspace YAML** to view or download the configuration. Choose **Save and open workspace** to create a YAML file and immediately review the dataset at the same browser address. Existing YAML files are preserved. You can reopen the saved file with `voxelqc /path/to/workspace.yaml` and edit it to add metadata, measurements or other settings.
+
+The folder browser reads paths on the computer running VoxelQC. The data stay in their original locations.
+
 ## Dataset paths and case IDs
 
 Set `dataset.root` to an absolute path or a path relative to the YAML file. Its default is the YAML file's directory. `voxelqc workspace.yaml --root /path/to/scans` overrides the configured root. A relative `--root` is resolved from the directory where you run the command. Task file paths are relative to the dataset root. An MRI image can also use a bundled reference. Restart VoxelQC after changing the YAML or the dataset's files.
