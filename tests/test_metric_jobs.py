@@ -68,6 +68,9 @@ def test_metrics_link_exact_cases_cache_and_export(metric_workspace, monkeypatch
     name = manifest["generated_metric_tables"]["MRI"]
     task, = manifest["tasks"]
     assert name in manifest["group_tables"]
+    assert "Intensity / mean" in task["generated_metric_columns"]
+    case_urls = ["/api/metrics/case/" + case["id"] for case in task["cases"]]
+    assert client.get(case_urls[0]).json["state"] == "idle"
     assert all("Intensity / mean" not in case["meta"] for case in task["cases"])
     url = "/api/group/table?task=" + name
     assert client.get(url).status_code == 202
@@ -92,6 +95,14 @@ def test_metrics_link_exact_cases_cache_and_export(metric_workspace, monkeypatch
     cases = client.get("/api/workspace").json["tasks"][0]["cases"]
     assert cases[0]["meta"]["Intensity / mean"] == "3.5"
     assert cases[0]["meta"]["site"] == "East"
+    current = client.get(case_urls[0]).json
+    assert current["state"] == "ready" and current["values"]["Intensity / mean"] == "3.5"
+    assert "site" not in current["values"]
+    assert current["review_revision"] == client.get("/api/review/" + cases[0]["id"] + "/context").json["revision"]
+    assert current["source_revisions"]["raw"] == client.get("/api/geometry/" + cases[0]["id"]).json["headers"]["raw"]["source_revision"]
+    chart_link = {"case":cases[1]["id"], "metric_task":name, "metric_revision":current["revision"]}
+    redirect = client.get("/", query_string=chart_link)
+    assert redirect.status_code == 302 and "metric_revision" not in redirect.location
     query = {"task":name}
     exported = list(csv.DictReader(io.StringIO(client.get("/api/metrics/export.csv", query_string=query).text)))
     assert exported[0]["case_id"] == cases[0]["id"]
@@ -109,7 +120,12 @@ def test_metrics_link_exact_cases_cache_and_export(metric_workspace, monkeypatch
     client = app.test_client()
     assert client.get(url).json["table_revision"] == table["table_revision"]
     save(config.parent / "001/A/02/raw.nii.gz", np.full((2, 2, 2), 50))
+    # Case navigation detects replacements before the Group QC page is opened.
+    assert client.get(case_urls[1]).json["state"] == "stale"
+    assert client.get(case_urls[0]).json["state"] == "stale"
+    assert client.get("/api/metrics/status", query_string=query).json["state"] == "stale"
     assert client.get(url).json["generated"]["state"] == "stale"
+    assert client.get("/", query_string=chart_link).status_code == 404
     assert client.get("/api/group/queue", query_string=queue_query).status_code == 409
     assert client.get("/api/metrics/export.csv", query_string=query).status_code == 409
     client.post("/api/metrics/job", json={"task":name, "action":"start"})
@@ -117,6 +133,8 @@ def test_metrics_link_exact_cases_cache_and_export(metric_workspace, monkeypatch
     assert new_table["table_revision"] != table["table_revision"]
     assert called == ["image", "mask"]
     assert new_table["rows"][1]["values"]["Intensity / mean"] == "50.0"
+    assert client.get(case_urls[1]).json["values"]["Intensity / mean"] == "50.0"
+    assert client.get("/api/metrics/export.csv", query_string={**query, "revision":current["revision"]}).status_code == 409
 
 
 def test_cancel_does_not_publish_partial_table(metric_workspace, monkeypatch):
@@ -146,3 +164,40 @@ def test_cancel_does_not_publish_partial_table(metric_workspace, monkeypatch):
     assert client.get("/api/metrics/export.csv", query_string={"task":name}).status_code == 409
     client.post("/api/metrics/job", json={"task":name, "action":"start"})
     assert wait_for_table(client, url).status_code == 200
+
+
+def test_csv_downloads_escape_formula_like_text_without_changing_source_values(metric_workspace):
+    config, state, cache = metric_workspace
+    with (config.parent / "metadata.csv").open("w", newline="") as stream:
+        csv.writer(stream).writerows([
+            ["id", "visit", "scan", "=Site", "Signed", "Other"],
+            ["001", "A", "01", "=1+1", "-2.5", "  ＝2+2"],
+            ["001", "A", "02", "West", "+3e1", "@site"],
+            ["010", "B", "01", "East", "0", "normal"],
+        ])
+    client = create_app(config, None, state, cache).test_client()
+    workspace = client.get("/api/workspace").json
+    name = workspace["generated_metric_tables"]["MRI"]
+    case = workspace["tasks"][0]["cases"][0]
+    assert client.post("/api/metrics/job", json={"task":name, "action":"start"}).status_code == 200
+    table = wait_for_table(client, "/api/group/table?task=" + name).json
+    assert table["rows"][0]["values"]["=Site"] == "=1+1"
+    query = {"task":name}
+    exported = list(csv.DictReader(io.StringIO(client.get("/api/metrics/export.csv", query_string=query).text)))
+    assert exported[0]["'=Site"] == "'=1+1"
+    assert exported[0]["Signed"] == "-2.5" and exported[1]["Signed"] == "+3e1"
+    assert exported[0]["Other"] == "'  ＝2+2"
+    assert exported[1]["Other"] == "'@site"
+    provenance = client.get("/api/metrics/provenance.json", query_string=query).json
+    assert provenance["rows"][0]["values"]["=Site"] == "=1+1"
+
+    review = "/api/review/" + case["id"]
+    revision = client.get(review + "/context").json["revision"]
+    assert client.put(review, json={"status":"Flagged", "reason":"@issue", "notes":"=1+1",
+                                    "review_revision":revision}).status_code == 200
+    assert client.get("/api/workspace").json["reviews"][case["id"]]["notes"] == "=1+1"
+    row = next(csv.DictReader(io.StringIO(client.get("/api/export.csv").text)))
+    assert row["reason"] == "'@issue" and row["notes"] == "'=1+1"
+    save(config.parent / "001/A/01/raw.nii.gz", np.full((2, 2, 2), 9))
+    history = next(csv.DictReader(io.StringIO(client.get("/api/review-history.csv").text)))
+    assert history["case_id"] == case["id"] and history["notes"] == "'=1+1"

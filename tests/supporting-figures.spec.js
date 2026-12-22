@@ -1,4 +1,6 @@
 const {test, expect} = require("@playwright/test");
+const {readFileSync, writeFileSync} = require("node:fs");
+const {join} = require("node:path");
 
 test("supporting figures follow the scan in both modes and reopen with saved flag evidence", async ({page}) => {
   const button = name => page.getByRole("button", {name, exact:true});
@@ -50,4 +52,42 @@ test("supporting figures follow the scan in both modes and reopen with saved fla
   await page.setViewportSize({width:390, height:800});
   await expect(panel).toBeVisible();
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+});
+
+test("a changed supporting figure can be reviewed again before saving a flag", async ({page, request}) => {
+  await page.goto("/");
+  await page.locator("#task").selectOption("MRI with supporting figures");
+  await expect(page.locator("#identity")).toHaveText("001");
+  const panel = page.locator("#supporting-figures details");
+  await panel.locator("summary").click();
+  await expect(panel.locator("img")).toHaveAttribute("alt", "Carpet plot");
+  const workspace = await (await request.get("/api/workspace")).json();
+  const file = join(workspace.dataset_root, "series/001-carpet.png");
+  const original = readFileSync(file);
+  try {
+    writeFileSync(file, readFileSync(join(workspace.dataset_root, "series/002-carpet.png")));
+    await expect(page.getByRole("button", {name:"Pass", exact:true})).toBeEnabled();
+    await page.getByRole("button", {name:"Flag", exact:true}).click();
+    const errors = page.locator("#review-errors");
+    await expect(errors).toContainText("The displayed supporting figure changed or is unavailable");
+    const save = errors.getByRole("button", {name:"Save current view", exact:true});
+    await save.click();
+    await expect(errors).toContainText("Reopen the supporting figure to load its current version");
+    await page.getByRole("button", {name:"Next case"}).click();
+    await save.click();
+    await expect(errors).toContainText("Return to this case");
+    const refreshed = page.waitForResponse(response => response.url().endsWith("/001-carpet.png") && response.ok());
+    await page.getByRole("button", {name:"Previous case"}).click();
+    const revision = (await (await refreshed).allHeaders()).etag.replaceAll('"', '');
+    await expect(panel.locator("img")).toHaveAttribute("alt", "Carpet plot");
+    await expect(page.getByRole("button", {name:"Pass", exact:true})).toBeEnabled();
+    const saved = page.waitForResponse(response => response.request().method() === "PUT" && response.url().includes("/api/review/"));
+    await save.click();
+    const response = await saved;
+    expect(response.ok()).toBe(true);
+    expect((await response.json()).evidence.supporting_figure).toEqual({id:"figure_1", revision});
+    await expect(errors).toBeEmpty();
+  } finally {
+    writeFileSync(file, original);
+  }
 });

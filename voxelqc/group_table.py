@@ -14,6 +14,7 @@ MISSING_CELLS = {"", "na", "n/a", "nan", "null", "none", "inf", "infinity", "+in
 _NUMBER = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
 _COMMA_NUMBER = re.compile(r"[+-]?[0-9]+,[0-9]+(?:[eE][+-]?[0-9]+)?")
 _PADDED_INTEGER = re.compile(r"[+-]?0[0-9]+")
+_FORMULA_LIKE = re.compile(r"^[\s\ufeff]*[=+@\-＝＋＠－]|^[\t\r\n]")
 _ID_NAMES = {"id", "key", "index", "subject", "participant", "session", "run", "scan",
              "visit", "patient", "sample", "specimen"}
 _ASSET_SUFFIXES = FIGURE_SUFFIXES + VOLUME_SUFFIXES
@@ -26,6 +27,15 @@ def _number(value):
         if math.isfinite(number):
             return number
     return math.nan
+
+
+def spreadsheet_row(values):
+    """Prefix formula-like text in CSV exports while preserving numeric values."""
+    return [
+        "'" + value if isinstance(value, str) and _FORMULA_LIKE.match(value)
+        and not math.isfinite(_number(value)) else value
+        for value in values
+    ]
 
 
 def is_identifier_column(name, numbers=None):

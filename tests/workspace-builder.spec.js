@@ -37,7 +37,81 @@ test("the no-config CLI discovers files, previews missing layers, and opens the 
     const url = await start(["tests/serve_builder.py", root]);
     await page.goto(url);
     await expect(page.getByRole("heading", {name:"New workspace"})).toBeVisible();
-    await page.getByRole("button", {name:"Use this folder and find files"}).click();
+    const folder = page.getByLabel("Local folder");
+    const subfolders = page.getByLabel("Subfolders").locator("option");
+    await expect(subfolders).toHaveText(["sub-001", "sub-010"]);
+    const dataset = await folder.inputValue();
+    const browse = page.getByRole("button", {name:"Browse", exact:true});
+    async function checkBrowseRace(slow, latest, names) {
+      const arrived = Promise.withResolvers(), release = Promise.withResolvers();
+      const pattern = "**/api/builder/folders?*";
+      const handler = async route => {
+        if (new URL(route.request().url()).searchParams.get("path") === slow) {
+          arrived.resolve();
+          await release.promise;
+        }
+        await route.continue();
+      };
+      await page.route(pattern, handler);
+      try {
+        await folder.fill(slow);
+        await browse.click();
+        await arrived.promise;
+        await folder.fill(latest);
+        await browse.click();
+        await expect(subfolders).toHaveText(names);
+        await expect(folder).toHaveValue(latest);
+        const response = page.waitForResponse(r => new URL(r.url()).searchParams.get("path") === slow);
+        release.resolve();
+        await (await response).finished();
+        await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+        await expect(folder).toHaveValue(latest);
+        await expect(subfolders).toHaveText(names);
+        await expect(page.locator("#folder-status")).toBeEmpty();
+      } finally {
+        release.resolve();
+        await page.unroute(pattern, handler);
+      }
+    }
+    await checkBrowseRace(dataset, join(dataset, "sub-001"), ["ses-A", "ses-B"]);
+    await checkBrowseRace(join(dataset, "unavailable"), dataset, ["sub-001", "sub-010"]);
+    const find = page.getByRole("button", {name:"Use this folder and find files"});
+    const arrived = Promise.withResolvers(), release = Promise.withResolvers();
+    let held = false;
+    const discoveryPattern = "**/api/builder/discovery";
+    const holdDiscovery = async route => {
+      if (route.request().method() !== "GET" || held) return route.continue();
+      const response = await route.fetch();
+      if ((await response.json()).state === "done") {
+        held = true;
+        arrived.resolve();
+        await release.promise;
+      }
+      await route.fulfill({response});
+    };
+    await page.route(discoveryPattern, holdDiscovery);
+    try {
+      await find.click();
+      await arrived.promise;
+      await page.getByRole("button", {name:"Cancel discovery"}).click();
+      await expect(find).toBeEnabled();
+      await folder.fill(join(dataset, "sub-001"));
+      await find.click();
+      await expect(page.locator("#scan-status")).toContainText("5 supported files");
+      await expect(page.locator("#selected-root")).toHaveText(join(dataset, "sub-001"));
+      const oldResponse = page.waitForResponse(response => response.url().endsWith("/api/builder/discovery") &&
+        response.request().method() === "GET");
+      release.resolve();
+      await (await oldResponse).finished();
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      await expect(page.locator("#selected-root")).toHaveText(join(dataset, "sub-001"));
+      await expect(page.locator("#scan-status")).toContainText("5 supported files");
+    } finally {
+      release.resolve();
+      await page.unroute(discoveryPattern, holdDiscovery);
+    }
+    await folder.fill(dataset);
+    await find.click();
     await expect(page.locator("#scan-status")).toContainText("7 supported files");
     await page.getByLabel("Task name").fill("Anatomy QC");
     for (const path of [raw, mask, figure]) {

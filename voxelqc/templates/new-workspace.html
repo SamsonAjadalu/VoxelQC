@@ -18,11 +18,11 @@
         <form id="browse-form" class="builder-actions">
           <label class="grow">Local folder<input id="folder-path" value="{{ initial }}" autocomplete="off"></label>
           <button type="submit">Browse</button>
-          <button id="parent-folder" type="button">Parent folder</button>
+          <button id="parent-folder" type="button" disabled>Parent folder</button>
         </form>
         <div class="builder-actions">
           <label class="grow">Subfolders<select id="folder-list" size="4"></select></label>
-          <button id="open-folder" type="button">Open folder</button>
+          <button id="open-folder" type="button" disabled>Open folder</button>
         </div>
         <p id="folder-status" role="status" class="muted"></p>
         <div class="builder-actions">

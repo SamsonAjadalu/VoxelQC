@@ -326,7 +326,7 @@ function switchTask(name, exactCase) {
   updateCaseLink(item, Boolean(previous));
   options(
     $("sort"),
-    [["", "Subject ID"], ...caseFields.get(name).map((s) => [s, s])],
+    [["", "Subject ID"], ...visibleCaseFields(task).map((s) => [s, s])],
     sort.column,
   );
   resetView();
@@ -357,7 +357,7 @@ function setSidebar(open) {
 }
 function caseDescription(c) {
   const metric = $("sort").value;
-  return [status(c), metric && `${metric} ${c.meta[metric] || "unavailable"}`,
+  return [status(c), metric && `${metric} ${caseMetricValue(c, metric) || "unavailable"}`,
     pipelineAlerts(c).length && "Pipeline flagged"].filter(Boolean).join(", ");
 }
 function focusActiveCaseRow() {
@@ -442,7 +442,7 @@ function sidebar(rows) {
       ),
     );
     if ($("sort").value)
-      b.append(el("span", c.meta[$("sort").value] || "—", { class: "metric" }));
+      b.append(el("span", caseMetricValue(c, $("sort").value) || "—", { class: "metric" }));
     if (reviewQueue && reviewQueue.get(c.id).task !== task.name)
       b.append(el("span", reviewQueue.get(c.id).task, { class: "metric" }));
     if (pipelineAlerts(c).length)
@@ -581,16 +581,23 @@ function updateFlagFields(c, review, previous) {
 const emptyReview = () => ({status:"Unreviewed", reason:"", notes:""});
 let reviewView;
 function reviewReady(c) {
-  return reviewView?.case === c && reviewView.context &&
+  return reviewView?.case === c && reviewView.context && !metricViewMismatch(c) &&
     [...reviewView.panes.values()].some(isReady => isReady(reviewView.context.required_role));
 }
 function syncReviewReadiness() {
   const ready = item && reviewReady(item);
+  const changed = metricViewMismatch(item);
   const pass = $("pass-review");
   if (pass) pass.disabled = !ready;
+  const flag = $("flag-review");
+  if (flag) flag.disabled = changed;
   for (const select of $("rating-settings").querySelectorAll("select")) select.disabled = !ready;
   const notice = $("review-readiness");
-  if (notice) notice.hidden = Boolean(ready);
+  if (notice) {
+    notice.hidden = Boolean(ready);
+    notice.textContent = changed ? "Reload the changed scan before reviewing it." :
+      "Display the required review image to pass or score this case.";
+  }
 }
 function beginReviewView(c, signal, geometryLoaded) {
   const context = geometryLoaded ? c?.reviewContext : undefined;
@@ -726,10 +733,38 @@ async function persist(c, record, taskName, expected, contextPromise) {
     }
     const error = $(errorId) || el("div", null, {id:errorId, class:"toolbar"});
     const message = deadline.aborted ? "The server did not confirm the review in time." : e.message;
+    const staleFigure = e.status === 422 && e.message === "The displayed supporting figure changed or is unavailable";
+    error.toggleAttribute("data-stale-figure", staleFigure);
+    const feedback = el("span", `Could not save ${record.status ?? "ratings"} for ${identity(c)} (${taskName}). ${message}`);
+    const guidance = el("span", staleFigure ? "Reopen or close the supporting figure, then save the current view." : "",
+      {role:"status"});
+    guidance.hidden = !staleFigure;
     error.replaceChildren(
-      el("span", `Could not save ${record.status ?? "ratings"} for ${identity(c)} (${taskName}). ${message}`),
-      button("Retry save", () => {
-        if (reviewIntents.get(c.id) === record) save(c, record, taskName, expected, contextPromise);
+      feedback, guidance,
+      button(staleFigure ? "Save current view" : "Retry save", () => {
+        if (reviewIntents.get(c.id) !== record) return;
+        if (!staleFigure) {
+          save(c, record, taskName, expected, contextPromise);
+          return;
+        }
+        if (item !== c || task.name !== taskName) {
+          guidance.textContent = "Return to this case to review and save its current view.";
+          return;
+        }
+        const figure = supportingFigures.capture();
+        const previous = record.evidence.supporting_figure;
+        if ($("supporting-figures").querySelector("details[open]") &&
+            (!figure || (figure.id === previous.id && figure.revision === previous.revision))) {
+          guidance.textContent = "Reopen the supporting figure to load its current version, or close it.";
+          return;
+        }
+        for (const stop of stopFramePlayback) stop();
+        const evidence = captureEvidence();
+        if (!evidence) {
+          guidance.textContent = "Wait for the scan to finish loading before saving the current view.";
+          return;
+        }
+        save(c, {...record, evidence}, taskName, expected);
       }),
       button("Dismiss", () => {
         clearReviewIntent(c);
@@ -799,7 +834,10 @@ function toggleReviewStatus(c, selected) {
   const active = (failed ? undefined : intended?.status) ?? status(c);
   const next = active === selected ? "Unreviewed" : selected;
   if (next === "Flagged") for (const stop of stopFramePlayback) stop();
-  if (failed && intended.status === next) save(c, intended);
+  if (failed && intended.status === next) {
+    if (failed.hasAttribute("data-stale-figure")) failed.querySelector("button")?.click();
+    else save(c, intended);
+  }
   else {
     const record = { ...(failed ? {} : intended), status:next };
     if (next !== "Flagged") delete record.evidence;
@@ -1049,14 +1087,12 @@ function review() {
   const pass = button("Pass", () => toggleReviewStatus(c, "Passed"), s === "Passed");
   pass.id = "pass-review";
   pass.setAttribute("aria-describedby", "review-readiness");
+  const flag = button("Flag", () => toggleReviewStatus(c, "Flagged"), s === "Flagged");
+  flag.id = "flag-review";
   bar.append(
     el("strong", s),
     pass,
-    button(
-      "Flag",
-      () => toggleReviewStatus(c, "Flagged"),
-      s === "Flagged",
-    ),
+    flag,
   );
   bar.append(el("small", "Display the required review image to pass or score this case.",
     {id:"review-readiness", class:"muted"}));
@@ -1164,6 +1200,86 @@ function disclosureOpen(node, initial = false) {
   if (node.firstElementChild) node.dataset.open = node.firstElementChild.open;
   return node.dataset.open === undefined ? initial : node.dataset.open === "true";
 }
+function visibleCaseFields(t) {
+  const fields = caseFields.get(t.name);
+  return t.generated_metric_revision ? fields : fields.filter(key => !t.generated_metric_columns?.includes(key));
+}
+function metricViewMismatch(c) {
+  if (!c || c !== item || !geom) return false;
+  const metric = c.generatedMetricStatus;
+  if (!metric) return false;
+  if (c.reviewContext && metric.review_revision && metric.review_revision !== c.reviewContext.revision) return true;
+  return Object.entries(metric.source_revisions ?? {}).some(([role, revision]) =>
+    geom.headers[role] && geom.headers[role].source_revision !== revision);
+}
+function caseMetricValue(c, column) {
+  if (task.generated_metric_columns?.includes(column) && metricViewMismatch(c)) return "";
+  return c.meta[column];
+}
+function showCaseMetricStatus() {
+  metadata();
+  syncReviewReadiness();
+  const column = $("sort").value;
+  if (!item || !task.generated_metric_columns?.includes(column)) return;
+  const row = $("cases").querySelector(`[data-case-id="${item.id}"]`);
+  const badge = row?.querySelector(".metric");
+  if (badge) {
+    badge.textContent = caseMetricValue(item, column) || "—";
+    row.setAttribute("aria-description", caseDescription(item));
+  }
+}
+
+function applyGeneratedMetrics(t, fresh) {
+  const columns = t.generated_metric_columns;
+  const values = new Map((fresh?.cases ?? []).map(c => [c.id, c.meta]));
+  for (const c of t.cases) {
+    for (const column of columns) delete c.meta[column];
+    const source = values.get(c.id);
+    if (source) for (const column of columns) c.meta[column] = source[column];
+  }
+  t.generated_metric_revision = fresh?.generated_metric_revision;
+  if (!fresh) return;
+  const fields = caseFields.get(t.name);
+  for (const column of columns) if (!fields.includes(column)) fields.push(column);
+  const preferred = t.generated_metric_preferred.filter(column => !t.display_columns.includes(column));
+  t.display_columns.push(...preferred);
+  const choices = columnChoices.get(t.name);
+  if (choices) for (const column of preferred) choices.selected.add(column);
+}
+
+let metricRefresh;
+async function refreshCaseMetrics(c, t, signal) {
+  if (!c || !t.generated_metric_columns?.length || signal.aborted) return;
+  const checking = metricRefresh = {};
+  const isCurrent = () => checking === metricRefresh && !signal.aborted && item === c && task === t;
+  const previous = t.generated_metric_revision;
+  c.generatedMetricStatus = {...c.generatedMetricStatus, state:"checking"};
+  metadata();
+  let result, fresh;
+  try {
+    result = await json("/api/metrics/case/" + c.id, {signal});
+    if (!isCurrent()) return;
+    if (result.state === "ready" && result.revision !== previous) {
+      const workspace = await json("/api/workspace", {signal});
+      fresh = workspace.tasks.find(entry => entry.name === t.name && entry.generated_metric_revision === result.revision);
+      if (!fresh) result = {...result, state:"stale"};
+    }
+  } catch (error) {
+    result = {...c.generatedMetricStatus, state:"unavailable", message:error.message};
+  }
+  if (!isCurrent()) return;
+  c.generatedMetricStatus = result;
+  if (result.state !== "ready" && previous) applyGeneratedMetrics(t, null);
+  if (fresh) applyGeneratedMetrics(t, fresh);
+  if (result.state === "ready") Object.assign(c.meta, result.values);
+  if (t.generated_metric_revision !== previous) {
+    const sort = $("sort").value;
+    const fields = visibleCaseFields(t);
+    options($("sort"), [["", "Subject ID"], ...fields.map(column => [column, column])], fields.includes(sort) ? sort : "");
+    render(false);
+  } else showCaseMetricStatus();
+}
+
 function metadata() {
   const node = $("metadata");
   const wasOpen = disclosureOpen(node, true);
@@ -1172,15 +1288,38 @@ function metadata() {
   node.replaceChildren();
   if (!item || task.scope === "cohort")
     return;
-  const fields = caseFields.get(task.name);
+  const changed = metricViewMismatch(item);
+  const fields = visibleCaseFields(task).filter(key => (!changed && item.generatedMetricStatus?.state === "ready") ||
+    !task.generated_metric_columns?.includes(key));
   const generated = model.generated_metric_tables?.[task.name];
   const generatedLink = generated && el("a", "Generated QC metrics", {href:"/group?" + new URLSearchParams({
     task:generated, workspace_case:item.id, workspace_key:model.workspace_key
   })});
   if (generatedLink) generatedLink.onclick = openGroupQC;
+  const metricStatus = item.generatedMetricStatus ?? {state:"checking"};
+  const metricMessage = generated && ({
+    checking:"Checking generated QC metrics…",
+    stale:"Generated QC metrics are outdated. Recompute in Group QC.",
+    running:"QC metric calculation is running.",
+    cancelling:"QC metric calculation is being cancelled.",
+    failed:"QC metric calculation failed.",
+    cancelled:"QC metric calculation was cancelled.",
+    unavailable:"Could not check generated QC metrics.",
+  })[metricStatus.state];
+  function addMetricLink(panel) {
+    if (generatedLink) panel.append(generatedLink);
+    if (metricMessage) panel.append(el("p", [metricMessage, metricStatus.message].filter(Boolean).join(" "),
+      {class:"feedback", role:"status"}));
+    if (changed) panel.append(el("p", "The displayed scan changed on disk. Reload it before continuing the review.",
+      {class:"feedback", role:"status"}), button("Reload scan", () => {
+      geom = null;
+      void showView(new Map(), true);
+    }));
+  }
   if (!fields.length) {
     if (generatedLink) {
-      const d = panel("QC information", generatedLink);
+      const d = panel("QC information");
+      addMetricLink(d);
       d.open = wasOpen;
       node.append(d);
     }
@@ -1217,7 +1356,7 @@ function metadata() {
   });
   drawTable();
   const d = panel("QC information", table, chooser);
-  if (generatedLink) d.append(generatedLink);
+  addMetricLink(d);
   d.open = wasOpen;
   node.append(d);
 }
@@ -2719,6 +2858,7 @@ async function showView(prepared = new Map(), retryPosition = false, preserveSet
   if (!preserveSettings) refreshLayerFields = undefined;
   pending = new AbortController();
   const { signal } = pending;
+  void refreshCaseMetrics(item, task, signal);
   const priorRevision = item?.reviewContext?.revision;
   const reviewing = beginReviewView(item, signal, Boolean(geom));
   volumes = [];
@@ -2769,6 +2909,7 @@ async function showView(prepared = new Map(), retryPosition = false, preserveSet
       signal.throwIfAborted();
       geom = next;
       assetInfo();
+      if (task.generated_metric_columns?.length) showCaseMetricStatus();
     }
     const named = usesNamedLayers();
     if (named) namedView = resolveNamedLayers(task.images, geom, layerChoices());
@@ -3325,6 +3466,9 @@ async function start() {
   };
   $("csv").onclick = exportReviews;
   $("group-link").onclick = openGroupQC;
+  window.addEventListener("focus", () => {
+    if (pending) void refreshCaseMetrics(item, task, pending.signal);
+  });
   setSidebar(!narrowLayout.matches);
   $("sidebar").onclick = () => toggleSidebar(false);
   document.addEventListener("focusin", uncoverDrawerFocus);

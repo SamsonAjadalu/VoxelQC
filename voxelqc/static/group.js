@@ -161,6 +161,9 @@ function caseURL(index, returnURL = urlForGroup(), queueToken) {
     params.set("review_queue", queueToken);
     if (data.table_revision) params.set("queue_revision", data.table_revision);
     if (task !== null) params.set("queue_task", task);
+  } else if (data.generated?.state === "ready") {
+    params.set("metric_task", data.name);
+    params.set("metric_revision", data.generated.revision);
   }
   return "/?" + params;
 }
@@ -310,7 +313,11 @@ function renderMetadata() {
 function activate(index) {
   selectRow(index);
   if (index < 0) return;
-  if (data.rows[index].case_id) location.assign(caseURL(index, saveState("chart")));
+  if (data.rows[index].case_id) {
+    const url = caseURL(index, saveState("chart"));
+    if (data.generated) void openMeasuredCase(url);
+    else location.assign(url);
+  }
   else {
     saveState();
     setRowInspector(true);
@@ -864,7 +871,7 @@ function metricJobStatus(job) {
   show("download-metrics", ready);
   show("download-metric-provenance", ready);
   if (ready) {
-    const params = new URLSearchParams({task:data.name, workspace_key:data.workspace_key});
+    const params = new URLSearchParams({task:data.name, workspace_key:data.workspace_key, revision:job.revision});
     byId("download-metrics").href = "/api/metrics/export.csv?" + params;
     byId("download-metric-provenance").href = "/api/metrics/provenance.json?" + params;
   }
@@ -872,6 +879,37 @@ function metricJobStatus(job) {
 }
 
 let metricPoll;
+let metricCheck, metricNavigation;
+function checkGeneratedTable() {
+  if (metricCheck) return metricCheck;
+  if (data.generated?.state !== "ready" || byId("explorer").hidden || byId("generate-metrics").disabled)
+    return Promise.resolve(false);
+  metricCheck = (async () => {
+    try {
+      const params = new URLSearchParams({task:data.name});
+      const response = await fetchOk("/api/metrics/status?" + params, workspaceOptions(data.workspace_key));
+      const status = await response.json();
+      if (byId("explorer").hidden) return false;
+      if (status.state === "ready" && status.revision === data.generated.revision) {
+        metricJobStatus(status);
+        return true;
+      }
+      show("explorer", false);
+      location.reload();
+    } catch (error) {
+      text("generated-status", `Could not check the generated table. ${error.message}`);
+    } finally {
+      metricCheck = undefined;
+    }
+    return false;
+  })();
+  return metricCheck;
+}
+async function openMeasuredCase(url) {
+  const navigation = metricNavigation = {};
+  if (await checkGeneratedTable() && navigation === metricNavigation) location.assign(url);
+}
+
 function pollMetricJob() {
   clearTimeout(metricPoll);
   metricPoll = setTimeout(async () => {
@@ -1110,6 +1148,10 @@ byId("open-overlap").addEventListener("click",()=>activate(Number(byId("overlap-
 byId("open-case").addEventListener("click",event=>{
   if (state.row<0) return;
   event.currentTarget.href = caseURL(state.row,saveState("inspector"));
+  if (data.generated && event.button === 0 && !modified(event)) {
+    event.preventDefault();
+    void openMeasuredCase(event.currentTarget.href);
+  }
 });
 byId("preview-image").addEventListener("error",event=>{
   if (!event.target.hasAttribute("src")) return;
@@ -1227,6 +1269,7 @@ try {
   } else {
     if (data.generated) metricJobStatus(data.generated);
     await setup();
+    if (data.generated) window.addEventListener("focus", () => void checkGeneratedTable());
   }
 } catch (error) {
   text("load-status",`Could not load the group table. ${error.message}`);

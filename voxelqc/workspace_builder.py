@@ -63,13 +63,35 @@ def explicit_pattern(path):
             entity, delimiter, value = match.groups()
             parts[index] = entity + delimiter + token(entity, value)
     parts[-1] = FILE_ENTITY.sub(lambda match: match[1] + match[2] + "-" + token(match[2], match[3]), parts[-1])
+    # A bare folder can repeat an explicit filename identifier. Retain a
+    # placeholder there too, so files in that same case folder can be grouped.
+    for field in ("subject", "run"):
+        if field not in identities or any("{" + field + "}" in part for part in parts[:-1]):
+            continue
+        boundary = next((i for i, part in enumerate(parts[:-1])
+                         if "{session}" in part or "{run}" in part), len(parts) - 1)
+        candidates = [i for i, part in enumerate(parts[:-1]) if part == identities[field] and
+                      (i < boundary if field == "subject" else i > boundary)]
+        if len(candidates) == 1:
+            parts[candidates[0]] = "{" + field + "}"
     return parts, identities
+
+
+def established_folders(groups, variants):
+    """Identify the exact directories supported by an unambiguous repeated pattern."""
+    known = set()
+    for candidates in groups:
+        supported = [directory for variant, directory in candidates if len(variants[variant]) >= 2]
+        if len(supported) == 1:
+            known.add(supported[0])
+    return known
 
 
 def suggested_paths(files):
     """Suggest only explicit IDs or a repeated, unambiguous numeric/ID folder."""
     prepared, variants = [], defaultdict(set)
     warnings = []
+    known_subjects, known_runs = set(), set()
     for path in files:
         if any(char in path for char in "{}*?"):
             if len(warnings) < 10:
@@ -80,6 +102,13 @@ def suggested_paths(files):
         except ValueError as exc:
             prepared.append((path, path.split("/"), {}, [], str(exc)))
             continue
+        original = path.split("/")
+        for index, part in enumerate(parts[:-1]):
+            directory = "/".join(original[:index + 1])
+            if "{subject}" in part:
+                known_subjects.add(directory)
+            if "{run}" in part:
+                known_runs.add(directory)
         candidates = []
         if "subject" not in ids:
             # A bare directory after an explicit session/run is not a subject.
@@ -89,22 +118,24 @@ def suggested_paths(files):
                 if BARE_ID.fullmatch(part):
                     variant = "/".join([*parts[:index], "{subject}", *parts[index + 1:]])
                     variants[variant].add(part)
-                    candidates.append(variant)
+                    candidates.append((variant, "/".join(original[:index + 1])))
         prepared.append((path, parts, ids, candidates, None))
 
+    known_subjects.update(established_folders((row[3] for row in prepared), variants))
     resolved, run_variants = [], defaultdict(set)
     for path, parts, ids, candidates, problem in prepared:
         pattern, note = "/".join(parts), None
         if problem:
             note = problem + ". Choose the intended identifiers manually."
         elif "subject" not in ids:
-            supported = [candidate for candidate in candidates if len(variants[candidate]) >= 2]
+            supported = [variant for variant, directory in candidates
+                         if len(variants[variant]) >= 2 or directory in known_subjects]
             if len(supported) == 1:
                 pattern = supported[0]
-                note = "Subject inferred from repeated folders. Verify the IDs in Preview."
+                note = "Subject inferred from the dataset's case folders. Verify the IDs in Preview."
             else:
                 pattern = path
-                if ids or len(supported) > 1:
+                if ids or candidates:
                     note = "The subject folder is ambiguous. Edit the path to specify the IDs."
         runs = []
         if "{subject}" in pattern and "session" in ids and "run" not in ids:
@@ -114,19 +145,23 @@ def suggested_paths(files):
                 if re.fullmatch(r"[0-9]+", parts[index]):
                     variant = "/".join([*parts[:index], "{run}", *parts[index + 1:]])
                     run_variants[variant].add(parts[index])
-                    runs.append(variant)
+                    runs.append((variant, "/".join(path.split("/")[:index + 1])))
         resolved.append((path, pattern, note, runs))
 
+    known_runs.update(established_folders((row[3] for row in resolved), run_variants))
     grouped = {}
     for path, pattern, note, runs in resolved:
-        supported_runs = [candidate for candidate in runs if len(run_variants[candidate]) >= 2]
+        supported_runs = [variant for variant, directory in runs
+                          if len(run_variants[variant]) >= 2 or directory in known_runs]
         if len(supported_runs) == 1:
             pattern = supported_runs[0]
-            note = "Identifiers inferred from repeated folders. Verify the subject, session and run in Preview."
-        elif len(supported_runs) > 1:
-            note = "Several folders could identify the run. Edit the path to specify the intended run."
+            note = "Identifiers inferred from the dataset's case folders. Verify the subject, session and run in Preview."
+        elif runs:
+            note = "The run folder is ambiguous. Edit the path to specify the intended run."
         if pattern not in grouped:
             grouped[pattern] = {"path":pattern, "kind":asset_kind(path), "count":0, "example":path, "note":note}
+        elif note and not grouped[pattern]["note"]:
+            grouped[pattern]["note"] = note
         grouped[pattern]["count"] += 1
     suggestions = sorted(grouped.values(), key=lambda row: (-row["count"], row["path"].casefold(), row["path"]))
     if len(suggestions) > MAX_SUGGESTIONS:
@@ -274,11 +309,18 @@ def preview_summary(catalog):
     for name, task in catalog.tasks.items():
         roles = task_roles(task)
         count = dict.fromkeys(roles, 0)
+        seen = {role:set() for role in roles}
+        shared = set()
         for case in task["cases"]:
-            for role in (*case["assets"], *case.get("figures", {})):
+            for role, asset in {**case["assets"], **case.get("figures", {})}.items():
                 count[role] += 1
+                if asset in seen[role]:
+                    shared.add(role)
+                seen[role].add(asset)
         summaries.append({"name":name, "scope":task["scope"], "cases":len(task["cases"]),
-                          "roles":[{"id":role, "name":label, "matched":count[role]} for role, label in roles.items()]})
+                          "roles":[{"id":role, "name":label, "matched":count[role],
+                                    **({"shared":True} if role in shared else {})}
+                                   for role, label in roles.items()]})
     return summaries
 
 

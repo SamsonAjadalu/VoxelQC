@@ -7,6 +7,7 @@ import os
 import tempfile
 from contextlib import nullcontext
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 from threading import Event, Lock, Thread
 
@@ -14,6 +15,7 @@ import nibabel
 
 from .catalog import digest, unique_columns
 from .config import IDS
+from .group_table import spreadsheet_row
 from .imaging import Cache, version
 from .metrics import METRIC_FIELDS, METRIC_VERSION, calculate_metrics, metric_column, required_images
 
@@ -38,6 +40,18 @@ def read_json(path):
         return None
 
 
+@lru_cache(maxsize=2)
+def _read_metric_table(file_version):
+    return read_json(Path(file_version[0]))
+
+
+def read_metric_table(path):
+    try:
+        return _read_metric_table(version(path))
+    except OSError:
+        return None
+
+
 def write_json(path, data):
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
@@ -58,6 +72,7 @@ class MetricPlan:
         self.task = task
         self.specs = task["metrics"]
         self.roles = sorted({role for spec in self.specs for role in required_images(spec)})
+        self.indices = {item["id"]:index for index, item in enumerate(task["cases"])}
         self.path = directory / (digest((str(catalog.config), str(catalog.root), task["name"])) + ".json")
         metadata = list(dict.fromkeys(key for item in task["cases"] for key in item["meta"]))
         reserved = set(IDS) | {"case_id", "metric_definition_version", "source_revision"}
@@ -82,13 +97,29 @@ class MetricPlan:
     def paths(self, catalog, item):
         return {role: catalog.assets[item["assets"][role]] for role in self.roles if role in item["assets"]}
 
+    def source_revisions(self, catalog, item):
+        paths = self.paths(catalog, item)
+        return {role:stamp(paths.get(role)) for role in self.roles}
+
     def snapshot(self, catalog):
         inputs = []
         for item in self.task["cases"]:
-            paths = self.paths(catalog, item)
             inputs.append({"case_id":item["id"], "key":item["key"], "metadata":item["meta"],
-                           "sources":{role:stamp(paths.get(role)) for role in self.roles}})
+                           "sources":self.source_revisions(catalog, item)})
         return inputs
+
+    def matches_table(self, stored):
+        return (isinstance(stored, dict) and stored.get("version") == METRIC_VERSION and
+                stored.get("specs") == self.specs and stored.get("fields") == self.fields and
+                stored.get("numeric_fields") == self.numeric and stored.get("preferred_fields") == self.preferred and
+                stored.get("metric_help") == self.help and isinstance(stored.get("rows"), list) and
+                isinstance(stored.get("revision"), str))
+
+    def valid_row(self, row, item):
+        return (isinstance(row, dict) and row.get("case_id") == item["id"] and
+                isinstance(row.get("values"), dict) and set(row["values"]) == set(self.fields) and
+                all(isinstance(value, str) for value in row["values"].values()) and
+                isinstance(row.get("source_revision"), str))
 
 
 class MetricJobs:
@@ -103,6 +134,7 @@ class MetricJobs:
         self.lock = Lock()
         self.jobs = {}
         self.active = None
+        self.invalidated = {}
         reserved = set(catalog.tasks)
         for task in catalog.tasks.values():
             if not task.get("metrics"):
@@ -125,9 +157,12 @@ class MetricJobs:
                     self.sources[name][path] = stamp(path)
         self.cache = Cache(directory / "values") if self.plans else None
 
-    def snapshot(self, name):
+    def assert_sources(self, name):
         if any(stamp(path) != expected for path, expected in self.sources[name].items()):
             raise ValueError("The workspace, inventory or metadata changed. Restart VoxelQC before computing metrics.")
+
+    def snapshot(self, name):
+        self.assert_sources(name)
         plan = self.plans[name]
         inputs = plan.snapshot(self.catalog)
         return inputs, digest((METRIC_VERSION, plan.specs, plan.fields, inputs, list(self.sources[name].values())))
@@ -139,28 +174,58 @@ class MetricJobs:
         total = len(plan.task["cases"])
         if job.get("state") in {"running", "cancelling"}:
             return job, None
-        stored = read_json(plan.path)
-        if isinstance(stored, dict) and stored.get("version") == METRIC_VERSION:
+        stored = read_metric_table(plan.path)
+        if plan.matches_table(stored):
             try:
                 _, revision = self.snapshot(name)
                 rows = stored.get("rows")
-                if (stored.get("revision") == revision and stored.get("fields") == plan.fields and
-                        isinstance(rows, list) and len(rows) == total and
-                        stored.get("numeric_fields") == plan.numeric and
-                        stored.get("preferred_fields") == plan.preferred and stored.get("metric_help") == plan.help and
-                        all(isinstance(row, dict) and row.get("case_id") == item["id"] and
-                            isinstance(row.get("values"), dict) and set(row["values"]) == set(plan.fields) and
-                            all(isinstance(value, str) for value in row["values"].values()) and
-                            isinstance(row.get("source_revision"), str)
+                if (stored["revision"] == revision and len(rows) == total and
+                        all(plan.valid_row(row, item)
                             for row, item in zip(rows, plan.task["cases"], strict=True)) and
                         isinstance(stored.get("unavailable"), int)):
+                    with self.lock:
+                        self.invalidated.pop(name, None)
                     return {"state":"ready", "completed":total, "total":total,
                             "unavailable":stored["unavailable"], "revision":revision}, stored
             except (ValueError, KeyError) as exc:
                 return {"state":"failed", "completed":0, "total":total, "message":str(exc)}, None
+            with self.lock:
+                self.invalidated[name] = stored["revision"]
         if job.get("state") in {"failed", "cancelled"}:
             return job, None
         return {"state":"stale" if stored else "idle", "completed":0, "total":total}, None
+
+    def case_values(self, task, item):
+        """Validate just the requested case's measurements against its current files."""
+        name = self.by_task[task["name"]]
+        plan = self.plans[name]
+        with self.lock:
+            job = dict(self.jobs.get(name, {}))
+            invalidated = self.invalidated.get(name)
+        if job.get("state") in {"running", "cancelling"}:
+            return {"state":job["state"]}
+        try:
+            self.assert_sources(name)
+        except ValueError as exc:
+            return {"state":"stale", "message":str(exc)}
+        stored = read_metric_table(plan.path)
+        if stored is None:
+            return {"state":job["state"], "message":job.get("message", "")} if job.get("state") in {
+                "failed", "cancelled"} else {"state":"idle"}
+        if not plan.matches_table(stored) or stored["revision"] == invalidated:
+            return {"state":"stale"}
+        rows = stored["rows"]
+        index = plan.indices[item["id"]]
+        revisions = plan.source_revisions(self.catalog, item)
+        if (index >= len(rows) or not plan.valid_row(rows[index], item) or
+                rows[index]["source_revision"] != digest(revisions)):
+            with self.lock:
+                self.invalidated[name] = stored["revision"]
+            return {"state":"stale"}
+        return {"state":"ready", "revision":stored["revision"],
+                "source_revisions":{role:digest(revision) if revision is not None else None
+                                    for role, revision in revisions.items()},
+                "values":{column:rows[index]["values"][column] for column in plan.columns.values()}}
 
     def start(self, name):
         with self.lock:
@@ -263,22 +328,26 @@ class MetricJobs:
             name = self.by_task.get(task["name"])
             if name is None:
                 continue
+            plan = self.plans[name]
+            updated = {**task, "generated_metric_columns":list(plan.columns.values()),
+                       "generated_metric_preferred":plan.preferred}
+            manifest["tasks"][index] = updated
             _, result = self.inspect(name)
             if result is None:
                 continue
-            plan = self.plans[name]
             by_case = {row["case_id"]:row["values"] for row in result["rows"]}
             cases = [{**item, "meta":{**item["meta"], **{column:by_case[item["id"]][column]
                       for column in plan.columns.values()}}} for item in task["cases"]]
-            manifest["tasks"][index] = {**task, "cases":cases, "display_columns":[*task["display_columns"], *plan.preferred]}
+            updated.update(cases=cases, display_columns=[*task["display_columns"], *plan.preferred],
+                           generated_metric_revision=result["revision"])
         return manifest
 
     @staticmethod
     def export_csv(result):
         output = io.StringIO(newline="")
         writer = csv.writer(output)
-        writer.writerow(["case_id", "metric_definition_version", "source_revision", *result["fields"]])
+        writer.writerow(spreadsheet_row(["case_id", "metric_definition_version", "source_revision", *result["fields"]]))
         for row in result["rows"]:
-            writer.writerow([row["case_id"], result["version"], row["source_revision"],
-                             *(row["values"][field] for field in result["fields"])])
+            writer.writerow(spreadsheet_row([row["case_id"], result["version"], row["source_revision"],
+                                             *(row["values"][field] for field in result["fields"])]))
         return output.getvalue()

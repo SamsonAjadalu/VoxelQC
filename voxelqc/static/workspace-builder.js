@@ -5,6 +5,7 @@ const token = document.querySelector('meta[name="voxelqc-builder"]').content;
 const endpoint = "/api/builder/";
 const tasks = [];
 let current, chosenRoot, browsedRoot, parentFolder, suggestions = [], discovered = [], scanTimer;
+let browseRevision = 0, scanRevision = 0;
 let nextId = 0, preview, revision = 0, page = 0, pageRequest = 0, previewing = false, previousSavePath;
 
 async function api(path, body) {
@@ -40,9 +41,11 @@ function invalidatePreview() {
 }
 
 async function browse(path) {
+  const attempt = ++browseRevision;
   status("folder-status", "Opening folder…");
   try {
     const result = await api("folders?" + new URLSearchParams({path}));
+    if (attempt !== browseRevision) return;
     browsedRoot = result.path;
     parentFolder = result.parent;
     $("folder-path").value = browsedRoot;
@@ -53,10 +56,15 @@ async function browse(path) {
       ? `Showing ${result.names.length} of ${result.count} subfolders. Enter a folder path to open the others.`
       : result.count ? "" : "No subfolders");
   } catch (error) {
-    status("folder-status", error.message);
+    if (attempt === browseRevision) status("folder-status", error.message);
   }
 }
 $("browse-form").onsubmit = event => {event.preventDefault(); browse($("folder-path").value);};
+$("folder-path").addEventListener("input", () => {
+  // Typing or choosing a different folder supersedes any pending listing.
+  browseRevision++;
+  status("folder-status", "");
+});
 $("parent-folder").onclick = () => browse(parentFolder);
 function openFolder() {
   if ($("folder-list").value) browse(folderJoin(browsedRoot, $("folder-list").value));
@@ -94,12 +102,15 @@ function displayScan(result) {
   }
   return busy;
 }
-function pollScan() {
+function pollScan(attempt) {
   clearTimeout(scanTimer);
   scanTimer = setTimeout(async () => {
     try {
-      if (displayScan(await api("discovery"))) pollScan();
+      const result = await api("discovery");
+      if (attempt !== scanRevision) return;
+      if (displayScan(result)) pollScan(attempt);
     } catch (error) {
+      if (attempt !== scanRevision) return;
       status("scan-status", error.message);
       $("find-files").disabled = false;
       $("cancel-scan").hidden = true;
@@ -107,19 +118,32 @@ function pollScan() {
   }, 350);
 }
 $("find-files").onclick = async () => {
+  const attempt = ++scanRevision;
+  clearTimeout(scanTimer);
   $("find-files").disabled = true;
   try {
     warnings("scan-warnings", []);
-    if (displayScan(await api("discovery", {root:$("folder-path").value}))) pollScan();
+    const result = await api("discovery", {root:$("folder-path").value});
+    if (attempt === scanRevision && displayScan(result)) pollScan(attempt);
   } catch (error) {
+    if (attempt !== scanRevision) return;
     status("scan-status", error.message);
     $("find-files").disabled = false;
   }
 };
 $("cancel-scan").onclick = async () => {
+  const attempt = ++scanRevision;
+  clearTimeout(scanTimer);
+  $("cancel-scan").disabled = true;
   try {
-    if (displayScan(await api("discovery/cancel", {}))) pollScan();
-  } catch (error) { status("scan-status", error.message); }
+    const result = await api("discovery/cancel", {});
+    if (attempt === scanRevision && displayScan(result)) pollScan(attempt);
+  } catch (error) {
+    if (attempt !== scanRevision) return;
+    status("scan-status", error.message);
+    $("cancel-scan").disabled = false;
+    pollScan(attempt);
+  }
 };
 
 function addTask() {
@@ -260,7 +284,7 @@ async function previewPage() {
   const request = ++pageRequest, currentPreview = preview;
   const task = preview.tasks.find(row => row.name === $("preview-task").value);
   status("preview-counts", `${task.cases.toLocaleString()} ${task.scope === "case" ? "cases" : "fixed sets"} · ` +
-    task.roles.map(role => `${role.name} ${role.matched}/${task.cases} found`).join(" · "));
+    task.roles.map(role => `${role.name} ${role.matched}/${task.cases} found${role.shared ? " (shared across cases)" : ""}`).join(" · "));
   $("preview-prev").disabled = true;
   $("preview-next").disabled = true;
   $("preview-table").replaceChildren();
@@ -349,6 +373,10 @@ $("save-form").onsubmit = async event => {
 };
 
 await browse($("folder-path").value);
+const initialScan = scanRevision;
 try {
-  if (displayScan(await api("discovery"))) pollScan();
-} catch (error) { status("scan-status", error.message); }
+  const result = await api("discovery");
+  if (initialScan === scanRevision && displayScan(result)) pollScan(initialScan);
+} catch (error) {
+  if (initialScan === scanRevision) status("scan-status", error.message);
+}

@@ -1,4 +1,6 @@
 const {test, expect} = require("@playwright/test");
+const {copyFileSync} = require("node:fs");
+const {join} = require("node:path");
 
 test("compute a cohort from MRI images, export measurements and return to the exact scan", async ({page, request}) => {
   await page.goto("/");
@@ -36,4 +38,57 @@ test("compute a cohort from MRI images, export measurements and return to the ex
   await page.locator("#open-case").click();
   await expect(page.locator("#identity")).toHaveText("002");
   await expect(page.locator("#metadata")).toContainText("Temporal / mean_tsnr");
+
+  // Replace one measured scan while the viewer and the chart are open.
+  const chart = await page.context().newPage();
+  const name = "Measure series · Generated QC metrics";
+  await chart.goto("/group?" + new URLSearchParams({task:name}));
+  await expect(chart.locator("#explorer")).toBeVisible();
+  await page.locator("#sort").selectOption("Temporal / mean_tsnr");
+  await page.getByRole("button", {name:"Previous case"}).click();
+  await expect(page.locator("#identity")).toHaveText("001");
+  const workspace = await (await request.get("/api/workspace")).json();
+  copyFileSync(join(workspace.dataset_root, "series/002-named-processed.nii.gz"),
+    join(workspace.dataset_root, "metrics-series/002-raw.nii.gz"));
+  await page.getByRole("button", {name:"Next case"}).click();
+  await expect(page.locator("#identity")).toHaveText("002");
+  await expect(page.locator("#metadata")).toContainText("Generated QC metrics are outdated");
+  await expect(page.locator("#metadata")).not.toContainText("Temporal / mean_tsnr");
+  await expect(page.locator("#sort")).toHaveValue("");
+  if (await chart.locator("#explorer").isVisible()) {
+    await chart.locator("#row-select").selectOption("1");
+    await chart.locator("#open-case").click();
+  }
+  await expect(chart.locator("#generated-status")).toContainText("The inputs changed");
+  await expect(chart.locator("#explorer")).toBeHidden();
+  await chart.getByRole("button", {name:"Compute metrics", exact:true}).click();
+  await expect(chart.locator("#explorer")).toBeVisible();
+  const updated = await (await request.get("/api/group/table?" + new URLSearchParams({task:name}))).json();
+  expect(updated.table_revision).not.toBe(table.table_revision);
+  await page.getByRole("button", {name:"Previous case"}).click();
+  await expect(page.locator("#metadata")).toContainText("Temporal / mean_tsnr");
+  await page.getByRole("button", {name:"Next case"}).click();
+  await expect(page.locator("#metadata")).toContainText("Temporal / mean_tsnr");
+
+  // A new table can also arrive while the previously measured image stays on screen.
+  await expect(page.getByRole("button", {name:"Pass", exact:true})).toBeEnabled();
+  copyFileSync(join(workspace.dataset_root, "series/002-raw.nii.gz"),
+    join(workspace.dataset_root, "metrics-series/002-raw.nii.gz"));
+  await chart.locator("#generate-metrics").click();
+  await expect.poll(async () => {
+    const latest = await (await request.get("/api/group/table?" + new URLSearchParams({task:name}))).json();
+    return latest.generated.state === "ready" && latest.table_revision !== updated.table_revision;
+  }).toBe(true);
+  await expect(chart.locator("#generated-status")).toContainText("Metrics available · 2 cases");
+  await expect(chart.locator("#explorer")).toBeVisible();
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect(page.locator("#metadata")).toContainText("The displayed scan changed on disk");
+  await expect(page.locator("#metadata")).not.toContainText("Temporal / mean_tsnr");
+  await expect(page.getByRole("button", {name:"Pass", exact:true})).toBeDisabled();
+  await expect(page.getByRole("button", {name:"Flag", exact:true})).toBeDisabled();
+  await page.getByRole("button", {name:"Reload scan", exact:true}).click();
+  await expect(page.locator("#metadata")).toContainText("Temporal / mean_tsnr");
+  await expect(page.locator("#metadata")).not.toContainText("The displayed scan changed on disk");
+  await expect(page.getByRole("button", {name:"Pass", exact:true})).toBeEnabled();
+  await chart.close();
 });

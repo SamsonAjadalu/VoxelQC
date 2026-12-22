@@ -17,6 +17,7 @@ from werkzeug.exceptions import HTTPException
 
 from .catalog import Catalog, digest
 from .config import mosaic
+from .group_table import spreadsheet_row
 from .group_workspace import GroupExplorer, TableCatalog, group_table_choices, workspace_key, workspace_tables
 from .imaging import (Cache, geometry, header, named_geometry, series_frame, settings_for, validate_layer_settings,
                       validate_payload, version)
@@ -341,6 +342,17 @@ def create_app(config, root, state, cache_dir, *, progress=None):
             query = request.args.copy()
             query["case"] = replacement
             return redirect(url_for("index") + "?" + urlencode(list(query.items(multi=True))))
+        if case_id is not None and ("metric_task" in request.args or "metric_revision" in request.args):
+            metric_task = request.args.get("metric_task")
+            status = metrics.inspect(metric_task)[0] if metric_task in metrics.plans else {}
+            if status.get("state") != "ready" or status.get("revision") != request.args.get("metric_revision"):
+                return unavailable_case("The generated QC table changed. Reopen Group QC and use the current measurements")
+            # Verify the incoming chart link once. Ordinary case bookmarks and
+            # later independent reviews have their own input-version checks.
+            query = request.args.copy()
+            query.pop("metric_task", None)
+            query.pop("metric_revision", None)
+            return redirect(url_for("index") + "?" + urlencode(list(query.items(multi=True))))
         revision = request.args.get("queue_revision")
         if case_id is not None and "review_queue" in request.args and revision is not None:
             queue_task = request.args.get("queue_task")
@@ -409,13 +421,33 @@ def create_app(config, root, state, cache_dir, *, progress=None):
             return jsonify(metrics.cancel(name))
         abort(400, "Choose start or cancel")
 
+    @app.get("/api/metrics/status")
+    def metric_status():
+        assert_current_source()
+        name = request.args.get("task")
+        if name not in metrics.plans:
+            abort(404, "Choose a task with configured QC metrics")
+        return jsonify(metrics.inspect(name)[0])
+
+    @app.get("/api/metrics/case/<id>")
+    def case_metrics(id):
+        assert_current_source()
+        if id not in catalog.cases:
+            abort(404)
+        task, item = catalog.cases[id]
+        if task["name"] not in metrics.by_task:
+            abort(404, "No QC metrics are configured for this case")
+        _, paths = case(id)
+        result = metrics.case_values(task, item)
+        return jsonify(**result, review_revision=review_source(task, paths))
+
     def generated_result():
         assert_current_source()
         name = request.args.get("task")
         if name not in metrics.plans:
             abort(404, "Choose a task with configured QC metrics")
         _, result = metrics.inspect(name)
-        if result is None:
+        if result is None or (request.args.get("revision") is not None and request.args["revision"] != result["revision"]):
             abort(409, "Current QC metrics are unavailable. Compute them in Group QC.")
         return result
 
@@ -671,8 +703,8 @@ def create_app(config, root, state, cache_dir, *, progress=None):
 
         def add(id, revision, status, reason, notes, evidence, ratings):
             task, item = catalog.cases.get(id, ({}, {}))
-            writer.writerow([id, task.get("name", ""), *item.get("key", ("", "", "")), revision, status, reason, notes,
-                             evidence or "", ratings or ""])
+            writer.writerow(spreadsheet_row([id, task.get("name", ""), *item.get("key", ("", "", "")),
+                                             revision, status, reason, notes, evidence or "", ratings or ""]))
 
         with closing(sqlite3.connect(db)) as con:
             con.execute("BEGIN")
@@ -803,7 +835,7 @@ def create_app(config, root, state, cache_dir, *, progress=None):
             header.extend(["source_table", "table_row", "case_id"])
         pipeline_columns = ["pipeline_flagged", "pipeline_flags"] if has_flag_lists else []
         rating_columns = rating_export_columns(catalog.tasks.values(), records.values())
-        writer.writerow([*header, "evidence", *pipeline_columns, *rating_columns])
+        writer.writerow(spreadsheet_row([*header, "evidence", *pipeline_columns, *rating_columns]))
         for id, (task, item) in catalog.cases.items():
             if task["scope"] == "case":
                 record = records.get(id, {})
@@ -818,6 +850,6 @@ def create_app(config, root, state, cache_dir, *, progress=None):
                     alerts = pipeline_flags.get(id, [])
                     row.extend(["true" if alerts else "false", json.dumps(alerts, ensure_ascii=False) if alerts else ""])
                 row.extend(rating_export_values(record, rating_columns))
-                writer.writerow(row)
+                writer.writerow(spreadsheet_row(row))
         return Response(out.getvalue(), mimetype="text/csv", headers={"Content-Disposition": "attachment; filename=voxelqc_reviews.csv"})
     return app

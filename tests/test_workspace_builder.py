@@ -56,6 +56,51 @@ def test_suggestions_preserve_bids_labels_and_use_only_supported_bare_patterns()
     assert "reserved character" in warnings[0]
 
 
+def test_sparse_assets_follow_subject_and_run_folders_already_established_by_other_images(tmp_path):
+    files = [
+        "001/t1.nii.gz", "002/t1.nii.gz", "001/mask.nii.gz", "001/report.png",
+        "sub-003/ses-A/01/raw.nii.gz", "sub-003/ses-A/02/raw.nii.gz",
+        "sub-003/ses-A/01/motion.png",
+        "004/sub-004_T1w.nii.gz", "004/carpet.png", "templates/reference.nii.gz",
+    ]
+    for relative in files:
+        path = tmp_path / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.suffix == ".png":
+            Image.new("RGB", (4, 4), "blue").save(path)
+        else:
+            nib.save(nib.Nifti1Image(np.ones((2, 2, 2)), np.eye(4)), path)
+    suggestions, _ = suggested_paths(files)
+    patterns = {entry["path"]:entry["count"] for entry in suggestions}
+    assert patterns["{subject}/t1.nii.gz"] == 2
+    assert patterns["{subject}/mask.nii.gz"] == 1
+    assert patterns["{subject}/report.png"] == 1
+    assert patterns["sub-{subject}/ses-{session}/{run}/raw.nii.gz"] == 2
+    assert patterns["sub-{subject}/ses-{session}/{run}/motion.png"] == 1
+    assert patterns["{subject}/sub-{subject}_T1w.nii.gz"] == 1
+    assert patterns["{subject}/carpet.png"] == 1
+    assert patterns["templates/reference.nii.gz"] == 1
+
+    builder = WorkspaceBuilder(tmp_path, tmp_path / "state", tmp_path / "cache")
+    client = Client(builder, Response)
+    headers = {"X-VoxelQC-Builder":builder.token}
+    doc = {"root":str(tmp_path), "tasks":[{"name":"Anatomy", "underlay":"t1", "overlays":["mask", "template"],
+        "files":[
+            {"key":"t1", "kind":"image", "name":"Raw T1", "path":"{subject}/t1.nii.gz"},
+            {"key":"mask", "kind":"image", "name":"Mask", "path":"{subject}/mask.nii.gz"},
+            {"key":"template", "kind":"image", "name":"Reference", "path":"templates/reference.nii.gz"},
+            {"key":"report", "kind":"figure", "name":"Report", "path":"{subject}/report.png"},
+        ]}]}
+    preview = client.post("/api/builder/preview", headers=headers, json=doc).json
+    roles = {role["id"]:role for role in preview["tasks"][0]["roles"]}
+    assert roles["mask"]["matched"] == roles["figure_1"]["matched"] == 1
+    assert roles["reference"]["matched"] == 2 and roles["reference"]["shared"] is True
+    rows = client.get("/api/builder/preview", headers=headers,
+                      query_string={"token":preview["token"], "task":"Anatomy"}).json["cases"]
+    assert rows[1]["key"] == ["002", "", ""]
+    assert rows[1]["files"] == {"raw_t1":"002/t1.nii.gz", "reference":"templates/reference.nii.gz"}
+
+
 def definitions(root):
     return {"root":str(root), "tasks":[{
         "name":"Anatomy", "mode":"interactive", "display":"grid", "underlay":"1", "overlays":["2"],

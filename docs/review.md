@@ -51,6 +51,8 @@ When the task supplies an imported flag list, **Pipeline flagged** shows its ava
 
 **Export image** saves the selected panels at their source PNG or canvas resolution. **Export QC results** writes a CSV of the workspace's reviewable cases and their current decisions. Saved evidence and active flag details are included where applicable.
 
+CSV downloads prefix formula-like text with an apostrophe for spreadsheet use. The saved reviews, in-app metadata and generated metric provenance retain the original values.
+
 Review records are stored in SQLite under `~/.local/share/voxelqc`. Reopen the same workspace to resume the same reviews. If you supplied `--state`, reuse that directory. When a case opens with changed inputs, it needs a fresh review. **Previous reviews** downloads archived decisions, including older records with an unknown input version. Moving a dataset or renaming a task can change its review identity. The Mosaic and volume cache is separate under `~/.cache/voxelqc`, and `--cache` sets its location. On first voxel-signal use, a compressed run can take approximately its uncompressed size in cache space.
 
 ## Explore Group QC

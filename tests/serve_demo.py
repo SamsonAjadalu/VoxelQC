@@ -75,6 +75,10 @@ with TemporaryDirectory(prefix="voxelqc-browser-") as d:
     for subject, run in (("001", "01"), ("002", "02")):
         (series / f"{subject}-carpet.png").write_bytes((root / "dataset/001/visit-A/func" / run / "carpet.png").read_bytes())
     (series / "001-motion.svg").write_bytes((root / "dataset/001/visit-A/func/01/motion.svg").read_bytes())
+    metric_series = root / "dataset" / "metrics-series"
+    metric_series.mkdir()
+    for participant in ("001", "002"):
+        (metric_series / f"{participant}-raw.nii.gz").write_bytes((series / f"{participant}-raw.nii.gz").read_bytes())
     grid_images = {}
     for index in range(1, 19):
         layer = f"layer{index:02}"
@@ -261,7 +265,7 @@ with TemporaryDirectory(prefix="voxelqc-browser-") as d:
                    '    default_overlays: [processed]\n    default_display: grid\n    n_slices: 3\n    dpi: 60\n'
                    '  Measure series:\n'
                    '    images:\n'
-                   '      raw: {name: Raw series, path: "series/{subject}-raw.nii.gz"}\n'
+                   '      raw: {name: Raw series, path: "metrics-series/{subject}-raw.nii.gz"}\n'
                    '      coverage: {name: Coverage, path: "series/{subject}-mask.nii.gz"}\n'
                    '    default_display: grid\n    n_slices: 3\n    dpi: 60\n'
                    '    metrics:\n'

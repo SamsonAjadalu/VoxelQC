@@ -13,7 +13,7 @@ const exactValue = value => value.replace(/\\([\\rn])/g, (_, char) => unescaped[
 function csvCell(raw) {
   const value = String(raw ?? "");
   // Preserve numeric values, and keep spreadsheet formula-like text inert.
-  const text = /^[\s\uFEFF]*[=+@-]|^[\t\r\n]/.test(value) && parseNumber(value) === null ? "'" + value : value;
+  const text = /^[\s\uFEFF]*[=+@＝＋＠－-]|^[\t\r\n]/.test(value) && parseNumber(value) === null ? "'" + value : value;
   return `"${text.replaceAll('"', '""')}"`;
 }
 
