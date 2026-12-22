@@ -4,6 +4,8 @@
 
 Choose a task, then use **Cases** to find an identifier, filter by review status, or sort by a metric. Choose a visit or run if the case has several. Click a case row, focus the previous or next case button, or click an empty workspace area outside the scan to use **← / →** for case navigation. Reloading restores the selected task and case. Expand **Config** to see the configuration, dataset root, and how many cases had the required review image at startup. The viewer checks the image when you open each case.
 
+**Review summary** counts all cases matching the current case search or active review queue. Clear the search to restore the task totals. The review-status filter changes which cases appear in the list while the summary retains the breakdown across all three statuses.
+
 - **Mosaic** generates slices from the selected volume or volumes. Use **Viewer** to choose automatic slice selection or enter positions in millimetres. Dense mosaics can scroll within the image panel.
 - **Interactive** opens orthogonal slices. Click or drag on a slice to move the crosshair, hold **Shift** while dragging to pan, and scroll over a slice to step through it. You can also use **← / →** on a focused slice, choose **L / R**, **A / P**, or **S / I** in **Viewer**, or enter RAS coordinates and press Enter. **Viewer → Scan navigation → 3D view** opens a rotatable volume in the active pane. Your choice of Mosaic or Interactive follows you between MRI tasks in the current workspace session.
 - **Viewer** shows the active layer's colormap, **Darkest** and **Brightest** values, overlay opacity when applicable, and zoom. Use **Fit** to restore default framing and **Reset view** to restore the task defaults. Moving between cases keeps the current reading position where possible. A new subject opens with its own initial crosshair.
@@ -28,6 +30,8 @@ Paired mosaics with matching grids share slice positions and linked scrolling. D
 For a signed overlay, **Hide below magnitude** hides values near zero on both sides and **Full color at magnitude** sets where the color reaches full strength. Leave the latter blank for automatic scaling.
 
 Figure tasks show one image initially. Use **Side by side** to compare two. For larger collections, pick the two figures above the images.
+
+An MRI task can also contain saved figures. Open **Supporting figures** below the scan and choose a figure if several are configured. The choice follows the case in both viewer modes, and the divider resizes the figure panel. Missing figures are identified within that panel. A saved flag view includes the currently displayed supporting figure and checks its source revision when reopened.
 
 ## Review a time series
 

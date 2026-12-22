@@ -721,7 +721,8 @@ def create_app(config, root, state, cache_dir, *, progress=None):
             if evidence is not None and evidence != current.get("evidence"):
                 if status != "Flagged":
                     abort(400, "Only a flag can save a new view")
-                validate_evidence(evidence, task, paths)
+                figures = {role: catalog.assets[asset] for role, asset in catalog.cases[id][1].get("figures", {}).items()}
+                validate_evidence(evidence, task, paths, figures)
             if revision != review_source(task, paths):
                 abort(409, "The review inputs changed during the save. Reopen the current case.")
             assert_current_source()

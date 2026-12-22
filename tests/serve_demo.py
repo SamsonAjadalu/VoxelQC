@@ -72,6 +72,9 @@ with TemporaryDirectory(prefix="voxelqc-browser-") as d:
     (series / "001-raw.csv").write_text("movement,marked\n0.1,0\n0.2,0\n1.7,1\nNA,0\n")
     (series / "001-processed.tsv").write_text("volume\tsignal\n2\t1.8\n0\t0.3\n")
     (series / "002-raw.csv").write_text("movement,marked\n0.1,0\n0.2,0\n")
+    for subject, run in (("001", "01"), ("002", "02")):
+        (series / f"{subject}-carpet.png").write_bytes((root / "dataset/001/visit-A/func" / run / "carpet.png").read_bytes())
+    (series / "001-motion.svg").write_bytes((root / "dataset/001/visit-A/func/01/motion.svg").read_bytes())
     grid_images = {}
     for index in range(1, 19):
         layer = f"layer{index:02}"
@@ -248,6 +251,14 @@ with TemporaryDirectory(prefix="voxelqc-browser-") as d:
         overlays = ", ".join(list(grid_images)[1:])
         file.write(f'    default_underlay: layer01\n    default_overlays: [{overlays}]\n'
                    '    default_mode: interactive\n    default_display: grid\n    n_slices: 3\n    dpi: 48\n'
+                   '  MRI with supporting figures:\n'
+                   '    images:\n'
+                   '      raw: {name: Raw series, path: "series/{subject}-raw.nii.gz"}\n'
+                   '      processed: {name: Processed series, path: "series/{subject}-named-processed.nii.gz"}\n'
+                   '    figures:\n'
+                   '      - {name: Carpet plot, path: "series/{subject}-carpet.png"}\n'
+                   '      - {name: Motion plot, path: "series/{subject}-motion.svg"}\n'
+                   '    default_overlays: [processed]\n    default_display: grid\n    n_slices: 3\n    dpi: 60\n'
                    'group_qc:\n'
                    '  Anatomy measurements:\n    case_task: Anatomy\n')
     workspace_config.yaml_sections = bind(legacy_fixture_sections,

@@ -115,6 +115,7 @@ def read_workspace_options(path):
             raise ValueError(f"[{name}] images requires a YAML mapping")
         kind = "mri" if images or "underlay" in values else "figure" if figures else "group"
         slots = figures if kind == "figure" else [k for k in ("underlay", "overlay", "mask", "output") if k in values]
+        supporting_figures = figures if images else []
         if images and slots:
             raise ValueError(f"[{name}] images cannot be mixed with legacy image keys")
         if name in group_names and "case_task" not in values:
@@ -129,6 +130,8 @@ def read_workspace_options(path):
                 raise ValueError("MRI review requires case scope")
             allowed.update(RENDER | {"default_mode", "default_display", "timeline"})
             allowed.update({"images", "default_underlay", "default_overlays"} if images else {"underlay_name", "overlay_name"})
+            allowed.update(supporting_figures)
+            allowed.update(k + "_name" for k in supporting_figures)
         elif kind == "figure":
             allowed.update(k + "_name" for k in figures)
         else:
@@ -145,6 +148,12 @@ def read_workspace_options(path):
                 raise ValueError(f"[{name}] invalid file type for {k}")
         if kind == "mri" and "output" not in slots and not any(TOKEN.search(p) for ps in paths.values() for p in ps):
             scope = "direct"
+        figure_paths = {key: patterns(values[key]) for key in supporting_figures}
+        for key, alternatives in figure_paths.items():
+            if any(not p.lower().endswith(FIGURE_SUFFIXES) for p in alternatives):
+                raise ValueError(f"[{name}] invalid file type for {key}")
+            if scope == "direct" and any(TOKEN.search(p) for p in alternatives):
+                raise ValueError(f"[{name}] direct task supporting figures require fixed paths")
         if review_only := values.keys() & {"flag_list", "ratings"}:
             if scope != "case":
                 raise ValueError(f"[{name}] {', '.join(sorted(review_only))} requires case scope")
@@ -172,11 +181,16 @@ def read_workspace_options(path):
             displays.add("grid")
         if values.get("default_mode", "mosaic") not in {"mosaic", "interactive"} or values.get("default_display", "combined") not in displays:
             raise ValueError(f"[{name}] invalid default view")
-        options = {k: v for k, v in values.items() if k not in slots and k not in RENDER and k not in {"images", "timeline"}}
+        options = {k: v for k, v in values.items() if k not in slots and k not in supporting_figures and
+                   k not in RENDER and k not in {"images", "timeline"}}
         tasks[name] = task = dict(name=name, kind=kind, scope=scope, paths=paths, plots=plots, options=options,
                                   timeline_paths=timeline_paths,
                                   timelines={role: {k: v for k, v in spec.items() if k != "file"} for role, spec in timelines.items()},
                                   settings=render_settings({k: v for k, v in values.items() if k in RENDER}, name))
+        if supporting_figures:
+            task["figure_paths"] = figure_paths
+            task["supporting_figures"] = [dict(id=key, name=values.get(key + "_name", f"Figure {index}"))
+                                          for index, key in enumerate(supporting_figures, 1)]
         if images:
             underlay = values.get("default_underlay", next(iter(images)))
             overlays = values.get("default_overlays", [])

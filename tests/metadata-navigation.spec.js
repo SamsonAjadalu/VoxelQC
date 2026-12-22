@@ -33,6 +33,57 @@ test("keyboard search exposes visits in a collapsed group and reports the active
   await expect(visits.first()).toHaveAccessibleDescription("Unreviewed, expert_rating " + metric);
 });
 
+test("review summary counts the search cohort and updates when a review is saved", async ({page, request}) => {
+  const {tasks} = await (await request.get("/api/workspace")).json();
+  const cases = tasks.find(task => task.name === "Motion QC").cases;
+  const matching = cases.filter(item => item.key[0] === "001");
+  expect(matching).toHaveLength(3);
+  const saved = new Map();
+  const empty = {status:"Unreviewed", reason:"", notes:"", evidence:null};
+  async function setReview(item, record) {
+    const url = "/api/review/" + item.id;
+    const context = await (await request.get(url + "/context")).json();
+    if (!saved.has(item.id)) saved.set(item.id, context.record || empty);
+    const response = await request.put(url, {data:{...record, review_revision:context.revision}});
+    expect(response.ok(), await response.text()).toBeTruthy();
+  }
+  const count = status => page.locator("#counts .count").filter({hasText:status}).locator("strong");
+  async function expectCounts(unreviewed, passed, flagged) {
+    await expect(count("Unreviewed")).toHaveText(String(unreviewed));
+    await expect(count("Passed")).toHaveText(String(passed));
+    await expect(count("Flagged")).toHaveText(String(flagged));
+  }
+  try {
+    for (const item of cases) await setReview(item, empty);
+    await setReview(matching[0], {...empty, status:"Passed"});
+    await setReview(matching[1], {...empty, status:"Flagged"});
+    await setReview(cases.find(item => item.key[0] === "010"), {...empty, status:"Passed"});
+    await setReview(cases.find(item => item.key[0] === "020"), {...empty, status:"Flagged"});
+    await page.goto("/");
+    await page.locator("#task").selectOption("Motion QC");
+    await expectCounts(1, 2, 2);
+    const search = page.getByRole("searchbox", {name:"Find case"});
+    await search.fill("001");
+    await expectCounts(1, 1, 1);
+    await expect(page.locator("#review-summary-scope")).toHaveText("Matching search");
+    const filter = page.getByRole("combobox", {name:"Review status"});
+    await filter.selectOption("Unreviewed");
+    await expectCounts(1, 1, 1);
+    await expect(page.locator("#cases button.case")).toHaveCount(1);
+    await expect(page.locator("#identity")).toHaveText(matching[2].key.filter(Boolean).join(" / "));
+    await filter.selectOption("");
+    await page.getByRole("button", {name:"Pass", exact:true}).click();
+    await expectCounts(0, 2, 1);
+    await search.fill("unknown case");
+    await expectCounts(0, 0, 0);
+    await search.clear();
+    await expectCounts(0, 3, 2);
+    await expect(page.locator("#review-summary-scope")).toHaveText("Current QC task");
+  } finally {
+    for (const item of cases) if (saved.has(item.id)) await setReview(item, saved.get(item.id));
+  }
+});
+
 test("the column chooser and selections belong to each task across case changes", async ({page}) => {
   await page.goto("/");
   const chooser = page.locator("#metadata details details");

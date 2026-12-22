@@ -134,6 +134,18 @@ def discover_slot(scan, patterns, task_name, slot, legacy_reference=False, warni
     return found
 
 
+def matching_path(found, key, task_name, role, exact=False):
+    hits = [(sum(bool(x) for x in k), p) for k in subset_keys(key)
+            if (not exact or k == key) and (p := found.get(k))]
+    if not hits:
+        return None
+    best = max(n for n, _ in hits)
+    paths = {p for n, p in hits if n == best}
+    if len(paths) > 1:
+        raise ValueError(f"[{task_name}] ambiguous {role} for {key}")
+    return paths.pop()
+
+
 def unique_columns(fields, reserved, task_name):
     names = {}
     originals = set(fields)
@@ -234,7 +246,7 @@ class WorkspaceCatalog:
 
     def manifest(self):
         return dict(dataset=self.root.name, shared_columns=self.shared_columns, warnings=self.warnings, filenames={k: p.name for k, p in self.assets.items()}, tasks=[
-            {k: v for k, v in t.items() if k not in {"paths", "timeline_paths", "references"}} for t in self.tasks.values()])
+            {k: v for k, v in t.items() if k not in {"paths", "timeline_paths", "figure_paths", "references"}} for t in self.tasks.values()])
 
 
 class Catalog(WorkspaceCatalog):
@@ -279,6 +291,13 @@ class Catalog(WorkspaceCatalog):
                     anchors.update(key for key in slots[role] if any(key) or task["scope"] != "case")
             timelines = {role: discover_slot(scan, patterns, name, role + " timeline")
                          for role, patterns in task["timeline_paths"].items()}
+            figures = {}
+            for role, patterns in task.get("figure_paths", {}).items():
+                try:
+                    figures[role] = discover_slot(scan, patterns, name, role, warnings=self.warnings)
+                except ValueError as exc:
+                    # A supporting figure may be ambiguous independently of its MRI inputs.
+                    self.warnings.append(str(exc))
             items = task["cases"] = []
             # A coarser input shared by finer cases is a reference. Do not
             # create an extra review row for that reference alone.
@@ -302,13 +321,7 @@ class Catalog(WorkspaceCatalog):
                 item_assets = {}
                 for role, found in slots.items():
                     exact = not named and role == "output"
-                    hits = [(sum(bool(x) for x in k), p) for k in subset_keys(key) if (not exact or k == key) and (p := found.get(k))]
-                    if hits:
-                        best = max(n for n, p in hits)
-                        paths = {p for n, p in hits if n == best}
-                        if len(paths) > 1:
-                            raise ValueError(f"[{name}] ambiguous {role} for {key}")
-                        path = paths.pop()
+                    if path := matching_path(found, key, name, role, exact):
                         item_assets[role] = self.register_asset(path)
                 if task["kind"] == "mri" and not named and not direct and not {"underlay", "output"}.intersection(item_assets):
                     continue
@@ -319,6 +332,14 @@ class Catalog(WorkspaceCatalog):
                 for table, names in sources:
                     values.update((names[col], val) for col, val in table.values(key).items())
                 item = dict(id=case_id, key=key, assets=item_assets, meta=values)
+                if task.get("supporting_figures"):
+                    item["figures"] = {}
+                    for role, found in figures.items():
+                        try:
+                            if path := matching_path(found, key, name, role):
+                                item["figures"][role] = self.register_asset(path)
+                        except ValueError as exc:
+                            self.warnings.append(str(exc))
                 # A trace belongs to a single exact image case, never a coarser run.
                 item_timelines = {role: self.register_asset(found[key])
                                   for role, found in timelines.items() if role in item_assets and key in found}

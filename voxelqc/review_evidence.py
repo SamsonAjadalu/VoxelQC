@@ -3,7 +3,8 @@
 import math
 import re
 
-from .imaging import geometry, named_geometry, resampling_plan, settings_for, validate_layer_settings
+from .catalog import digest
+from .imaging import geometry, named_geometry, resampling_plan, settings_for, validate_layer_settings, version
 
 
 DISPLAY_PANES = {
@@ -19,7 +20,20 @@ def validate_resampling(evidence, headers, base, overlays):
         raise ValueError("Invalid saved view resampling")
 
 
-def validate_evidence(evidence, task, paths):
+def validate_evidence(evidence, task, paths, supporting_figures=None):
+    if isinstance(evidence, dict) and "supporting_figure" in evidence:
+        evidence = evidence.copy()
+        figure = evidence.pop("supporting_figure")
+        if (not isinstance(figure, dict) or set(figure) != {"id", "revision"} or
+                not isinstance(figure["id"], str) or not isinstance(figure["revision"], str)):
+            raise ValueError("Invalid saved supporting figure")
+        path = (supporting_figures or {}).get(figure["id"])
+        try:
+            current = digest(version(path)) if path is not None else None
+        except OSError:
+            current = None
+        if figure["revision"] != current:
+            raise ValueError("The displayed supporting figure changed or is unavailable")
     if isinstance(evidence, dict) and "timeline_revisions" in evidence:
         evidence = evidence.copy()
         revisions = evidence.pop("timeline_revisions")

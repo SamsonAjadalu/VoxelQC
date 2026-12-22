@@ -9,6 +9,7 @@ import { createNavigationHistory } from "./navigation-history.js";
 import { migrateBrowserStorage } from "./browser-storage.js";
 import { ratingLabel, showRatings } from "./ratings.js";
 import {chooseBase, initialLayerChoices, namedPaneLayers, resolveNamedLayers} from "./named-layers.js";
+import {supportingFigureViewer} from "./supporting-figures.js";
 
 migrateBrowserStorage();
 
@@ -38,6 +39,8 @@ async function json(url, opts) {
   return (await fetchForWorkspace(url, opts)).json();
 }
 const fetchForWorkspace = (url, options) => fetchOk(url, workspaceOptions(model?.workspace_key, options));
+const supportingFigures = supportingFigureViewer($("supporting-figures"),
+  (asset, signal) => fetchForWorkspace(assetUrl(asset), {signal, cache:"no-cache"}), asset => model.filenames[asset]);
 const identity = (c) => c?.label || c?.key.filter(Boolean).join(" / ") || "";
 const same = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
 const label = (t, k) =>
@@ -161,19 +164,19 @@ function redrawLayers(menu, focusId) {
   ($(focusId) || dropdown?.firstElementChild)?.focus({preventScroll:true});
 }
 
-function ordered() {
+function matchingCases() {
   if (queuedCases) return queuedCases;
   if (task.scope === "direct") return task.cases;
-  const col = $("sort").value;
   const q = $("query").value.toLowerCase().trim();
+  return task.cases.filter(c => (!pipelineQueue || pipelineAlerts(c).length) &&
+    identity(c).toLowerCase().includes(q));
+}
+function ordered() {
+  if (queuedCases || task.scope === "direct") return matchingCases();
+  const col = $("sort").value;
   const filter = $("filter").value;
-  return task.cases
-    .filter(
-      (c) =>
-        (!pipelineQueue || pipelineAlerts(c).length) &&
-        (!filter || status(c) === filter) &&
-        identity(c).toLowerCase().includes(q),
-    )
+  return matchingCases()
+    .filter(c => !filter || status(c) === filter)
     .sort((a, b) => compare(a, b, col));
 }
 function compare(a, b, col) {
@@ -465,7 +468,11 @@ function sidebar(rows) {
   updateCounts();
 }
 function updateCounts() {
-  const cases = queuedCases || task.cases;
+  const cases = matchingCases();
+  const search = Boolean($("query").value.trim());
+  $("review-summary-scope").textContent = reviewQueue ? "Review queue" : pipelineQueue
+    ? (search ? "Matching pipeline flag queue" : "Pipeline flag queue")
+    : search ? "Matching search" : "Current QC task";
   $("counts").replaceChildren(
     ...["Unreviewed", "Passed", "Flagged"].map((s) => {
       const row = el("div", null, { class: "count" });
@@ -831,9 +838,11 @@ function snapshotSettings() {
 }
 
 function captureEvidence() {
+  const supportingFigure = supportingFigures.capture();
+  const supporting = supportingFigure ? {supporting_figure:supportingFigure} : {};
   if (mosaicEvidence) {
     rememberImageOffsets();
-    return {...mosaicEvidence, zoom, ...(usesNamedLayers() ? {layers:namedSnapshot()} : {}), offsets:Object.fromEntries(
+    return {...mosaicEvidence, ...supporting, zoom, ...(usesNamedLayers() ? {layers:namedSnapshot()} : {}), offsets:Object.fromEntries(
       Object.keys(mosaicEvidence.offsets).map(role => [role, imageOffsets.get(role)]))};
   }
   if (!geom || mode !== "interactive" || !volumes.length) return;
@@ -856,6 +865,7 @@ function captureEvidence() {
     .flatMap(([role, timeline]) => timeline.revision() ? [[role, timeline.revision()]] : [])));
   const named = usesNamedLayers();
   return {display, positions, zoom, cameras, mask, settings:named ? snapshotSettings() : {...changes},
+    ...supporting,
     ...resamplingEvidence(),
     ...(Object.keys(timelineRevisions).length ? {timeline_revisions:timelineRevisions} : {}),
     ...(pagedInteractiveGrid() ? {grid_page:gridPage} : {}),
@@ -964,12 +974,12 @@ async function openEvidence(c, evidence, output) {
     for (const [role, camera] of Object.entries(evidence.cameras ?? {})) caseCameras.set(role, camera);
     volumeFrames.clear();
     for (const [role, number] of Object.entries(evidence.frames)) volumeFrames.set(role, number - 1);
-    const rendering = showView(new Map(), mode === "mosaic", false, evidence, () => {
-      output.textContent = opened;
-    });
+    const figureReady = supportingFigures.restore(evidence.supporting_figure);
+    const rendering = showView(new Map(), mode === "mosaic", false, evidence);
     request.view = pending;
-    const restored = await rendering;
-    if (isCurrent()) output.textContent = restored ? opened : "Could not display the saved view.";
+    const [restored, figureRestored] = await Promise.all([rendering, figureReady]);
+    if (isCurrent()) output.textContent = restored ? opened + (figureRestored ? "" :
+      " The saved supporting figure has changed or is unavailable.") : "Could not display the saved view.";
   } catch (error) {
     if (isCurrent()) output.textContent = error.message;
   } finally {
@@ -1309,6 +1319,7 @@ function render(force) {
   if (force || key !== keyShown) {
     keyShown = key;
     showTaskSource();
+    supportingFigures.show(task, item);
     void showView();
   }
 }
@@ -2129,9 +2140,11 @@ function editSettings(visibilityOnly = false) {
     }
   }
 }
-function imageUrl(role) {
-  const id = item.assets[role];
+function assetUrl(id) {
   return "/api/assets/" + id + "/" + encodeURIComponent(model.filenames[id]);
+}
+function imageUrl(role) {
+  return assetUrl(item.assets[role]);
 }
 function inactiveLayerSettings(role, signedOverlay) {
   const signed = role !== "underlay" && String(signedOverlay) === "true";
@@ -3325,7 +3338,6 @@ async function start() {
         queuedCases = Array.from(reviewQueue.values(), entry => entry.item);
         $("case-filters").hidden = true;
         $("task").disabled = true;
-        $("review-summary-scope").textContent = "Review queue";
       }
     }
     if (!reviewQueue) {

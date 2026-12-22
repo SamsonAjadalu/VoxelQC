@@ -76,6 +76,23 @@ tasks:
       - path: qc/cohort_summary.png
 ```
 
+You can also include the same `figures` list inside an MRI task. The **Supporting figures** panel opens the associated saved images below the scan in either Mosaic or Interactive mode.
+
+```yaml
+tasks:
+  Functional review:
+    images:
+      raw: {name: Raw BOLD, path: "{subject}/{session}/{run}/raw.nii.gz"}
+      processed: {name: Processed BOLD, path: "{subject}/{session}/{run}/processed.nii.gz"}
+    figures:
+      - {name: Motion trace, path: "{subject}/{session}/{run}/motion.png"}
+      - {name: Carpet plot, path: "{subject}/{session}/{run}/carpet.svg"}
+    default_overlays: [processed]
+    default_display: grid
+```
+
+The MRI images determine which cases exist. Supporting figures follow their declared case identifiers, including shared subject-level figures where the path specifies only a subject. Missing or unreadable supporting figures have their own status and the scan remains reviewable. For an MRI task with fixed image paths, use fixed supporting figure paths as well.
+
 ### View and rendering settings
 
 | Setting | Behavior |

@@ -158,6 +158,10 @@ main > .case-reserve:is(:empty, [hidden]) { display: block !important; visibilit
 .image-scroll img.magnified { cursor: grab; }
 .image-scroll:active img.magnified { cursor: grabbing; }
 .image-frame canvas { display: block; width: 100% !important; height: var(--scan-default-height) !important; }
+.supporting-figure-image { margin-top: .5rem; overflow: auto; min-width: 0;
+  height: var(--supporting-figure-height, auto); max-height: var(--supporting-figure-height, 60vh); }
+.supporting-figure-image img { display: block; max-width: 100%; height: auto; margin-inline: auto; }
+.supporting-figure-image .feedback { overflow-wrap: anywhere; }
 .image-comparison { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem .6rem; padding: .4rem .65rem; background: var(--surface); }
 .image-comparison small:empty { display: none; }
 .frame-controls { display: grid; gap: .4rem; padding: .45rem .65rem; background: var(--surface); }
