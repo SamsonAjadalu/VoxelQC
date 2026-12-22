@@ -1,5 +1,6 @@
 import argparse
 import sqlite3
+import subprocess
 import sys
 from pathlib import Path
 from time import monotonic
@@ -19,7 +20,7 @@ def port_number(value):
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Open a local VoxelQC review workspace.",
+        description="Open a VoxelQC review workspace.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("config", nargs="?", type=Path, help="YAML workspace or CSV/TSV table (omit to create a workspace)")
@@ -27,7 +28,7 @@ def main():
     parser.add_argument("--root", type=Path, help="directory for workspace assets (defaults to dataset.root or the input file directory)")
     parser.add_argument("--state", type=Path, help="review state directory (default: ~/.local/share/voxelqc)")
     parser.add_argument("--cache", type=Path, help="Mosaic cache directory (default: ~/.cache/voxelqc)")
-    parser.add_argument("--port", type=port_number, default=8842)
+    parser.add_argument("--port", type=port_number, help="preferred local port (default: 8842 for local workspaces)")
     docs = Path(__file__).resolve().parent / "docs"
     if not docs.is_dir():
         docs = docs.parent.parent / "docs"
@@ -35,6 +36,23 @@ def main():
     args = parser.parse_args()
     if args.demo and (args.config is not None or args.root is not None):
         parser.error("--demo uses its bundled workspace and asset directory")
+    if args.config is not None and args.config.suffix.lower() in {".yaml", ".yml"}:
+        from .remote_config import remote_settings
+        from .workspace_yaml import mapping, yaml_document
+        try:
+            document = mapping(yaml_document(args.config), "workspace")
+            remote = remote_settings(document.get("remote"))
+        except (OSError, ValueError) as exc:
+            parser.exit(2, f"VoxelQC: {exc}\n")
+        if remote is not None:
+            if args.state is not None or args.cache is not None:
+                parser.error("remote workspaces use private review state and cache directories under the cluster account")
+            from .remote import RemoteError, launch_remote
+            try:
+                launch_remote(remote, document, args.config, root=args.root, port=args.port)
+            except (OSError, ValueError, RemoteError, subprocess.SubprocessError) as exc:
+                parser.exit(2, f"VoxelQC: {exc}\n")
+            return
     started = monotonic()
     from werkzeug.serving import make_server
 
@@ -64,7 +82,8 @@ def main():
     if config is not None:
         for warning in app.extensions["catalog"].warnings:
             print(f"VoxelQC: {warning}", file=sys.stderr, flush=True)
-    with make_server("127.0.0.1", args.port, app, threaded=True) as server:
+    port = 8842 if args.port is None else args.port
+    with make_server("127.0.0.1", port, app, threaded=True) as server:
         print(f"Running on http://127.0.0.1:{server.port} · ready in {monotonic() - started:.1f}s", file=sys.stderr, flush=True)
         print("Press Ctrl+C to stop.", file=sys.stderr, flush=True)
         server.serve_forever()

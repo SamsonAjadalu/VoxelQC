@@ -29,6 +29,8 @@ npm test
 
 The browser suite starts a loopback server with a temporary dataset and review database. Set `VOXELQC_TEST_PORT` if its port is occupied. Run `npm run build` after changing the NiiVue integration.
 
+The remote workflow tests use simulated SSH and Slurm commands and a local, mutually authenticated TLS relay with the actual viewer. They require the `openssl` command. The live Narval acceptance test uses a synthetic workspace on the cluster. Check first-launch installation and decline, reuse on a second launch, cancellation, and independent review records for two approved accounts.
+
 ## Build and verify a wheel
 
 With uv, Node.js 24, and npm installed, build the wheel from the checkout.

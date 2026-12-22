@@ -11,7 +11,7 @@ export function supportingFigureViewer(host, fetchAsset, filename) {
     session.resize.hidden = true;
   }
 
-  function message(session, text, retry) {
+  function message(session, text, retry, action = () => void load(session)) {
     const notice = document.createElement("p");
     notice.className = "feedback";
     notice.setAttribute("role", "status");
@@ -20,12 +20,12 @@ export function supportingFigureViewer(host, fetchAsset, filename) {
     if (retry) {
       const button = document.createElement("button");
       button.textContent = retry;
-      button.onclick = () => void load(session);
+      button.onclick = action;
       session.body.append(button);
     }
   }
 
-  async function load(session, saved) {
+  async function load(session, saved, onRetry) {
     clear(session);
     if (!session.details.open) return !saved;
     const id = session.choice.selected;
@@ -67,7 +67,8 @@ export function supportingFigureViewer(host, fetchAsset, filename) {
       if (revision) session.evidence = {id, revision};
       return !saved || Boolean(revision);
     } catch (error) {
-      if (!signal.aborted) message(session, `Could not display ${figure.name}. ${error.message}`, "Retry figure");
+      if (!signal.aborted) message(session, `Could not display ${figure.name}. ${error.message}`, "Retry figure",
+        () => void load(session, saved, onRetry).then(onRetry));
       return false;
     }
   }
@@ -129,7 +130,7 @@ export function supportingFigureViewer(host, fetchAsset, filename) {
     if (choice.open) void load(session);
   }
 
-  function restore(saved) {
+  function restore(saved, onRetry) {
     const session = current;
     if (!session) return Promise.resolve(!saved);
     session.choice.open = Boolean(saved);
@@ -138,7 +139,7 @@ export function supportingFigureViewer(host, fetchAsset, filename) {
       session.choice.selected = saved.id;
       session.select.value = saved.id;
     }
-    return load(session, saved);
+    return load(session, saved, onRetry);
   }
 
   return {show, restore, capture:() => current?.details.open ? current.evidence : undefined};

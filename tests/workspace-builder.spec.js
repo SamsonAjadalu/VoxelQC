@@ -11,9 +11,10 @@ const figure = "sub-{subject}/ses-{session}/qc.png";
 
 test("the no-config CLI discovers files, previews missing layers, and opens the saved workspace", async ({page}) => {
   const root = mkdtempSync(join(tmpdir(), "voxelqc-builder-test-"));
-  const server = spawn(".venv/bin/python", ["tests/serve_builder.py", root], {stdio:["ignore", "ignore", "pipe"]});
-  try {
-    const url = await new Promise((resolve, reject) => {
+  let server;
+  function start(args) {
+    server = spawn(".venv/bin/python", args, {stdio:["ignore", "ignore", "pipe"]});
+    return new Promise((resolve, reject) => {
       let log = "";
       const timeout = setTimeout(() => reject(new Error("Builder startup timed out: " + log)), 15000);
       server.stderr.on("data", chunk => {
@@ -24,6 +25,16 @@ test("the no-config CLI discovers files, previews missing layers, and opens the 
       server.once("error", error => {clearTimeout(timeout); reject(error);});
       server.once("exit", () => {clearTimeout(timeout); reject(new Error(log));});
     });
+  }
+  async function stop() {
+    if (server && server.exitCode === null && server.signalCode === null) {
+      const exited = once(server, "exit");
+      server.kill("SIGTERM");
+      await exited;
+    }
+  }
+  try {
+    const url = await start(["tests/serve_builder.py", root]);
     await page.goto(url);
     await expect(page.getByRole("heading", {name:"New workspace"})).toBeVisible();
     await page.getByRole("button", {name:"Use this folder and find files"}).click();
@@ -61,12 +72,19 @@ test("the no-config CLI discovers files, previews missing layers, and opens the 
     await page.getByRole("button", {name:"Next case", exact:true}).click();
     await expect(page.locator("#identity")).toContainText("010");
     await expect(page.getByRole("button", {name:"Pass", exact:true})).toBeEnabled();
+    await page.getByRole("button", {name:"Pass", exact:true}).click();
+    await expect(page.locator("#reviewbar strong")).toHaveText("Passed");
+    await stop();
+    const reopened = await start(["-m", "voxelqc", destination, "--state", join(root, "state"),
+      "--cache", join(root, "cache"), "--port", "0"]);
+    await page.goto(reopened);
+    await expect(page.locator("#task")).toHaveValue("Anatomy QC");
+    await page.getByRole("button", {name:"Next case", exact:true}).click();
+    await page.getByRole("button", {name:"Next case", exact:true}).click();
+    await expect(page.locator("#identity")).toContainText("010");
+    await expect(page.locator("#reviewbar strong")).toHaveText("Passed");
   } finally {
-    if (server.exitCode === null && server.signalCode === null) {
-      const exited = once(server, "exit");
-      server.kill("SIGTERM");
-      await exited;
-    }
+    await stop();
     rmSync(root, {recursive:true, force:true});
   }
 });

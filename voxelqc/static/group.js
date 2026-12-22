@@ -899,6 +899,7 @@ async function changeMetricJob(action) {
       method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({task:data.name, action})
     }));
     const job = await response.json();
+    button.disabled = false;
     show("explorer", false);
     show("row-details-toggle", false);
     show("load-status", false);
@@ -906,9 +907,8 @@ async function changeMetricJob(action) {
     if (metricJobStatus(job)) pollMetricJob();
     else if (job.state === "ready") location.reload();
   } catch (error) {
-    text("generated-status", error.message);
-  } finally {
     button.disabled = false;
+    text("generated-status", error.message);
   }
 }
 byId("generate-metrics").onclick = () => changeMetricJob("start");

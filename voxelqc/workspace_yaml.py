@@ -193,16 +193,22 @@ def task_sections(name, definition, render_keys, section="tasks"):
     return sections
 
 
-def yaml_sections(path, render_keys):
+def yaml_document(path):
     try:
-        document = yaml.load(path.read_text(encoding="utf-8-sig"), Loader=WorkspaceLoader)
+        return yaml.load(path.read_text(encoding="utf-8-sig"), Loader=WorkspaceLoader)
     except yaml.YAMLError as exc:
         raise ValueError(f"{path}: {exc}") from exc
-    return workspace_sections(document, render_keys)
+
+
+def yaml_sections(path, render_keys):
+    return workspace_sections(yaml_document(path), render_keys)
 
 
 def workspace_sections(document, render_keys):
-    workspace = mapping(document, "workspace", {"dataset", "tasks", "metadata", "group_qc"})
+    from .remote_config import remote_settings
+    workspace = mapping(document, "workspace", {"dataset", "tasks", "metadata", "group_qc", "remote"})
+    if remote_settings(workspace.get("remote")) is not None:
+        raise ValueError("Open remote workspaces with the VoxelQC command.")
     dataset = mapping(workspace.get("dataset", {}), "dataset", {"root", "inventory"})
     dataset = {key: text(value, "dataset." + key) for key, value in dataset.items()}
     sections = {}

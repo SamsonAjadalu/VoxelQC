@@ -13,6 +13,42 @@ Run `voxelqc` without a file and open the printed local address. You can start t
 
 The folder browser reads paths on the computer running VoxelQC. The data stay in their original locations.
 
+## Remote workspace on Narval
+
+The same command can open a workspace whose scans live on Narval. Use an approved cluster account, OpenSSH and OpenSSL on your review computer, and access to Slurm and the dataset. Configure your usual SSH authentication, including multifactor authentication, before starting.
+
+```yaml
+dataset:
+  root: /project/your-allocation/scans
+remote:
+  host: your-username@narval.alliancecan.ca
+  version: "0.1.1"
+  local_port: 8896
+  account: def-your-allocation
+tasks:
+  Anatomy:
+    images:
+      t1: {name: T1, path: "{subject}/anat.nii.gz"}
+```
+
+Run `voxelqc workspace.yaml` from your computer. The launcher checks for the pinned release in a dedicated environment under your cluster home. On the first launch it asks before installing the package from compatible wheels and verifies the installation. Subsequent launches reuse the environment. Choose a release that supports your workspace settings.
+
+The job uses Slurm on a compute node. After discovery finishes, VoxelQC opens the local browser URL through an SSH forward and a mutually authenticated, encrypted session connection. The reviewer uses the same browser features as a local workspace. The scans stay on the cluster.
+
+| Remote option | Behavior |
+| --- | --- |
+| `host`, `version` | SSH host or SSH config alias and an exact published VoxelQC version. |
+| `local_port` | Preferred browser port on the reviewer's computer. Omit it or set 0 for an available port. The CLI `--port` can override it. |
+| `account` | Slurm allocation, when your account requires an explicit selection. |
+| `time`, `cpus`, `memory` | Slurm wall time, CPU cores and memory. Defaults are 2 hours, 2 CPU cores and 4 GB. |
+| `python_module` | Python environment module on the cluster, default `python/3.12`. Set it to the module your cluster provides, or null to use Python already available there. |
+
+Use an absolute dataset root on the cluster. A supplied `--root` also needs to be an absolute cluster path. Set `remote: false` or `remote.enabled: false` to use the normal local launch.
+
+Each reviewer has private review state and cache directories under their cluster account. Reopen the same local YAML path and dataset root to resume reviews. The launcher saves the staged configuration and Slurm log under `~/.local/share/voxelqc/remote` and caches generated assets under `~/.cache/voxelqc/remote`. The local `--state` and `--cache` options apply to local workspaces.
+
+Slurm queue status appears in the terminal while waiting. The terminal also prints the job ID and log path. Keep the command running during review. Ctrl+C cancels the session's Slurm job, removes its session credentials and closes the SSH connection. If the connection drops before cancellation completes, the terminal reports the job ID so its status can be checked on the cluster.
+
 ## Dataset paths and case IDs
 
 Set `dataset.root` to an absolute path or a path relative to the YAML file. Its default is the YAML file's directory. `voxelqc workspace.yaml --root /path/to/scans` overrides the configured root. A relative `--root` is resolved from the directory where you run the command. Task file paths are relative to the dataset root. An MRI image can also use a bundled reference. Restart VoxelQC after changing the YAML or the dataset's files.

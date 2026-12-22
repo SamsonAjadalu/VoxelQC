@@ -49,6 +49,8 @@ def test_cli_passes_custom_state_without_default_migration(monkeypatch, tmp_path
     monkeypatch.setattr(cli, "default_state", unexpected_migration)
     monkeypatch.setattr("voxelqc.server.create_app", create_app)
     monkeypatch.setattr("werkzeug.serving.make_server", make_server)
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "workspace.yaml").write_text("tasks: {}\n")
     monkeypatch.setattr("sys.argv", ["voxelqc", "workspace.yaml", "--state", str(custom), "--port", "0"])
     cli.main()
     stdout, stderr = capsys.readouterr()

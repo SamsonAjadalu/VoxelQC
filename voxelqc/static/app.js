@@ -904,11 +904,11 @@ function evidenceLabel(evidence, context = task) {
   return (evidence.mode === "mosaic" ? "Saved Mosaic · " : "Saved view · ") + (frames.join(" · ") || label(context, evidence.display));
 }
 
-let openingEvidence;
+let latestEvidenceRequest;
 async function openEvidence(c, evidence, output) {
   const request = {view:pending};
-  openingEvidence = request;
-  const isCurrent = () => openingEvidence === request && item === c &&
+  latestEvidenceRequest = request;
+  const isCurrent = () => latestEvidenceRequest === request && item === c &&
     pending === request.view && !request.view?.signal.aborted;
   output.textContent = "Opening saved view…";
   try {
@@ -974,19 +974,28 @@ async function openEvidence(c, evidence, output) {
     for (const [role, camera] of Object.entries(evidence.cameras ?? {})) caseCameras.set(role, camera);
     volumeFrames.clear();
     for (const [role, number] of Object.entries(evidence.frames)) volumeFrames.set(role, number - 1);
-    const figureReady = supportingFigures.restore(evidence.supporting_figure);
-    const rendering = showView(new Map(), mode === "mosaic", false, evidence);
+    let restoredView = false, restoredFigure;
+    const announceOpened = () => {
+      if (isCurrent() && restoredView && restoredFigure !== undefined)
+        output.textContent = opened + (restoredFigure ? "" : " The saved supporting figure has changed or is unavailable.");
+    };
+    const recordFigure = result => {
+      restoredFigure = result;
+      announceOpened();
+    };
+    const figureReady = supportingFigures.restore(evidence.supporting_figure, recordFigure).then(recordFigure);
+    const rendering = showView(new Map(), mode === "mosaic", false, evidence, () => {
+      // This also runs when an initially failed scan pane is retried.
+      restoredView = true;
+      announceOpened();
+    });
     request.view = pending;
-    const [restored, figureRestored] = await Promise.all([rendering, figureReady]);
-    if (isCurrent()) output.textContent = restored ? opened + (figureRestored ? "" :
-      " The saved supporting figure has changed or is unavailable.") : "Could not display the saved view.";
+    await Promise.all([rendering, figureReady]);
+    if (isCurrent() && !restoredView) output.textContent = "Could not display the saved view.";
   } catch (error) {
     if (isCurrent()) output.textContent = error.message;
   } finally {
-    if (openingEvidence === request) {
-      if (!isCurrent()) output.textContent = "";
-      openingEvidence = undefined;
-    }
+    if (latestEvidenceRequest === request && !isCurrent()) output.textContent = "";
   }
 }
 
@@ -1168,6 +1177,7 @@ function metadata() {
   const generatedLink = generated && el("a", "Generated QC metrics", {href:"/group?" + new URLSearchParams({
     task:generated, workspace_case:item.id, workspace_key:model.workspace_key
   })});
+  if (generatedLink) generatedLink.onclick = openGroupQC;
   if (!fields.length) {
     if (generatedLink) {
       const d = panel("QC information", generatedLink);
