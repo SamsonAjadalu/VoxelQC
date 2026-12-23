@@ -11,9 +11,10 @@ export async function fetchOk(url, options) {
   throw error;
 }
 
-export function workspaceOptions(workspace, options) {
+export function workspaceOptions(workspace, options, instance) {
   if (!workspace) return options;
   const headers = new Headers(options?.headers);
   headers.set("X-VoxelQC-Workspace", workspace);
+  if (instance) headers.set("X-VoxelQC-Workspace-Instance", instance);
   return {...options, headers};
 }

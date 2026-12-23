@@ -1,9 +1,12 @@
 import {fetchOk} from "./http.js";
+import {identifierText} from "./chart-values.js";
 
 const $ = id => document.getElementById(id);
 const token = document.querySelector('meta[name="voxelqc-builder"]').content;
+const editing = Boolean(document.querySelector('meta[name="voxelqc-editing"]'));
 const endpoint = "/api/builder/";
 const tasks = [];
+const reservedNames = new Set();
 let current, chosenRoot, browsedRoot, parentFolder, suggestions = [], discovered = [], scanTimer;
 let browseRevision = 0, scanRevision = 0;
 let nextId = 0, preview, revision = 0, page = 0, pageRequest = 0, previewing = false, previousSavePath;
@@ -49,7 +52,7 @@ async function browse(path) {
     browsedRoot = result.path;
     parentFolder = result.parent;
     $("folder-path").value = browsedRoot;
-    options($("folder-list"), result.names.map(name => [name, name]));
+    options($("folder-list"), result.names.map(name => [name, identifierText(name)]));
     $("open-folder").disabled = !result.names.length;
     $("parent-folder").disabled = parentFolder === browsedRoot;
     status("folder-status", result.count > result.names.length
@@ -77,7 +80,7 @@ function chooseRoot(root) {
   chosenRoot = root;
   discovered = [];
   renderSuggestions();
-  status("selected-root", root);
+  status("selected-root", identifierText(root));
   $("task-setup").hidden = false;
   if (!tasks.length) addTask();
   invalidatePreview();
@@ -148,7 +151,7 @@ $("cancel-scan").onclick = async () => {
 
 function addTask() {
   let number = tasks.length + 1;
-  while (tasks.some(task => task.name === `Review ${number}`)) number++;
+  while (reservedNames.has(`Review ${number}`) || tasks.some(task => task.name === `Review ${number}`)) number++;
   current = {key:String(++nextId), name:`Review ${number}`, files:[], underlay:null, overlays:[], mode:"mosaic", display:"grid"};
   tasks.push(current);
   renderTask();
@@ -186,14 +189,14 @@ function renderSuggestions() {
   const query = $("pattern-search").value.trim().toLowerCase();
   suggestions = discovered.filter(row => row.path.toLowerCase().includes(query));
   const previous = $("path-suggestions").value;
-  options($("path-suggestions"), suggestions.map(row => [row.path, `${row.path} · ${row.count} file${row.count === 1 ? "" : "s"}`]));
+  options($("path-suggestions"), suggestions.map(row => [row.path, `${identifierText(row.path)} · ${row.count} file${row.count === 1 ? "" : "s"}`]));
   if (suggestions.some(row => row.path === previous)) $("path-suggestions").value = previous;
   $("add-suggestion").disabled = !suggestions.length;
   suggestionDetail();
 }
 function suggestionDetail() {
   const row = suggestions.find(row => row.path === $("path-suggestions").value);
-  status("suggestion-detail", row ? [`Example: ${row.example}`, row.note].filter(Boolean).join(" · ")
+  status("suggestion-detail", row ? [`Example: ${identifierText(row.example)}`, row.note].filter(Boolean).join(" · ")
     : "Enter a path manually if the desired file is not listed.");
 }
 $("pattern-search").oninput = renderSuggestions;
@@ -236,8 +239,13 @@ function renderFiles() {
     const prefix = row.kind === "image" ? "MRI" : "Figure";
     const name = labelledInput("Name", row.name, value => {row.name = value; renderView(); invalidatePreview();},
       {"aria-label":`${prefix} ${index + 1} name`});
-    const path = labelledInput("Path", row.path, value => {row.path = value; invalidatePreview();},
-      {"aria-label":`${prefix} ${index + 1} path`});
+    const path = node("label", row.reference ? "Built-in reference" : "Path");
+    const pathField = node("textarea", undefined, {"aria-label":`${prefix} ${index + 1} path`,
+      rows:String(Math.min(3, row.path.split("\n").length)), autocomplete:"off"});
+    pathField.value = row.path;
+    pathField.readOnly = Boolean(row.reference);
+    pathField.oninput = () => {row.path = pathField.value; invalidatePreview();};
+    path.append(pathField);
     const remove = node("button", "Remove", {type:"button", "aria-label":`Remove ${prefix} ${index + 1}`});
     remove.onclick = () => {
       current.files.splice(index, 1);
@@ -268,7 +276,10 @@ function renderView() {
     return field;
   }));
   $("starting-mode").value = current.mode;
-  $("starting-display").value = current.display;
+  const displays = [["grid", "View separately"], ["combined", "Stack"]];
+  const additional = {underlay:"Underlay", overlay:"Overlay", side_by_side:"Side by side"};
+  if (Object.hasOwn(additional, current.display)) displays.push([current.display, additional[current.display]]);
+  options($("starting-display"), displays, current.display);
 }
 $("starting-underlay").onchange = () => {
   current.underlay = $("starting-underlay").value || null;
@@ -297,10 +308,10 @@ async function previewPage() {
     const body = node("tbody");
     for (const item of data.cases) {
       const row = node("tr");
-      for (const id of item.key) row.append(node("td", id || "—"));
+      for (const id of item.key) row.append(node("td", id ? identifierText(id) : "—"));
       for (const role of task.roles) {
-        const path = item.files[role.id];
-        row.append(node("td", path ?? "Missing", {class:path ? "" : "muted"}));
+        const path = Object.hasOwn(item.files, role.id) ? item.files[role.id] : undefined;
+        row.append(node("td", path ? identifierText(path) : "Missing", {class:path ? "" : "muted"}));
       }
       body.append(row);
     }
@@ -334,7 +345,7 @@ $("preview-workspace").onclick = async () => {
     if (!$("save-path").value || $("save-path").value === previousSavePath)
       $("save-path").value = result.save_path;
     previousSavePath = result.save_path;
-    $("save-workspace").disabled = result.tasks.some(task => !task.cases);
+    $("save-workspace").disabled = !result.can_save;
     status("save-status", $("save-workspace").disabled ? "Correct tasks with no matched files and preview again." : "");
     $("workspace-preview").hidden = false;
     status("preview-status", "Preview ready");
@@ -358,6 +369,7 @@ $("save-form").onsubmit = async event => {
   event.preventDefault();
   if (!preview) return;
   $("save-workspace").disabled = true;
+  if (editing) $("cancel-edit").disabled = true;
   $("task-setup").inert = true;
   $("folder-heading").parentElement.inert = true;
   status("save-status", "Saving and opening the workspace…");
@@ -367,11 +379,42 @@ $("save-form").onsubmit = async event => {
   } catch (error) {
     status("save-status", error.message);
     $("save-workspace").disabled = false;
+    if (editing) $("cancel-edit").disabled = false;
     $("task-setup").inert = false;
     $("folder-heading").parentElement.inert = false;
   }
 };
 
+if (editing) {
+  $("cancel-edit").onclick = async () => {
+    $("cancel-edit").disabled = true;
+    try {
+      const result = await api("cancel", {});
+      const previous = document.referrer ? new URL(document.referrer) : null;
+      if (previous?.origin === location.origin && previous.pathname + previous.search === result.url && history.length > 1)
+        history.back();
+      else location.replace(result.url);
+    } catch (error) {
+      if ([403, 409].includes(error.status)) location.replace("/");
+      else {
+        status("edit-status", error.message);
+        $("cancel-edit").disabled = false;
+      }
+    }
+  };
+  try {
+    const draft = await api("draft");
+    for (const name of draft.reserved_names) reservedNames.add(name);
+    tasks.push(...draft.tasks);
+    if (tasks.length) {
+      current = tasks.find(task => task.name === draft.selected_task) ?? tasks[0];
+      chooseRoot(draft.root);
+      renderTask();
+    }
+  } catch (error) {
+    status("edit-status", error.message);
+  }
+}
 await browse($("folder-path").value);
 const initialScan = scanRevision;
 try {

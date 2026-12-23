@@ -174,7 +174,7 @@ export function createGroupQueue(data, query, label, {onLaunch, onChange}) {
     if (task !== null) params.set("task", task);
     if (includeReviews) params.set("reviews", "1");
     return (await fetchOk("/api/group/queue?" + params, workspaceOptions(data.workspace_key,
-      {signal:AbortSignal.timeout(30_000)}))).json();
+      {signal:AbortSignal.timeout(30_000)}, data.workspace_instance))).json();
   }
   open.addEventListener("click", async () => {
     const version = filterVersion;

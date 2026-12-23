@@ -4,15 +4,22 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="voxelqc-builder" content="{{ token }}">
-  <title>New workspace · VoxelQC</title>
+  {% if editing %}<meta name="voxelqc-editing" content="true">{% endif %}
+  <title>{{ 'Edit workspace' if editing else 'New workspace' }} · VoxelQC</title>
   <link rel="stylesheet" href="/static/style.css">
   <link rel="stylesheet" href="/static/workspace-builder.css">
 </head>
 <body>
   <div class="app builder">
-    <header class="brand"><strong>VoxelQC</strong></header>
+    <header class="brand"><strong>VoxelQC</strong>
+      {% if editing %}<button id="cancel-edit" type="button">Cancel</button>{% endif %}
+    </header>
     <main>
-      <h1>New workspace</h1>
+      <h1>{{ 'Edit workspace' if editing else 'New workspace' }}</h1>
+      {% if editing %}
+      <p class="muted">{{ destination }}</p>
+      <p id="edit-status" role="status" class="muted"></p>
+      {% endif %}
       <section class="panel builder-section" aria-labelledby="folder-heading">
         <h2 id="folder-heading">Dataset folder</h2>
         <form id="browse-form" class="builder-actions">
@@ -60,7 +67,7 @@
           <label>Mode<select id="starting-mode"><option value="mosaic">Mosaic</option><option value="interactive">Interactive</option></select></label>
           <label>Display<select id="starting-display"><option value="grid">View separately</option><option value="combined">Stack</option></select></label>
         </div>
-        <p class="muted">Edit paths using {subject}, {session} and {run}. Fixed paths open a single image or can provide a shared reference.</p>
+        <p class="muted">Use {subject}, {session} and {run} in paths. Fixed paths open a single image or can provide a shared reference. Enter alternative paths on separate lines.</p>
         <div class="builder-actions">
           <button id="preview-workspace" type="button">Preview matches</button>
           <span id="preview-status" role="status"></span>
@@ -84,9 +91,12 @@
           <textarea id="workspace-yaml" aria-label="Workspace YAML" rows="12" readonly></textarea>
           <button id="download-yaml" type="button">Download YAML</button>
         </details>
+        {% if editing %}
+        <p class="muted">Reviews remain linked to their original task and scan inputs. Changed inputs or task names may need a new review. Other configured settings are preserved.</p>
+        {% endif %}
         <form id="save-form" class="builder-actions">
-          <label class="grow">Save YAML to<input id="save-path" required autocomplete="off"></label>
-          <button id="save-workspace" type="submit">Save and open workspace</button>
+          <label class="grow">{{ 'Save changes to' if editing else 'Save YAML to' }}<input id="save-path" required autocomplete="off" {% if editing %}readonly value="{{ destination }}"{% endif %}></label>
+          <button id="save-workspace" type="submit">{{ 'Save changes' if editing else 'Save and open workspace' }}</button>
         </form>
         <p id="save-status" role="status"></p>
       </section>

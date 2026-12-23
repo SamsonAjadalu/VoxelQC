@@ -9,8 +9,7 @@ const raw = "sub-{subject}/ses-{session}/anat/sub-{subject}_ses-{session}_T1w.ni
 const mask = "sub-{subject}/ses-{session}/anat/sub-{subject}_ses-{session}_mask.nii.gz";
 const figure = "sub-{subject}/ses-{session}/qc.png";
 
-test("the no-config CLI discovers files, previews missing layers, and opens the saved workspace", async ({page}) => {
-  const root = mkdtempSync(join(tmpdir(), "voxelqc-builder-test-"));
+function builderServer() {
   let server;
   function start(args) {
     server = spawn(".venv/bin/python", args, {stdio:["ignore", "ignore", "pipe"]});
@@ -33,6 +32,12 @@ test("the no-config CLI discovers files, previews missing layers, and opens the 
       await exited;
     }
   }
+  return {start, stop};
+}
+
+test("the no-config CLI discovers files, previews missing layers, and opens the saved workspace", async ({page}) => {
+  const root = mkdtempSync(join(tmpdir(), "voxelqc-builder-test-"));
+  const {start, stop} = builderServer();
   try {
     const url = await start(["tests/serve_builder.py", root]);
     await page.goto(url);
@@ -158,6 +163,114 @@ test("the no-config CLI discovers files, previews missing layers, and opens the 
     await expect(page.locator("#identity")).toContainText("010");
     await expect(page.locator("#reviewbar strong")).toHaveText("Passed");
   } finally {
+    await stop();
+    rmSync(root, {recursive:true, force:true});
+  }
+});
+
+test("edit a running YAML workspace, cancel or save, retain reviews and reject stale tabs", async ({page}) => {
+  test.setTimeout(90000);
+  const root = mkdtempSync(join(tmpdir(), "voxelqc-editor-test-"));
+  const {start, stop} = builderServer();
+  let stale;
+  async function edit() {
+    await page.locator("#workspace-source summary").click();
+    await page.getByRole("button", {name:"Edit workspace", exact:true}).click();
+    await expect(page.getByRole("heading", {name:"Edit workspace"})).toBeVisible();
+    await expect(page.getByLabel("Task name")).toHaveValue("Anatomy QC");
+  }
+  try {
+    const url = await start(["tests/serve_builder.py", root, "existing"]);
+    await page.goto(url);
+    const config = join(root, "workspace.yaml");
+    const before = readFileSync(config, "utf8");
+    await expect(page.locator("#task")).toHaveValue("Anatomy QC");
+    await page.getByRole("button", {name:"Next case", exact:true}).click();
+    await expect(page.locator("#identity")).toContainText("B");
+    await expect(page.getByRole("button", {name:"Pass", exact:true})).toBeEnabled();
+    await page.getByRole("button", {name:"Pass", exact:true}).click();
+    await expect(page.locator("#reviewbar strong")).toHaveText("Passed");
+    const originalCase = new URL(page.url()).searchParams.get("case");
+
+    await edit();
+    await expect(page.getByLabel("MRI 1 path")).toHaveValue(raw + "\nother/{subject}/{session}/scan.nii.gz");
+    await expect(page.getByLabel("MRI 1 name")).toHaveValue("Raw T1");
+    await expect(page.getByRole("combobox", {name:"Mode",exact:true})).toHaveValue("interactive");
+    await page.getByLabel("MRI 1 name").fill("Unsaved name");
+    await page.getByRole("button", {name:"Add MRI path"}).click();
+    await page.getByRole("button", {name:"Cancel", exact:true}).click();
+    await expect(page.locator("#reviewbar strong")).toHaveText("Passed");
+    expect(new URL(page.url()).searchParams.get("case")).toBe(originalCase);
+    expect(readFileSync(config, "utf8")).toBe(before);
+
+    stale = await page.context().newPage();
+    await stale.goto(page.url());
+    await expect(stale.locator("#reviewbar strong")).toHaveText("Passed");
+    const old = await (await stale.request.get(url + "/api/workspace")).json();
+
+    await edit();
+    await page.setViewportSize({width:390, height:844});
+    await page.getByLabel("MRI 1 name").fill("Renamed raw T1");
+    await page.getByRole("button", {name:"Preview matches"}).click();
+    await expect(page.locator("#preview-counts")).toContainText("3 cases");
+    await expect(page.locator("#preview-counts")).toContainText("Brain mask 2/3 found");
+    await expect(page.locator("#preview-table tbody tr").nth(2)).toContainText("Missing");
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+    await expect(page.getByLabel("Save changes to")).toHaveAttribute("readonly", "");
+    await page.getByRole("button", {name:"Save changes"}).click();
+    await expect(page.locator("#reviewbar strong")).toHaveText("Passed");
+    expect(new URL(page.url()).searchParams.get("case")).toBe(originalCase);
+    const after = readFileSync(config, "utf8");
+    expect(after).toContain("name: Renamed raw T1");
+    expect(after).toContain("ratings:");
+    expect(after).toContain("group_qc:");
+    expect(after).toContain("root: dataset");
+    const staleRead = await stale.evaluate(async old => {
+      const response = await fetch("/api/workspace", {headers:{
+        "X-VoxelQC-Workspace":old.workspace_key, "X-VoxelQC-Workspace-Instance":old.workspace_instance
+      }});
+      return {status:response.status, error:(await response.json()).error};
+    }, old);
+    expect(staleRead.status).toBe(409);
+    expect(staleRead.error).toContain("workspace was edited");
+
+    await page.setViewportSize({width:1280, height:900});
+    await page.getByRole("link", {name:"Group QC", exact:true}).click();
+    await expect(page.locator("#table-size")).toContainText("3");
+    await expect(page.locator("#open-case")).toBeVisible();
+    // The chart link may be in flight while a different tab saves changed definitions.
+    await stale.goto(url);
+    await expect(stale.locator("#task")).toHaveValue("Anatomy QC");
+    const arrived = Promise.withResolvers(), release = Promise.withResolvers();
+    const bootstrap = url => url.pathname === "/api/workspace" && url.searchParams.has("workspace_instance");
+    await page.route(bootstrap, async route => {
+      arrived.resolve();
+      await release.promise;
+      await route.continue();
+    });
+    const opening = page.locator("#open-case").click();
+    try {
+      await arrived.promise;
+      await stale.locator("#workspace-source summary").click();
+      await stale.getByRole("button", {name:"Edit workspace",exact:true}).click();
+      await stale.getByLabel("Task name").fill("Anatomy revised");
+      await stale.getByRole("button", {name:"Preview matches"}).click();
+      await stale.getByRole("button", {name:"Save changes"}).click();
+      await expect(stale.locator("#task")).toHaveValue("Anatomy revised");
+      await expect(stale.getByRole("link", {name:"Review history",exact:true})).toBeVisible();
+    } finally {
+      release.resolve();
+      await opening;
+      await page.unroute(bootstrap);
+    }
+    await expect(page.locator("#workspace-load")).toContainText("workspace was edited");
+    await page.goto(url + "/group?task=Quality");
+    await expect(page.locator("#open-case")).toBeVisible();
+    await page.locator("#open-case").click();
+    await expect(page.locator("#task")).toHaveValue("Anatomy revised");
+    expect(new URL(page.url()).searchParams.has("workspace_instance")).toBe(false);
+  } finally {
+    await stale?.close();
     await stop();
     rmSync(root, {recursive:true, force:true});
   }

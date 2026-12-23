@@ -1,4 +1,9 @@
+import csv
+import io
+import os
 import re
+import shutil
+import sqlite3
 import time
 from threading import Event
 
@@ -11,6 +16,7 @@ from werkzeug.test import Client
 from werkzeug.wrappers import Response
 
 from voxelqc.catalog import Catalog
+from voxelqc.server import create_app
 from voxelqc.workspace_builder import WorkspaceBuilder, preview_catalog, preview_scope_warnings, preview_signature, suggested_paths
 
 
@@ -271,6 +277,33 @@ def test_builder_reports_empty_or_ambiguous_matches_and_supports_fixed_tasks(tmp
     assert fixed["tasks"][0]["cases"] == 1
 
 
+def test_new_builder_does_not_open_a_concurrently_edited_saved_yaml(tmp_path, monkeypatch):
+    from voxelqc import workspace_builder
+
+    root = tmp_path / "data"
+    create_dataset(root)
+    builder = WorkspaceBuilder(root, tmp_path / "state", tmp_path / "cache")
+    client = Client(builder, Response)
+    headers = {"X-VoxelQC-Builder":builder.token}
+    preview = preview_edit(client, headers, definitions(root))
+    destination = tmp_path / "created.yaml"
+    publish = workspace_builder.save_yaml
+    changed = {}
+
+    def external_edit(path, contents):
+        stamp = publish(path, contents)
+        changed.update(yaml.safe_load(contents))
+        changed["tasks"]["Anatomy"]["default_mode"] = "mosaic"
+        path.write_text(yaml.safe_dump(changed))
+        return stamp
+
+    monkeypatch.setattr(workspace_builder, "save_yaml", external_edit)
+    response = client.post("/api/builder/save", headers=headers, json={"token":preview["token"], "path":str(destination)})
+    assert response.status_code == 409
+    assert builder.active is None
+    assert yaml.safe_load(destination.read_text()) == changed
+
+
 def test_discovery_cancel_and_retry(tmp_path, monkeypatch):
     from voxelqc import workspace_builder
     started = Event()
@@ -296,3 +329,313 @@ def test_discovery_cancel_and_retry(tmp_path, monkeypatch):
     assert client.get("/api/builder/discovery", headers=headers).json["state"] == "cancelled"
     monkeypatch.setattr(workspace_builder, "discover_files", original)
     assert client.post("/api/builder/discovery", json={"root":str(tmp_path)}, headers=headers).status_code == 200
+
+
+@pytest.fixture
+def editable_workspace(tmp_path):
+    root = tmp_path / "data"
+    create_dataset(root)
+    (root / "quality.csv").write_text("subject,session,score,site\n001,A,9,A\n001,B,5,A\n010,A,7,B\n")
+    (root / "flags.csv").write_text("subject,session,reason\n001,A,Motion\n")
+    metadata = {"file":"quality.csv", "subject_column":"subject", "session_column":"session"}
+    quality = {"case_task":"Anatomy", "plots":[{"column":"score", "unit":"a.u."}], "group_by":"site"}
+    document = {
+        "dataset":{"root":"data"},
+        "metadata":metadata,
+        "tasks":{
+            "Legacy cohort":{"scope":"cohort", "case_task":"Anatomy", "metadata":metadata, "plots":[{"column":"score"}]},
+            "Anatomy":{
+                "images":{
+                    "figure_1":{"name":"Raw T1", "path":[RAW, "alternate/{subject}/{session}/scan.nii.gz"]},
+                    "mask":{"name":"Brain mask", "path":MASK},
+                    "reference":{"name":"MNI", "reference":"mni152-2009c-asym-2mm"},
+                },
+                "default_overlays":["mask"],
+                "default_display":"side_by_side",
+                "overlay_cmap":"gray",
+                "figures":[{"path":FIGURE}],
+                "flag_list":"flags.csv",
+                "flag_reasons":["Motion"],
+                "ratings":{"quality":{"choices":["Good", "Poor"]}},
+                "metrics":{"Volume":{"type":"mask", "image":"mask"}},
+                "timeline":{"figure_1":{"file":"sub-{subject}/ses-{session}/motion.csv",
+                                        "traces":[{"column":"motion"}]}},
+            },
+            "Fixed":{"images":{"scan":{"name":"Fixed scan", "path":RAW.format(subject="001", session="A")}}},
+            "Reports":{"scope":"cohort", "figures":[{"path":FIGURE.format(subject="001", session="A")}]},
+        },
+        "group_qc":{"Quality":quality, "Other quality":quality}
+    }
+    config = tmp_path / "workspace.yaml"
+    config.write_text("# Keep this comment on a no-op save.\n" + yaml.safe_dump(document, sort_keys=False))
+    builder = WorkspaceBuilder(root, tmp_path / "state", tmp_path / "cache",
+                               active=create_app(config, None, tmp_path / "state", tmp_path / "cache"))
+    return root, config, document, builder, Client(builder, Response)
+
+
+def open_editor(client, case=None):
+    response = client.get("/workspace/edit", query_string={"case":case} if case else {})
+    assert response.status_code == 200, response.text
+    token = re.search(r'<meta name="voxelqc-builder" content="([^"]+)"', response.text)[1]
+    headers = {"X-VoxelQC-Builder":token}
+    return headers, client.get("/api/builder/draft", headers=headers).json
+
+
+def preview_edit(client, headers, draft):
+    response = client.post("/api/builder/preview", headers=headers, json=draft)
+    assert response.status_code == 200, response.text
+    assert response.json["can_save"]
+    return response.json
+
+
+def test_edit_round_trip_preserves_advanced_yaml_reviews_and_group_links(editable_workspace):
+    root, config, document, builder, client = editable_workspace
+    before = config.read_bytes()
+    model = client.get("/api/workspace").json
+    case = next(task for task in model["tasks"] if task["name"] == "Anatomy")["cases"][0]["id"]
+    scope = model["workspace_key"]
+    old_instance = model["workspace_instance"]
+    context = client.get(f"/api/review/{case}/context").json
+    record = {"status":"Flagged", "reason":"Motion", "notes":"original review",
+              "ratings":{"quality":{"label":"Good"}}, "review_revision":context["revision"]}
+    assert client.put(f"/api/review/{case}", json=record).status_code == 200
+    headers, draft = open_editor(client, case)
+    assert draft["selected_task"] == "Anatomy"
+    assert [task["name"] for task in draft["tasks"]] == ["Anatomy", "Fixed", "Reports"]
+    assert draft["tasks"][0]["display"] == "side_by_side"
+    assert draft["tasks"][0]["files"][0]["path"] == RAW + "\nalternate/{subject}/{session}/scan.nii.gz"
+    assert draft["tasks"][0]["files"][2]["reference"] is True
+    preview = preview_edit(client, headers, draft)
+    assert yaml.safe_load(preview["yaml"]) == document
+    cases = client.get("/api/builder/preview", headers=headers,
+                       query_string={"token":preview["token"], "task":"Anatomy"}).json["cases"]
+    assert cases[0]["files"]["figure_1"].endswith("T1w.nii.gz")
+    assert cases[0]["files"]["figure:figure_1"].endswith("qc.png")
+    assert "reference" in cases[0]["files"]
+    assert client.post("/api/builder/save", headers=headers, json={"token":preview["token"]}).status_code == 200
+    assert config.read_bytes() == before
+    model = client.get("/api/workspace").json
+    assert model["workspace_key"] == scope
+    assert model["reviews"][case]["notes"] == "original review"
+    assert model["workspace_instance"] != old_instance
+    stale_headers = {"X-VoxelQC-Workspace":scope, "X-VoxelQC-Workspace-Instance":old_instance}
+    assert client.put(f"/api/review/{case}", headers=stale_headers, json={"status":"Unreviewed"}).status_code == 409
+    assert client.get("/api/workspace", query_string={"workspace_instance":old_instance},
+                      headers={"X-VoxelQC-Bootstrap":"1"}).status_code == 409
+
+    headers, draft = open_editor(client, case)
+    draft["tasks"][0]["files"][0]["name"] = "Renamed T1"
+    preview = preview_edit(client, headers, draft)
+    assert client.post("/api/builder/save", headers=headers, json={"token":preview["token"]}).status_code == 200
+    updated = yaml.safe_load(config.read_text())
+    document["tasks"]["Anatomy"]["images"]["figure_1"]["name"] = "Renamed T1"
+    assert updated == document
+    assert client.get(f"/api/review/{case}/context").json["record"]["ratings"]["quality"] == {"label":"Good"}
+    assert client.get("/api/group/table", query_string={"task":"Quality"}).json["rows"][0]["case_id"] == case
+
+    headers, draft = open_editor(client, case)
+    old_path = draft["tasks"][0]["files"][0]["path"]
+    draft["tasks"][0]["files"][0]["path"] = "changed/{subject}/{session}/scan.nii.gz"
+    for subject, session in (("001","A"), ("001","B"), ("010","A")):
+        changed = root / f"changed/{subject}/{session}/scan.nii.gz"
+        changed.parent.mkdir(parents=True)
+        shutil.copyfile(root / RAW.format(subject=subject, session=session), changed)
+    preview = preview_edit(client, headers, draft)
+    assert client.post("/api/builder/save", headers=headers, json={"token":preview["token"]}).status_code == 200
+    changed = client.get(f"/api/review/{case}/context").json
+    assert changed["record"] is None and changed["previous"]
+    headers, draft = open_editor(client, case)
+    draft["tasks"][0]["files"][0]["path"] = old_path
+    preview = preview_edit(client, headers, draft)
+    assert client.post("/api/builder/save", headers=headers, json={"token":preview["token"]}).status_code == 200
+    assert client.get(f"/api/review/{case}/context").json["record"]["notes"] == "original review"
+
+    headers, draft = open_editor(client, case)
+    draft["tasks"][0]["name"] = "Anatomy renamed"
+    preview = preview_edit(client, headers, draft)
+    saved = client.post("/api/builder/save", headers=headers, json={"token":preview["token"]})
+    assert saved.status_code == 200
+    assert saved.json["url"] == "/"
+    updated = yaml.safe_load(config.read_text())
+    assert updated["group_qc"]["Quality"]["case_task"] == "Anatomy renamed"
+    assert updated["group_qc"]["Other quality"]["case_task"] == "Anatomy renamed"
+    assert updated["tasks"]["Legacy cohort"]["case_task"] == "Anatomy renamed"
+    current = client.get("/api/workspace").json
+    assert case not in current["reviews"] and current["review_history_available"]
+    previous = next(csv.DictReader(io.StringIO(client.get("/api/review-history.csv").text)))
+    assert (previous["case_id"], previous["task"], previous["subject"], previous["session"]) == (case, "Anatomy", "001", "A")
+    assert previous["notes"] == "original review"
+
+    headers, draft = open_editor(client)
+    draft["tasks"][0]["name"] = "Anatomy"
+    preview = preview_edit(client, headers, draft)
+    assert client.post("/api/builder/save", headers=headers, json={"token":preview["token"]}).status_code == 200
+    assert client.get("/api/workspace").json["reviews"][case]["notes"] == "original review"
+
+
+def test_edit_cancel_and_conflicts_do_not_overwrite_workspace(editable_workspace):
+    root, config, document, builder, client = editable_workspace
+    before = config.read_bytes()
+    model = client.get("/api/workspace").json
+    case = next(task for task in model["tasks"] if task["name"] == "Anatomy")["cases"][1]["id"]
+    headers, draft = open_editor(client, case)
+    draft["tasks"][0]["files"][1]["name"] = "Edited mask"
+    preview = preview_edit(client, headers, draft)
+    cancelled = client.post("/api/builder/cancel", headers=headers, json={})
+    assert cancelled.status_code == 200
+    assert f"case={case}" in cancelled.json["url"]
+    assert client.get(cancelled.json["url"]).status_code == 200
+    assert config.read_bytes() == before
+    assert client.get("/api/workspace").json["workspace_instance"] == model["workspace_instance"]
+    assert client.post("/api/builder/save", headers=headers, json={"token":preview["token"]}).status_code == 409
+
+    first, draft = open_editor(client, case)
+    preview = preview_edit(client, first, draft)
+    second, draft = open_editor(client, case)
+    assert client.post("/api/builder/save", headers=first, json={"token":preview["token"]}).status_code == 403
+    assert client.post("/api/builder/cancel", headers=first, json={}).status_code == 403
+    draft["tasks"][0]["files"][1]["name"] = "Updated mask"
+    preview = preview_edit(client, second, draft)
+    flags = root / "flags.csv"
+    flags.write_text("subject,session,reason\n001,A,Coverage\n")
+    assert client.post("/api/builder/save", headers=second, json={"token":preview["token"]}).status_code == 409
+    assert config.read_bytes() == before
+    preview = preview_edit(client, second, draft)
+    times = config.stat()
+    config.write_bytes(before.replace(b"comment", b"COMMENT", 1))
+    os.utime(config, ns=(times.st_atime_ns, times.st_mtime_ns))
+    changed = config.read_bytes()
+    assert client.post("/api/builder/save", headers=second, json={"token":preview["token"]}).status_code == 409
+    assert config.read_bytes() == changed
+
+
+def test_edit_preserves_existing_config_on_failed_activation(editable_workspace, monkeypatch):
+    from voxelqc import workspace_builder
+
+    root, config, document, builder, client = editable_workspace
+    before = config.read_bytes()
+    original_app = builder.active
+    headers, draft = open_editor(client)
+    draft["tasks"][0]["files"][0]["name"] = "Changed label"
+    preview = preview_edit(client, headers, draft)
+    real_create = workspace_builder.create_catalog_app
+
+    def fail(*args, **kwargs):
+        raise OSError("Injected viewer startup error")
+
+    monkeypatch.setattr(workspace_builder, "create_catalog_app", fail)
+    assert client.post("/api/builder/save", headers=headers, json={"token":preview["token"]}).status_code == 422
+    assert config.read_bytes() == before
+    assert builder.active is original_app
+    assert client.get("/api/workspace").status_code == 200
+    monkeypatch.setattr(workspace_builder, "create_catalog_app", real_create)
+    assert client.post("/api/builder/save", headers=headers, json={"token":preview["token"]}).status_code == 200
+    assert yaml.safe_load(config.read_text())["tasks"]["Anatomy"]["images"]["figure_1"]["name"] == "Changed label"
+
+
+def test_edit_checks_dependencies_and_does_not_reassign_removed_image_ids(editable_workspace):
+    root, config, document, builder, client = editable_workspace
+    headers, draft = open_editor(client)
+    task = draft["tasks"][0]
+    removed = task["files"].pop(1)
+    task["overlays"] = []
+    task["files"].append({"key":"new-mask", "kind":"image", "name":"mask", "path":removed["path"]})
+    reply = client.post("/api/builder/preview", headers=headers, json=draft)
+    assert reply.status_code == 422
+    assert "unknown images" in reply.json["error"]
+    headers, draft = open_editor(client)
+    draft["tasks"].pop(0)
+    reply = client.post("/api/builder/preview", headers=headers, json=draft)
+    assert reply.status_code == 422
+    assert "Group QC uses task" in reply.json["error"]
+    assert yaml.safe_load(config.read_text()) == document
+
+
+def test_edit_refuses_invalid_group_schema_in_new_root(editable_workspace, tmp_path):
+    root, config, document, builder, client = editable_workspace
+    alternative = tmp_path / "alternative"
+    shutil.copytree(root, alternative)
+    (alternative / "quality.csv").write_text("subject,session,score\n001,A,9\n")
+    headers, draft = open_editor(client)
+    draft["root"] = str(alternative)
+    result = client.post("/api/builder/preview", headers=headers, json=draft)
+    assert result.status_code == 422
+    assert "Grouping column missing" in result.json["error"]
+    assert yaml.safe_load(config.read_text()) == document
+    (alternative / "quality.csv").write_text("subject,session,new_metric,site\n001,A,3,A\n")
+    preview = preview_edit(client, headers, draft)
+    assert any("configured Group QC plot columns missing: score" in warning for warning in preview["warnings"])
+    assert yaml.safe_load(config.read_text()) == document
+
+
+def test_edit_no_op_preserves_cli_root_override_and_original_yaml(editable_workspace, tmp_path):
+    root, config, document, builder, client = editable_workspace
+    original = config.read_bytes()
+    override = tmp_path / "override"
+    shutil.copytree(root, override)
+    state, cache = tmp_path / "override-state", tmp_path / "override-cache"
+    client = Client(WorkspaceBuilder(override, state, cache, active=create_app(config, override, state, cache)), Response)
+    headers, draft = open_editor(client)
+    assert draft["root"] == str(override)
+    preview = preview_edit(client, headers, draft)
+    assert yaml.safe_load(preview["yaml"]) == document
+    assert client.post("/api/builder/save", headers=headers, json={"token":preview["token"]}).status_code == 200
+    assert client.get("/api/workspace").json["dataset_root"] == str(override)
+    assert config.read_bytes() == original
+    headers, draft = open_editor(client)
+    draft["root"] = str(root)
+    preview = preview_edit(client, headers, draft)
+    assert client.post("/api/builder/save", headers=headers, json={"token":preview["token"]}).status_code == 200
+    assert client.get("/api/workspace").json["dataset_root"] == str(root)
+    assert config.read_bytes() == original
+
+
+def test_edit_reserves_reviewed_task_names_and_reuses_unreviewed_names(tmp_path):
+    root = tmp_path / "data"
+    create_dataset(root)
+    config = tmp_path / "workspace.yaml"
+    config.write_text(yaml.safe_dump({
+        "dataset":{"root":"data"}, "tasks":{
+            "Skull":{"images":{"raw":{"name":"Raw", "path":RAW}},
+                     "ratings":{"quality":{"choices":["Partial", "Complete"]}}},
+            "Motion":{"images":{"raw":{"name":"Raw", "path":RAW}},
+                      "ratings":{"quality":{"choices":["No motion", "Motion"]}}},
+            "Unused":{"images":{"raw":{"name":"Raw", "path":RAW}}},
+        }}, sort_keys=False))
+    state, cache = tmp_path / "state", tmp_path / "cache"
+    builder = WorkspaceBuilder(root, state, cache, active=create_app(config, None, state, cache))
+    client = Client(builder, Response)
+    model = client.get("/api/workspace").json
+    motion = next(task for task in model["tasks"] if task["name"] == "Motion")["cases"][0]["id"]
+    revision = client.get(f"/api/review/{motion}/context").json["revision"]
+    result = client.put(f"/api/review/{motion}", json={"status":"Passed", "notes":"motion review",
+                        "ratings":{"quality":{"label":"No motion"}}, "review_revision":revision})
+    assert result.status_code == 200
+    # The published database format stored decisions without a separate identity table.
+    with sqlite3.connect(state / "reviews.sqlite") as con:
+        con.execute("DELETE FROM review_case_identities")
+    client = Client(WorkspaceBuilder(root, state, cache, active=create_app(config, None, state, cache)), Response)
+    headers, draft = open_editor(client)
+    draft["tasks"] = [task for task in draft["tasks"] if task["name"] != "Motion"]
+    draft["tasks"][0]["name"] = "Motion"
+    response = client.post("/api/builder/preview", headers=headers, json=draft)
+    assert response.status_code == 422
+    assert "belongs to another task" in response.json["error"]
+    draft["tasks"][0]["name"] = "Skull"
+    draft["tasks"] = [draft["tasks"][0]]
+    preview = preview_edit(client, headers, draft)
+    assert client.post("/api/builder/save", headers=headers, json={"token":preview["token"]}).status_code == 200
+    previous = next(csv.DictReader(io.StringIO(client.get("/api/review-history.csv").text)))
+    assert (previous["task"], previous["subject"], previous["session"], previous["notes"]) == ("Motion", "001", "A", "motion review")
+
+    client = Client(WorkspaceBuilder(root, state, cache, active=create_app(config, None, state, cache)), Response)
+    headers, draft = open_editor(client)
+    assert "Motion" in draft["reserved_names"] and "Unused" not in draft["reserved_names"]
+    new_task = {"key":"new", "name":"Motion", "files":[{"key":"new-image", "name":"Raw", "path":RAW, "kind":"image"}],
+                "underlay":"new-image", "overlays":[]}
+    draft["tasks"].append(new_task)
+    assert client.post("/api/builder/preview", headers=headers, json=draft).status_code == 422
+    new_task["name"] = "Unused"
+    preview = preview_edit(client, headers, draft)
+    assert client.post("/api/builder/save", headers=headers, json={"token":preview["token"]}).status_code == 200
+    assert "Unused" in yaml.safe_load(config.read_text())["tasks"]

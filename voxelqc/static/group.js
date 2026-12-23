@@ -157,6 +157,7 @@ function saveState(focus) {
 function caseURL(index, returnURL = urlForGroup(), queueToken) {
   const params = new URLSearchParams({case:data.rows[index].case_id, from_group:returnURL});
   if (data.workspace_key) params.set("workspace_key", data.workspace_key);
+  if (data.workspace_instance) params.set("workspace_instance", data.workspace_instance);
   if (queueToken) {
     params.set("review_queue", queueToken);
     if (data.table_revision) params.set("queue_revision", data.table_revision);
@@ -287,8 +288,10 @@ function selectRow(index) {
   else if (state.mode==="pca" && pcaResult) values.unshift("Excluded from this PCA");
   text("row-values", values.join(" · "));
   const preview = byId("preview-image");
+  const previewParams = new URLSearchParams({workspace_key:data.workspace_key});
+  if (data.workspace_instance) previewParams.set("workspace_instance", data.workspace_instance);
   const scopedPreview = row.preview?.startsWith("/api/assets/") && data.workspace_key
-    ? row.preview + "?" + new URLSearchParams({workspace_key:data.workspace_key}) : row.preview;
+    ? row.preview + "?" + previewParams : row.preview;
   if ((preview.getAttribute("src") || "") !== (scopedPreview || "")) {
     show("preview-error", false);
     show("preview-image", true);
@@ -764,7 +767,7 @@ async function loadPca(delay = 0) {
   for (const col of state.metrics) params.append("column",col);
   try {
     const response = await fetchOk("/api/group/pca?" + params,
-      workspaceOptions(data.workspace_key, {signal:controller.signal}));
+      workspaceOptions(data.workspace_key, {signal:controller.signal}, data.workspace_instance));
     const result = await response.json();
     if (controller !== pcaRequest || controller.signal.aborted) return;
     pcaResult = result;
@@ -875,6 +878,7 @@ function metricJobStatus(job) {
   show("download-metric-provenance", ready);
   if (ready) {
     const params = new URLSearchParams({task:data.name, workspace_key:data.workspace_key, revision:job.revision});
+    if (data.workspace_instance) params.set("workspace_instance", data.workspace_instance);
     byId("download-metrics").href = "/api/metrics/export.csv?" + params;
     byId("download-metric-provenance").href = "/api/metrics/provenance.json?" + params;
   }
@@ -890,7 +894,7 @@ function checkGeneratedTable() {
   metricCheck = (async () => {
     try {
       const params = new URLSearchParams({task:data.name});
-      const response = await fetchOk("/api/metrics/status?" + params, workspaceOptions(data.workspace_key));
+      const response = await fetchOk("/api/metrics/status?" + params, workspaceOptions(data.workspace_key, undefined, data.workspace_instance));
       const status = await response.json();
       if (byId("explorer").hidden) return false;
       if (status.state === "ready" && status.revision === data.generated.revision) {
@@ -917,7 +921,7 @@ function pollMetricJob() {
   clearTimeout(metricPoll);
   metricPoll = setTimeout(async () => {
     try {
-      const response = await fetchOk("/api/group/table?" + taskQuery(), workspaceOptions(data.workspace_key));
+      const response = await fetchOk("/api/group/table?" + taskQuery(), workspaceOptions(data.workspace_key, undefined, data.workspace_instance));
       const updated = await response.json();
       if (updated.generated.state === "ready") {
         location.reload();
@@ -938,7 +942,7 @@ async function changeMetricJob(action) {
   try {
     const response = await fetchOk("/api/metrics/job", workspaceOptions(data.workspace_key, {
       method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({task:data.name, action})
-    }));
+    }, data.workspace_instance));
     const job = await response.json();
     button.disabled = false;
     show("explorer", false);

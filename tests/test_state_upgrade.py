@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 from voxelqc import __main__ as cli
 from voxelqc.state import default_state
+from voxelqc.workspace_builder import WorkspaceBuilder
 
 
 def test_default_state_copies_committed_wal_and_only_migrates_once(tmp_path):
@@ -31,7 +32,7 @@ def test_default_state_copies_committed_wal_and_only_migrates_once(tmp_path):
 
 def test_cli_passes_custom_state_without_default_migration(monkeypatch, tmp_path, capsys):
     custom = tmp_path / "custom"
-    app = SimpleNamespace(extensions={"catalog": SimpleNamespace(warnings=["Missing reference"])})
+    app = SimpleNamespace(config={}, extensions={"catalog": SimpleNamespace(root=tmp_path, warnings=["Missing reference"])})
 
     def create_app(config, root, state, cache, *, progress):
         assert config == Path("workspace.yaml")
@@ -40,7 +41,9 @@ def test_cli_passes_custom_state_without_default_migration(monkeypatch, tmp_path
         return app
 
     def make_server(host, port, application, *, threaded):
-        assert host == "127.0.0.1" and port == 0 and application is app and threaded
+        assert host == "127.0.0.1" and port == 0 and threaded
+        assert isinstance(application, WorkspaceBuilder) and application.active is app
+        assert application.state == custom
         return nullcontext(SimpleNamespace(port=49999, serve_forever=lambda: None))
 
     def unexpected_migration(home):

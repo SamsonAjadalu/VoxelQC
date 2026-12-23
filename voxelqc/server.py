@@ -26,7 +26,7 @@ from .pipeline_flags import workspace_flags
 from .ratings import rating_export_columns, rating_export_values
 from .ratings import apply_rating_updates
 from .review_evidence import INTERACTIVE_GRID_PAGE_SIZE, validate_evidence
-from .state import create_review_versions, save_review_version
+from .state import create_review_versions, mark_reviewed_tasks, remember_review_identities, remember_workspace_tasks, save_review_version
 from .timeline import load_timeline
 
 
@@ -181,6 +181,11 @@ def migrate_table_reviews(con, catalog):
 def create_app(config, root, state, cache_dir, *, progress=None):
     standalone = Path(config).suffix.lower() in {".csv", ".tsv"}
     catalog = TableCatalog(config, root) if standalone else Catalog(config, root, progress=progress)
+    return create_catalog_app(catalog, state, cache_dir)
+
+
+def create_catalog_app(catalog, state, cache_dir, *, task_names=None):
+    standalone = isinstance(catalog, TableCatalog)
     pipeline_flags, has_flag_lists = workspace_flags(catalog)
     source_message = ("The source table changed. Restart VoxelQC to review the current rows." if standalone else
                       "The workspace, metadata, inventory or flag list changed. Restart VoxelQC to review the current inputs.")
@@ -228,6 +233,12 @@ def create_app(config, root, state, cache_dir, *, progress=None):
             migrate_table_reviews(con, catalog)
         else:
             con.execute("BEGIN IMMEDIATE")
+            # Backfill known identities for reviews saved by earlier versions.
+            recorded = [row[0] for row in con.execute(
+                "SELECT id FROM review_versions WHERE dataset=? UNION SELECT id FROM reviews WHERE dataset=?",
+                (catalog.namespace, catalog.namespace))]
+            remember_review_identities(con, catalog.namespace, catalog.cases, recorded)
+            remember_workspace_tasks(con, catalog, recorded, task_names)
             con.execute("""CREATE TABLE IF NOT EXISTS workspace_review_sources
                         (workspace TEXT PRIMARY KEY, revision TEXT, generation INTEGER)""")
             manifest_revision = digest(sorted((id, sorted(item["assets"].items()))
@@ -355,18 +366,22 @@ def create_app(config, root, state, cache_dir, *, progress=None):
     def verify_workspace():
         if not request.path.startswith("/api/"):
             return
+        bootstrap = (request.path in {"/api/workspace", "/api/group/table"} and
+                     request.headers.get("X-VoxelQC-Bootstrap") == "1")
+        browser_tab = (request.headers.get("Sec-Fetch-Site") == "same-origin" or
+                       (request.referrer or "").startswith(request.host_url))
+        palette = request.path.startswith("/api/palette/")
         supplied = request.headers.get("X-VoxelQC-Workspace", request.args.get("workspace_key"))
         if supplied is not None:
             if supplied != scope:
                 abort(409, "This tab belongs to a different workspace. Reopen the current workspace.")
-        else:
-            bootstrap = (request.path in {"/api/workspace", "/api/group/table"} and
-                         request.headers.get("X-VoxelQC-Bootstrap") == "1")
-            browser_tab = (request.headers.get("Sec-Fetch-Site") == "same-origin" or
-                           (request.referrer or "").startswith(request.host_url))
-            if browser_tab and not bootstrap and not request.path.startswith("/api/palette/"):
-                abort(409, "This tab needs to be refreshed. Reopen the current workspace.")
-        if not request.path.startswith("/api/palette/"):
+        elif browser_tab and not bootstrap and not palette:
+            abort(409, "This tab needs to be refreshed. Reopen the current workspace.")
+        if (instance := app.config.get("WORKSPACE_INSTANCE")) is not None:
+            supplied_instance = request.headers.get("X-VoxelQC-Workspace-Instance", request.args.get("workspace_instance"))
+            if supplied_instance != instance and (supplied_instance is not None or browser_tab and not bootstrap and not palette):
+                abort(409, "The workspace was edited or reopened. Reload this page to use the current configuration.")
+        if not palette:
             assert_current_source()
         if request.path in {"/api/workspace", "/api/group/table", "/api/group/pca", "/api/group/queue",
                             "/api/export.csv", "/api/review-history.csv"}:
@@ -394,6 +409,9 @@ def create_app(config, root, state, cache_dir, *, progress=None):
         if standalone and "case" not in request.args:
             return app.send_static_file("group.html")
         case_id = request.args.get("case")
+        if instance := request.args.get("workspace_instance"):
+            if instance != app.config.get("WORKSPACE_INSTANCE"):
+                return unavailable_case("The workspace was edited or reopened. Reopen Group QC to select a current case.")
         if case_id is not None and request.args.get("workspace_key", scope) != scope:
             return unavailable_case("This case bookmark belongs to a different workspace")
         if case_id is not None and case_id not in catalog.cases:
@@ -454,10 +472,11 @@ def create_app(config, root, state, cache_dir, *, progress=None):
     @app.get("/api/group/table")
     def group_table():
         name = request.args.get("task")
+        instance = app.config.get("WORKSPACE_INSTANCE")
         if name in metrics.plans:
             assert_current_source()
             status, result = metrics.inspect(name)
-            common = dict(table_choices=table_choices, active_table=name, generated=status)
+            common = dict(table_choices=table_choices, active_table=name, generated=status, workspace_instance=instance)
             if result is None:
                 return jsonify(name=name, workspace=True, workspace_key=scope,
                                config_file=str(catalog.config), **common), 202
@@ -466,7 +485,7 @@ def create_app(config, root, state, cache_dir, *, progress=None):
         assert_current_source()
         assert_current_bindings()
         return jsonify(**table, table_choices=table_choices,
-                       active_table=table_aliases.get(table["name"], table["name"]))
+                       active_table=table_aliases.get(table["name"], table["name"]), workspace_instance=instance)
 
     @app.post("/api/metrics/job")
     def metric_job():
@@ -551,12 +570,20 @@ def create_app(config, root, state, cache_dir, *, progress=None):
         coverage = {name: review_coverage(task) for name, task in catalog.tasks.items() if task["scope"] == "case"}
         manifest = metrics.manifest(catalog.manifest())
         saved = reviews()
+        history_available = False
+        if not standalone:
+            with closing(sqlite3.connect(db)) as con:
+                count, = con.execute("SELECT COUNT(*) FROM review_versions WHERE dataset=?", (catalog.namespace,)).fetchone()
+                legacy, = con.execute("SELECT EXISTS(SELECT 1 FROM reviews WHERE dataset=?)", (catalog.namespace,)).fetchone()
+                history_available = bool(legacy or count > len(saved))
         assert_current_source()
         assert_current_bindings()
         return jsonify(**manifest, group_tables=all_tables, group_table_for_task=table_aliases,
                        generated_metric_tables=metrics.by_task, review_coverage=coverage,
                        pipeline_flags=pipeline_flags, interactive_grid_page_size=INTERACTIVE_GRID_PAGE_SIZE,
-                       workspace_key=scope, standalone_table=standalone, reviews=saved, review_note_limit=REVIEW_NOTE_LIMIT,
+                       workspace_key=scope, workspace_instance=app.config.get("WORKSPACE_INSTANCE"),
+                       review_history_available=history_available,
+                       standalone_table=standalone, reviews=saved, review_note_limit=REVIEW_NOTE_LIMIT,
                        config_file=str(catalog.config), dataset_root=str(catalog.root), colormaps=list(mosaic.matplotlib.colormaps))
 
     @app.get("/api/geometry/<id>")
@@ -796,12 +823,15 @@ def create_app(config, root, state, cache_dir, *, progress=None):
 
         def add(id, revision, status, reason, notes, evidence, ratings):
             task, item = catalog.cases.get(id, ({}, {}))
-            writer.writerow(spreadsheet_row([id, task.get("name", ""), *item.get("key", ("", "", "")),
+            identity = identities.get(id, (task.get("name", ""), *item.get("key", ("", "", ""))))
+            writer.writerow(spreadsheet_row([id, *identity,
                                              revision, status, reason, notes, evidence or "", ratings or ""]))
 
         with closing(sqlite3.connect(db)) as con:
             con.execute("BEGIN")
             assert_current_table(con)
+            identities = {row[0]:row[1:] for row in con.execute(
+                "SELECT id,task,subject,session,run FROM review_case_identities WHERE dataset=?", (catalog.namespace,))}
             for row in con.execute(REVIEW_SELECT, (catalog.namespace,)):
                 add(row[0], "Unknown", *row[1:])
             if standalone:
@@ -917,7 +947,10 @@ def create_app(config, root, state, cache_dir, *, progress=None):
             if revision != review_source(task, paths):
                 abort(409, "The review inputs changed during the save. Reopen the current case.")
             assert_current_source()
-            save_review_version(con, catalog.namespace, id, revision, desired)
+            stored = save_review_version(con, catalog.namespace, id, revision, desired)
+            if stored and not standalone:
+                remember_review_identities(con, catalog.namespace, catalog.cases, (id,))
+                mark_reviewed_tasks(con, catalog, (task["name"],))
         return jsonify(desired)
 
     @app.get("/api/export.csv")

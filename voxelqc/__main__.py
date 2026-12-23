@@ -77,11 +77,13 @@ def main():
             print("Finding workspace files…", flush=True)
             app = create_app(config, args.root, state, cache,
                              progress=lambda message: print(message, flush=True))
+            for warning in app.extensions["catalog"].warnings:
+                print(f"VoxelQC: {warning}", file=sys.stderr, flush=True)
+            if not args.demo and config.suffix.lower() in {".yaml", ".yml"}:
+                from .workspace_builder import WorkspaceBuilder
+                app = WorkspaceBuilder(app.extensions["catalog"].root, state, cache, active=app)
     except (OSError, ValueError, sqlite3.Error) as exc:
         parser.exit(2, f"VoxelQC: {exc}\n")
-    if config is not None:
-        for warning in app.extensions["catalog"].warnings:
-            print(f"VoxelQC: {warning}", file=sys.stderr, flush=True)
     port = 8842 if args.port is None else args.port
     with make_server("127.0.0.1", port, app, threaded=True) as server:
         print(f"Running on http://127.0.0.1:{server.port} · ready in {monotonic() - started:.1f}s", file=sys.stderr, flush=True)

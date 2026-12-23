@@ -7,9 +7,13 @@ import secrets
 import sqlite3
 import tempfile
 from collections import defaultdict
+from contextlib import closing
+from copy import deepcopy
+from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 from threading import Event, Lock, Thread
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 import yaml
 from flask import Flask, abort, jsonify, render_template, request
@@ -17,8 +21,11 @@ from werkzeug.exceptions import HTTPException
 
 from .catalog import Catalog, digest, source_stamp
 from .config import FIGURE_SUFFIXES, IDS, TOKEN, VOLUME_SUFFIXES
-from .server import create_app
-from .workspace_yaml import mapping, sequence, text
+from .group_workspace import GroupExplorer, workspace_key
+from .pipeline_flags import workspace_flags
+from .server import create_catalog_app
+from .state import check_task_names, workspace_task_names
+from .workspace_yaml import mapping, paths, sequence, text, yaml_document
 
 
 MAX_DISCOVERY_ENTRIES = 200_000
@@ -286,76 +293,222 @@ def role_id(name, reserved):
     return key
 
 
-def workspace_document(data):
+def path_text(value):
+    return "\n".join(paths(value, "Path")).replace("\r\n", "\n").replace("\r", "\n")
+
+
+def workspace_draft(catalog, document):
+    """Expose only the fields the builder edits, keeping stable keys for existing definitions."""
+    tasks = []
+    for index, (name, definition) in enumerate(document["tasks"].items()):
+        task = catalog.tasks[name]
+        if task["kind"] == "group":
+            continue
+        key = f"existing-{index}"
+        files = []
+        roles = {}
+        for role, spec in definition.get("images", {}).items():
+            row_key = f"{key}-{len(files)}"
+            roles[role] = row_key
+            files.append(dict(key=row_key, kind="image", name=spec["name"],
+                              path=path_text(spec["path"]) if "path" in spec else spec["reference"],
+                              **({"reference":True} if "reference" in spec else {})))
+        for number, spec in enumerate(definition.get("figures", []), 1):
+            files.append(dict(key=f"{key}-{len(files)}", kind="figure",
+                              name=spec.get("name", f"Figure {number}"), path=path_text(spec["path"])))
+        options = task["options"]
+        tasks.append(dict(key=key, name=name, files=files, underlay=roles.get(options.get("default_underlay")),
+                          overlays=[roles[role] for role in options.get("default_overlays", [])],
+                          mode=options.get("default_mode", "mosaic"), display=options.get("default_display", "combined")))
+    return {"root":str(catalog.root), "tasks":tasks}
+
+
+def draft_name(value, old, field):
+    value = text(value, field)
+    return value if value == old else value.strip()
+
+
+def task_document(definition, name, original, previous):
+    task = deepcopy(original)
+    old_rows = {}
+    if previous:
+        specs = [*original.get("images", {}).items(), *((None, spec) for spec in original.get("figures", []))]
+        old_rows = {row["key"]:(row, role, spec) for row, (role, spec) in zip(previous["files"], specs)}
+    images, figures, roles = {}, [], {}
+    # A new image never takes over a removed image's ID and its metric/timeline links.
+    reserved = set(original.get("images", {}))
+    seen = set()
+    for row in sequence(definition.get("files"), f"{name} files"):
+        row = mapping(row, f"{name} image or figure")
+        key = text(row.get("key"), "File selection")
+        if key in seen:
+            raise ValueError(f"{name}: duplicate file selection")
+        seen.add(key)
+        old_row, role, old_spec = old_rows.get(key, ({}, None, {}))
+        kind = row.get("kind")
+        if kind not in {"image", "figure"} or (old_row and kind != old_row["kind"]):
+            raise ValueError(f"{name}: invalid file type")
+        label = draft_name(row.get("name"), old_row.get("name"), "Image or figure name")
+        spec = deepcopy(old_spec)
+        if kind == "image" or label != old_row.get("name"):
+            spec["name"] = label
+        path = text(row.get("path"), label + " path")
+        if "reference" in old_spec:
+            if path != old_spec["reference"]:
+                raise ValueError(f"{label}: remove the built-in reference to choose a different file")
+        elif path != old_row.get("path"):
+            alternatives = path.split("\n")
+            if any(asset_kind(item) != kind for item in alternatives):
+                raise ValueError(f"{label}: choose a supported {kind} path on each line")
+            spec["path"] = alternatives[0] if len(alternatives) == 1 else alternatives
+        if kind == "image":
+            role = role or role_id(label, reserved)
+            reserved.add(role)
+            images[role] = spec
+            roles[key] = role
+        else:
+            figures.append(spec)
+    if images:
+        base = definition.get("underlay")
+        overlays = definition.get("overlays", [])
+        if ((base is not None and (not isinstance(base, str) or base not in roles)) or
+                not isinstance(overlays, list) or not all(isinstance(key, str) and key in roles for key in overlays)):
+            raise ValueError(f"{name}: invalid starting image selection")
+        if base in overlays or len(overlays) != len(set(overlays)):
+            raise ValueError(f"{name}: the starting underlay and overlays must be distinct")
+        task["images"] = images
+        if original.get("scope") == "cohort":
+            task.pop("scope", None)
+        for field, value, old in (
+            ("default_underlay", roles.get(base), original.get("default_underlay", next(iter(original.get("images", {})), None))),
+            ("default_overlays", [roles[key] for key in overlays], original.get("default_overlays", [])),
+            ("default_mode", definition.get("mode", "mosaic"), original.get("default_mode", "mosaic")),
+            ("default_display", definition.get("display", "grid"), original.get("default_display", "combined")),
+        ):
+            if not original.get("images") or field in original or value != old:
+                task[field] = value
+        # Removing or reordering the implicit first image can change the default.
+        if "default_underlay" not in task and roles.get(base) != next(iter(images)):
+            task["default_underlay"] = roles.get(base)
+    else:
+        for field in ("images", "default_underlay", "default_overlays", "default_mode", "default_display"):
+            task.pop(field, None)
+        if not previous or "images" in original or figures != original.get("figures"):
+            if all(not TOKEN.search(path) for figure in figures for path in paths(figure["path"], "Figure path")):
+                task["scope"] = "cohort"
+            elif task.get("scope") == "cohort":
+                task.pop("scope")
+    if figures:
+        task["figures"] = figures
+    else:
+        task.pop("figures", None)
+    return task
+
+
+def workspace_document(data, edit=None):
     data = mapping(data, "Workspace")
     root = directory(data.get("root"))
-    tasks = {}
+    document = deepcopy(edit.document) if edit else {}
+    original_tasks = document.get("tasks", {})
+    prior = {task["key"]:task for task in edit.draft["tasks"]} if edit else {}
+    tasks, renamed, used, bindings = {}, {}, set(), {}
     for definition in sequence(data.get("tasks"), "Tasks"):
         definition = mapping(definition, "Task")
-        name = text(definition.get("name"), "Task name").strip()
+        key = definition.get("key")
+        previous = prior.get(key) if isinstance(key, str) else None
+        if previous:
+            if key in used:
+                raise ValueError("Duplicate existing task selection")
+            used.add(key)
+        name = draft_name(definition.get("name"), previous["name"] if previous else None, "Task name")
         if name in tasks:
             raise ValueError(f"Duplicate task name: {name}")
-        task, images, figures, roles = {}, {}, [], {}
-        for row in sequence(definition.get("files"), f"{name} files"):
-            row = mapping(row, f"{name} image")
-            label = text(row.get("name"), "Image or figure name").strip()
-            path = text(row.get("path"), label + " path")
-            kind = asset_kind(path)
-            if kind != row.get("kind") or kind is None:
-                raise ValueError(f"{label}: choose a supported MRI or figure path")
-            if kind == "image":
-                key = text(row.get("key"), "Image selection")
-                if key in roles:
-                    raise ValueError(f"{name}: duplicate image selection")
-                role = role_id(label, images)
-                images[role] = {"name":label, "path":path}
-                roles[key] = role
-            else:
-                figures.append({"name":label, "path":path})
-        if images:
-            base = definition.get("underlay")
-            overlays = definition.get("overlays", [])
-            if ((base is not None and (not isinstance(base, str) or base not in roles)) or
-                    not isinstance(overlays, list) or not all(isinstance(key, str) and key in roles for key in overlays)):
-                raise ValueError(f"{name}: invalid starting image selection")
-            if base in overlays or len(overlays) != len(set(overlays)):
-                raise ValueError(f"{name}: the starting underlay and overlays must be distinct")
-            task.update(images=images, default_underlay=roles.get(base), default_overlays=[roles[key] for key in overlays],
-                        default_mode=definition.get("mode", "mosaic"), default_display=definition.get("display", "grid"))
-        elif all(not TOKEN.search(figure["path"]) for figure in figures):
-            task["scope"] = "cohort"
-        if figures:
-            task["figures"] = figures
-        tasks[name] = task
-    return {"dataset":{"root":str(root)}, "tasks":tasks}
+        if edit:
+            identity = edit.names[previous["name"]][0] if previous else secrets.token_urlsafe(18)
+            if name in edit.names and edit.names[name][0] != identity and edit.names[name][1]:
+                raise ValueError(f"Task name {name!r} already belongs to another task in this workspace. Choose a different name.")
+            bindings[name] = identity
+        original = original_tasks[previous["name"]] if previous else {}
+        tasks[name] = task_document(definition, name, original, previous)
+        if previous:
+            renamed[previous["name"]] = name
+    if edit:
+        # Preserve existing cohort definitions and keep their case links valid.
+        groups = {name:deepcopy(task) for name, task in original_tasks.items()
+                  if edit.catalog.tasks[name]["kind"] == "group"}
+        if overlap := tasks.keys() & groups.keys():
+            raise ValueError(f"Task name already used by Group QC: {', '.join(sorted(overlap))}")
+        if "group_qc" in document:
+            document["group_qc"] = {name:deepcopy(group) for name, group in document["group_qc"].items()}
+        for group in [*groups.values(), *document.get("group_qc", {}).values()]:
+            target = group.get("case_task")
+            if target not in renamed:
+                raise ValueError(f"Group QC uses task {target!r}. Keep that task or update its Group QC definition in the YAML.")
+            group["case_task"] = renamed[target]
+        ordered = {}
+        for name in original_tasks:
+            if name in groups:
+                ordered[name] = groups[name]
+            elif name in renamed:
+                ordered[renamed[name]] = tasks[renamed[name]]
+        ordered.update((name, task) for name, task in tasks.items() if name not in ordered)
+        tasks = ordered
+    document["tasks"] = tasks
+    if not edit or (root != edit.catalog.root and
+                    (edit.catalog.config.parent / document.get("dataset", {}).get("root", ".")).resolve() != root):
+        document.setdefault("dataset", {})["root"] = str(root)
+    return document, bindings
 
 
 def yaml_text(document):
     return yaml.safe_dump(document, sort_keys=False, allow_unicode=True)
 
 
-def preview_catalog(document):
+def preview_catalog(document, root=None):
     with tempfile.TemporaryDirectory(prefix="voxelqc-preview-") as folder:
         config = Path(folder) / "workspace.yaml"
         config.write_text(yaml_text(document), encoding="utf-8")
-        return Catalog(config)
+        catalog = Catalog(config, root=root)
+        workspace_flags(catalog)
+        for name, task in catalog.tasks.items():
+            if task["kind"] == "group":
+                explorer = GroupExplorer(catalog, name)
+                missing = set(explorer.defaults.get("metrics", [])) - set(explorer.table.fields)
+                if missing:
+                    catalog.warnings.append(f"{name}: configured Group QC plot columns missing: {', '.join(sorted(missing))}.")
+        return catalog
 
 
 def task_roles(task):
     if task["kind"] == "mri":
-        return {entry["id"]:entry["name"] for entry in [*task["images"], *task.get("supporting_figures", [])]}
+        roles = {entry["id"]:entry["name"] for entry in task["images"]}
+        roles.update((figure_role(task, entry["id"]), entry["name"]) for entry in task.get("supporting_figures", []))
+        return roles
     return {role:task["options"].get(role + "_name", role) for role in task["paths"]}
 
 
+def figure_role(task, role):
+    return "figure:" + role if role in task["paths"] else role
+
+
+def case_assets(task, case):
+    return {**case["assets"], **{figure_role(task, role):asset for role, asset in case.get("figures", {}).items()}}
+
+
 def case_files(catalog, case):
-    return {role:catalog.assets[asset].relative_to(catalog.root).as_posix()
-            for role, asset in {**case["assets"], **case.get("figures", {})}.items()}
+    task, _ = catalog.cases[case["id"]]
+    files = {}
+    for role, asset in case_assets(task, case).items():
+        path = catalog.assets[asset]
+        files[role] = path.relative_to(catalog.root).as_posix() if path.is_relative_to(catalog.root) else str(path)
+    return files
 
 
 def preview_signature(catalog):
     cases = [(name, [(case["key"], case_files(catalog, case)) for case in task["cases"]])
              for name, task in catalog.tasks.items()]
-    return digest((cases, {asset:source_stamp(path) for asset, path in catalog.assets.items()}))
+    sources = {str(path):stamp for path, stamp in catalog.source_stamps.items() if path != catalog.config}
+    return digest((cases, {asset:source_stamp(path) for asset, path in catalog.assets.items()}, sources))
 
 
 def preview_scope_warnings(catalog):
@@ -365,6 +518,8 @@ def preview_scope_warnings(catalog):
 
     hidden = linked_files = 0
     for path in set(catalog.assets.values()):
+        if not path.is_relative_to(catalog.root):
+            continue
         hidden += int(any(part.startswith(".") for part in path.relative_to(catalog.root).parts))
         linked_files += int(linked(path.parent))
     warnings = []
@@ -378,12 +533,14 @@ def preview_scope_warnings(catalog):
 def preview_summary(catalog):
     summaries = []
     for name, task in catalog.tasks.items():
+        if task["kind"] == "group":
+            continue
         roles = task_roles(task)
         count = dict.fromkeys(roles, 0)
         seen = {role:set() for role in roles}
         shared = set()
         for case in task["cases"]:
-            for role, asset in {**case["assets"], **case.get("figures", {})}.items():
+            for role, asset in case_assets(task, case).items():
                 count[role] += 1
                 if asset in seen[role]:
                     shared.add(role)
@@ -402,9 +559,10 @@ def save_yaml(destination, contents):
         raise ValueError(f"File already exists: {destination}. Choose a new name.")
     if not destination.parent.is_dir():
         raise ValueError(f"Save folder does not exist: {destination.parent}")
+    contents = contents.encode("utf-8")
     fd, temporary = tempfile.mkstemp(dir=destination.parent, prefix=".voxelqc-", suffix=".yaml")
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as output:
+        with os.fdopen(fd, "wb") as output:
             output.write(contents)
         # Atomically publish a new file without overwriting a concurrent save.
         try:
@@ -413,31 +571,136 @@ def save_yaml(destination, contents):
             if exc.errno not in {errno.EPERM, errno.EXDEV, errno.ENOTSUP, errno.EOPNOTSUPP}:
                 raise
             # Some removable drives do not support hard links.
-            with destination.open("x", encoding="utf-8") as output:
+            with destination.open("xb") as output:
                 output.write(contents)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+    return written_yaml_stamp(destination, contents)
+
+
+def written_yaml_stamp(destination, contents):
+    stamp = source_stamp(destination)
+    try:
+        matches = destination.read_bytes() == contents
+    except OSError:
+        matches = False
+    if not matches or source_stamp(destination) != stamp:
+        abort(409, "The YAML changed while saving. Reopen the current file before continuing.")
+    return stamp
+
+
+def replace_yaml(destination, contents, expected):
+    """Replace the edited YAML atomically, unless it was changed since opening."""
+    fd, temporary = tempfile.mkstemp(dir=destination.parent, prefix=".voxelqc-", suffix=".yaml")
+    try:
+        with os.fdopen(fd, "wb") as output:
+            if source_stamp(destination) != expected:
+                abort(409, "The YAML changed on disk. Cancel and reopen the current workspace before editing it.")
+            os.chmod(temporary, destination.stat().st_mode & 0o777)
+            output.write(contents)
+            output.flush()
+            os.fsync(output.fileno())
+        if source_stamp(destination) != expected:
+            abort(409, "The YAML changed on disk. Cancel and reopen the current workspace before editing it.")
+        os.replace(temporary, destination)
+        return written_yaml_stamp(destination, contents)
     finally:
         Path(temporary).unlink(missing_ok=True)
 
 
-class WorkspaceBuilder:
-    """A loopback setup app that hands over to the ordinary viewer after saving."""
+@dataclass
+class WorkspaceEdit:
+    catalog: Catalog
+    contents: bytes
+    stamp: tuple
+    document: dict
+    draft: dict
+    case: str | None
+    names: dict
+    return_path: str | None
 
-    def __init__(self, initial, state, cache):
+    @classmethod
+    def open(cls, catalog, case, state, return_path=None):
+        config = catalog.config
+        stamp = source_stamp(config)
+        if stamp != catalog.source_stamps[config]:
+            abort(409, "The YAML changed on disk. Reopen the workspace before editing it.")
+        contents = config.read_bytes()
+        document = yaml_document(config)
+        if source_stamp(config) != stamp:
+            abort(409, "The YAML changed while opening the editor. Reopen the workspace.")
+        draft = workspace_draft(catalog, document)
+        if case in catalog.cases:
+            draft["selected_task"] = catalog.cases[case][0]["name"]
+        with closing(sqlite3.connect(state / "reviews.sqlite")) as con:
+            names = workspace_task_names(con, config)
+        draft["reserved_names"] = [name for name, (_, reviewed) in names.items() if reviewed]
+        if return_path:
+            try:
+                url = urlsplit(return_path)
+                query = parse_qs(url.query)
+                if (url.scheme or url.netloc or url.path != "/" or
+                        query.get("case") != [case] or query.get("workspace_key") != [workspace_key(catalog)]):
+                    return_path = None
+                else:
+                    return_path = "/?" + url.query
+            except ValueError:
+                return_path = None
+        return cls(catalog, contents, stamp, document, draft, case, names, return_path)
+
+    def return_url(self, catalog, *, cancelled=False):
+        if self.case in catalog.cases and catalog.root == self.catalog.root:
+            if cancelled and self.return_path:
+                return self.return_path
+            return "/?" + urlencode({"case":self.case, "workspace_key":workspace_key(catalog)})
+        return "/"
+
+
+class WorkspaceBuilder:
+    """A loopback setup app with an editable local viewer at the same address."""
+
+    def __init__(self, initial, state, cache, active=None):
         self.initial = directory(str(initial or Path.cwd()))
         self.state, self.cache = Path(state), Path(cache)
         self.token = secrets.token_urlsafe(24)
         self.lock = Lock()
-        self.scan, self.stop, self.preview, self.active = None, None, None, None
+        self.scan, self.stop, self.preview, self.edit = None, None, None, None
+        self.active = None
         self.builder = self.create_builder()
+        if active is not None:
+            self.activate(active)
 
     def __call__(self, environ, start_response):
-        app = self.builder if environ["PATH_INFO"].startswith("/api/builder/") else self.active or self.builder
-        return app(environ, start_response)
+        path = environ["PATH_INFO"]
+        if path.startswith("/api/builder/") or path == "/workspace/edit":
+            return self.builder(environ, start_response)
+        # Finish viewer mutations before switching configuration and review bindings.
+        if path.startswith("/api/") and environ["REQUEST_METHOD"] not in {"GET", "HEAD", "OPTIONS"}:
+            with self.lock:
+                return (self.active or self.builder)(environ, start_response)
+        return (self.active or self.builder)(environ, start_response)
 
-    def scan_worker(self, root, stop):
+    def clear_setup(self):
+        if self.stop is not None:
+            self.stop.set()
+        self.scan, self.stop, self.preview, self.edit = None, None, None, None
+
+    def activate(self, app):
+        app.config["WORKSPACE_INSTANCE"] = secrets.token_urlsafe(24)
+        self.active = app
+        self.clear_setup()
+
+    def require_session(self):
+        supplied = request.headers.get("X-VoxelQC-Builder", "")
+        if not supplied.isascii() or not secrets.compare_digest(supplied, self.token):
+            abort(403, "Reopen the workspace setup in this browser.")
+        if self.active is not None and self.edit is None:
+            abort(409, "A workspace has already been opened. Go to the viewer.")
+
+    def scan_worker(self, root, stop, scan):
         def progress(examined, folders, files):
             with self.lock:
-                self.scan.update(examined=examined, folders=folders, files=files)
+                scan.update(examined=examined, folders=folders, files=files)
 
         try:
             suggestions, warnings = discover_files(root, stop, progress)
@@ -447,19 +710,58 @@ class WorkspaceBuilder:
         except Exception as exc:
             result = {"state":"failed", "error":str(exc)}
         with self.lock:
-            self.scan.update(result)
+            scan.update(result)
+
+    def blocked_tasks(self, document, catalog):
+        existing = self.edit
+        return [name for name, task in catalog.tasks.items() if task["kind"] != "group" and not task["cases"]
+                and not (existing and catalog.root == existing.catalog.root
+                         and name in existing.catalog.tasks and not existing.catalog.tasks[name]["cases"]
+                         and document["tasks"][name] == existing.document["tasks"].get(name))]
+
+    def open_saved(self, destination, root, signature, expected=None, task_names=None):
+        catalog = Catalog(destination, root)
+        if expected is not None and catalog.source_stamps[catalog.config] != expected:
+            abort(409, "The YAML changed while opening the workspace. Reopen it before editing.")
+        if preview_signature(catalog) != signature:
+            abort(409, "The matched files changed while opening the workspace. Preview again.")
+        return create_catalog_app(catalog, self.state, self.cache, task_names=task_names)
+
+    def save_edit(self, document, root, signature, names):
+        edit = self.edit
+        destination = edit.catalog.config
+        if source_stamp(destination) != edit.stamp:
+            abort(409, "The YAML changed on disk. Cancel and reopen the current workspace before editing it.")
+        jobs = self.active.extensions["metric_jobs"]
+        with jobs.lock:
+            if jobs.active is not None:
+                abort(409, "A QC metric calculation is running. Finish it or cancel it in Group QC before saving changes.")
+        installed = None
+        if document != edit.document:
+            installed = replace_yaml(destination, yaml_text(document).encode("utf-8"), edit.stamp)
+        try:
+            opened = self.open_saved(destination, root, signature, installed or edit.stamp, names)
+        except Exception:
+            if installed is not None:
+                # Restore the exact original bytes. A concurrent external edit is never overwritten.
+                edit.stamp = replace_yaml(destination, edit.contents, installed)
+                edit.catalog.source_stamps[destination] = edit.stamp
+                for sources in jobs.sources.values():
+                    sources[destination] = list(edit.stamp)
+            raise
+        url = edit.return_url(opened.extensions["catalog"])
+        self.activate(opened)
+        return destination, url
 
     def create_builder(self):
         app = Flask(__name__)
-        app.config.update(TRUSTED_HOSTS=["127.0.0.1", "localhost", "[::1]"], MAX_CONTENT_LENGTH=65536)
+        app.config.update(TRUSTED_HOSTS=["127.0.0.1", "localhost", "[::1]"], MAX_CONTENT_LENGTH=2 * 1024 * 1024)
 
         @app.before_request
         def verify():
             if request.path.startswith("/api/builder/"):
-                if not secrets.compare_digest(request.headers.get("X-VoxelQC-Builder", ""), self.token):
-                    abort(403, "Reopen the workspace setup in this browser.")
-                if self.active is not None:
-                    abort(409, "A workspace has already been opened. Go to the viewer.")
+                with self.lock:
+                    self.require_session()
 
         @app.after_request
         def headers(response):
@@ -473,7 +775,7 @@ class WorkspaceBuilder:
         def error(exc):
             if isinstance(exc, HTTPException):
                 return jsonify(error=exc.description), exc.code
-            if isinstance(exc, (ValueError, OSError)):
+            if isinstance(exc, (ValueError, OSError, sqlite3.Error)):
                 return jsonify(error=str(exc)), 422
             app.logger.exception("Workspace setup error")
             return jsonify(error="Unexpected workspace setup error"), 500
@@ -481,6 +783,37 @@ class WorkspaceBuilder:
         @app.get("/")
         def index():
             return render_template("new-workspace.html", token=self.token, initial=str(self.initial))
+
+        @app.get("/workspace/edit")
+        def edit_workspace():
+            if request.headers.get("Sec-Fetch-Site") == "cross-site":
+                abort(403, "Open the editor from the local viewer.")
+            with self.lock:
+                if self.active is None:
+                    abort(404, "Open a workspace before editing.")
+                catalog = self.active.extensions["catalog"]
+                edit = WorkspaceEdit.open(catalog, request.args.get("case"), self.state, request.args.get("return"))
+                self.clear_setup()
+                self.edit = edit
+                self.token = secrets.token_urlsafe(24)
+                return render_template("new-workspace.html", token=self.token, initial=str(catalog.root),
+                                       editing=True, destination=str(catalog.config))
+
+        @app.get("/api/builder/draft")
+        def draft():
+            with self.lock:
+                self.require_session()
+                return jsonify(self.edit.draft if self.edit else {})
+
+        @app.post("/api/builder/cancel")
+        def cancel():
+            with self.lock:
+                self.require_session()
+                if self.edit is None:
+                    abort(409, "There is no workspace edit to cancel.")
+                url = self.edit.return_url(self.active.extensions["catalog"], cancelled=True)
+                self.clear_setup()
+                return jsonify(url=url)
 
         @app.get("/api/builder/folders")
         def folders():
@@ -497,21 +830,24 @@ class WorkspaceBuilder:
         def scan_start():
             root = directory(mapping(request.get_json(), "Discovery").get("root"))
             with self.lock:
+                self.require_session()
                 if self.scan and self.scan["state"] in {"running", "cancelling"}:
                     abort(409, "Wait for discovery to finish or cancel it.")
                 self.scan = {"root":str(root), "state":"running", "examined":0, "folders":0, "files":0}
                 self.stop = Event()
-                Thread(target=self.scan_worker, args=(root, self.stop), daemon=True, name="voxelqc-discovery").start()
+                Thread(target=self.scan_worker, args=(root, self.stop, self.scan), daemon=True, name="voxelqc-discovery").start()
                 return jsonify(self.scan)
 
         @app.get("/api/builder/discovery")
         def scan_status():
             with self.lock:
+                self.require_session()
                 return jsonify(self.scan or {"state":"idle"})
 
         @app.post("/api/builder/discovery/cancel")
         def scan_cancel():
             with self.lock:
+                self.require_session()
                 if self.scan and self.scan["state"] == "running":
                     self.stop.set()
                     self.scan["state"] = "cancelling"
@@ -519,18 +855,29 @@ class WorkspaceBuilder:
 
         @app.post("/api/builder/preview")
         def preview():
-            document = workspace_document(request.get_json())
-            catalog = preview_catalog(document)
+            data = mapping(request.get_json(), "Workspace")
+            with self.lock:
+                self.require_session()
+                edit = self.edit
+            root = directory(data.get("root"))
+            document, names = workspace_document(data, edit)
+            catalog = preview_catalog(document, root)
+            if edit:
+                with closing(sqlite3.connect(self.state / "reviews.sqlite")) as con:
+                    check_task_names(con, edit.catalog.config, catalog, names)
             token = secrets.token_urlsafe(18)
             summaries = preview_summary(catalog)
             with self.lock:
-                self.preview = (token, document, catalog, preview_signature(catalog))
+                self.require_session()
+                self.preview = (token, document, catalog, preview_signature(catalog), names)
+                blocked = self.blocked_tasks(document, catalog)
             return jsonify(token=token, tasks=summaries, warnings=[*catalog.warnings, *preview_scope_warnings(catalog)], yaml=yaml_text(document),
-                           save_path=str(Path(document["dataset"]["root"]) / "workspace.yaml"))
+                           can_save=not blocked, save_path=str(edit.catalog.config if edit else root / "workspace.yaml"))
 
         @app.get("/api/builder/preview")
         def preview_page():
             with self.lock:
+                self.require_session()
                 if self.preview is None or self.preview[0] != request.args.get("token"):
                     abort(409, "Preview the current task definitions again.")
                 catalog = self.preview[2]
@@ -550,24 +897,27 @@ class WorkspaceBuilder:
         def save():
             data = mapping(request.get_json(), "Save")
             with self.lock:
-                if self.active is not None or self.preview is None or self.preview[0] != data.get("token"):
+                self.require_session()
+                if self.preview is None or self.preview[0] != data.get("token"):
                     abort(409, "Preview the task definitions again before saving.")
-                _, document, prior, signature = self.preview
-                if any(not task["cases"] for task in prior.tasks.values()):
+                _, document, prior, signature, names = self.preview
+                if self.blocked_tasks(document, prior):
                     abort(422, "Every task needs at least one matched case or fixed image. Correct the paths and preview again.")
+                if preview_signature(preview_catalog(document, prior.root)) != signature:
+                    abort(409, "The matched files or metadata changed. Preview the workspace again before saving.")
+                if self.edit is not None:
+                    destination, url = self.save_edit(document, prior.root, signature, names)
+                    return jsonify(path=str(destination), url=url)
                 destination = Path(text(data.get("path"), "Save path")).expanduser().absolute()
-                if preview_signature(preview_catalog(document)) != signature:
-                    abort(409, "The matched files changed. Preview the workspace again before saving.")
-                save_yaml(destination, yaml_text(document))
+                destination = destination.parent.resolve() / destination.name
+                expected = save_yaml(destination, yaml_text(document))
                 try:
-                    opened = create_app(destination, None, self.state, self.cache)
-                except (ValueError, OSError, sqlite3.Error) as exc:
+                    opened = self.open_saved(destination, prior.root, signature, expected)
+                except (ValueError, OSError, sqlite3.Error, HTTPException) as exc:
+                    if isinstance(exc, HTTPException):
+                        abort(exc.code, f"Saved {destination}, but the viewer could not open it: {exc.description}")
                     abort(422, f"Saved {destination}, but the viewer could not open it: {exc}")
-                if preview_signature(opened.extensions["catalog"]) != signature:
-                    abort(409, f"Saved {destination}, but the matched files changed while opening it. Preview again or open the saved YAML.")
-                self.active = opened
-                if self.stop is not None:
-                    self.stop.set()
+                self.activate(opened)
             return jsonify(path=str(destination), url="/")
 
         return app

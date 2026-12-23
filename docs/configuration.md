@@ -13,6 +13,12 @@ Run `voxelqc` without a file and open the printed local address. You can start t
 
 The folder browser reads paths on the computer running VoxelQC. The data stay in their original locations.
 
+### Edit a local workspace
+
+Open **Config** in the viewer and select **Edit workspace**. The builder loads the current dataset, tasks, paths and starting views. Change the definitions, preview the matched files and select **Save changes** to update the YAML and return to the viewer. **Cancel** returns to the workspace without saving. Use one path per line for alternative filenames.
+
+The editor keeps the other YAML settings, including metadata, flags, ratings, timelines, measurements and Group QC. Edits to a task name or review inputs can create a new review identity. Earlier records remain in the review database and are available under **Review history** in the Cases panel. A name with review history remains associated with its original task. Saving actual changes regenerates the YAML formatting.
+
 ## Remote workspace on Narval
 
 The same command can open a workspace whose scans live on Narval. Use an approved cluster account, OpenSSH and OpenSSL on your review computer, and access to Slurm and the dataset. Configure your usual SSH authentication, including multifactor authentication, before starting.

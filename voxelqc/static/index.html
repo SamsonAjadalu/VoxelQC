@@ -39,6 +39,8 @@
             <div id="source-review-target"><dt>Required for review</dt><dd id="source-review-roles"></dd></div>
             <div id="source-review-coverage"><dt>Cases with required image</dt><dd id="source-review-count"></dd></div>
           </dl>
+          <button id="edit-workspace" type="button" hidden>Edit workspace</button>
+          <span id="edit-workspace-status" class="feedback" role="status"></span>
         </details>
         <div class="layout">
           <aside id="case-sidebar" aria-label="Workspace tools">
@@ -80,6 +82,7 @@
                 <small id="review-summary-scope">Current QC task</small>
                 <div id="counts"></div>
                 <button id="csv">↓ Export QC results</button>
+                <a id="review-history" hidden>Review history</a>
                 <small id="csv-status" role="status"><span id="csv-result"></span> <span id="csv-unsaved"></span></small>
               </div>
             </div>

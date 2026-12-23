@@ -5,12 +5,13 @@
 .builder-actions { display: flex; align-items: end; gap: .55rem; flex-wrap: wrap; }
 .builder-actions .grow { flex: 1 1 16rem; min-width: 0; }
 .builder-actions > span { align-self: center; }
-.builder-section input, .builder-section select { width: 100%; }
+.builder-section input, .builder-section select, .builder-section textarea { width: 100%; }
 .builder-section select[size] { padding: .2rem; }
 .builder-suggestions { display: grid; gap: .5rem; }
 .builder-files { display: grid; gap: .45rem; }
 .builder-file { display: grid; grid-template-columns: 4.5rem minmax(8rem, 1fr) minmax(12rem, 2fr) auto; align-items: end; gap: .5rem; padding: .6rem; border: 1px solid var(--edge); border-radius: .4rem; }
 .builder-file > span { align-self: center; font-size: .85rem; }
+.builder-file textarea { resize: vertical; }
 .builder-view { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: .6rem; }
 .builder-view fieldset { border: 1px solid var(--edge); min-width: 0; margin: 0; padding: .35rem .6rem; border-radius: .45rem; }
 #starting-overlays { display: flex; flex-wrap: wrap; gap: .5rem; }

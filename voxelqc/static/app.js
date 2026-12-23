@@ -39,7 +39,12 @@ function panel(title, ...nodes) {
 async function json(url, opts) {
   return (await fetchForWorkspace(url, opts)).json();
 }
-const fetchForWorkspace = (url, options) => fetchOk(url, workspaceOptions(model?.workspace_key, options));
+const fetchForWorkspace = (url, options) => fetchOk(url, workspaceOptions(model?.workspace_key, options, model?.workspace_instance));
+function reviewHistoryURL() {
+  const params = new URLSearchParams({workspace_key:model.workspace_key});
+  if (model.workspace_instance) params.set("workspace_instance", model.workspace_instance);
+  return "/api/review-history.csv?" + params;
+}
 const supportingFigures = supportingFigureViewer($("supporting-figures"),
   (asset, signal, c, role) => {
     const headers = {"X-VoxelQC-Case":c.id, "X-VoxelQC-Supporting-Figure":role};
@@ -963,6 +968,32 @@ async function openGroupQC(event) {
     link.removeAttribute("aria-busy");
   }
 }
+async function editWorkspace() {
+  const control = $("edit-workspace");
+  const message = $("edit-workspace-status");
+  control.disabled = true;
+  message.textContent = reviewIntents.size ? "Saving reviews…" : "";
+  try {
+    await waitForReviewQueue();
+    if (reviewIntents.size) {
+      message.textContent = "Resolve unsaved reviews before editing the workspace.";
+      return;
+    }
+    const params = new URLSearchParams();
+    if (item) {
+      params.set("case", item.id);
+      const previous = new URL(caseHistory.pending || location.href, location.origin);
+      previous.searchParams.set("case", item.id);
+      previous.searchParams.set("workspace_key", model.workspace_key);
+      const returnPath = previous.pathname + previous.search;
+      caseHistory.replace(returnPath, true);
+      params.set("return", returnPath);
+    }
+    location.assign("/workspace/edit?" + params);
+  } finally {
+    control.disabled = false;
+  }
+}
 function toggleReviewStatus(c, selected) {
   const intended = reviewIntents.get(c.id);
   const failed = intended && $("review-error-" + c.id);
@@ -1252,7 +1283,7 @@ function review() {
     {id:"review-readiness", class:"muted"}), reload);
   if (c.reviewContext?.previous) {
     const archived = el("a", "Previous reviews", {
-      href:"/api/review-history.csv?" + new URLSearchParams({workspace_key:model.workspace_key}),
+      href:reviewHistoryURL(),
       title:"Download reviews associated with an earlier or unknown version of the inputs",
     });
     bar.append(archived);
@@ -3556,7 +3587,15 @@ async function showView(prepared = new Map(), retryPosition = false, preserveSet
   }
 }
 async function start() {
-  model = await json("/api/workspace", {headers:{"X-VoxelQC-Bootstrap":"1"}});
+  const linkedInstance = caseAddress.get("workspace_instance");
+  const bootstrap = linkedInstance ? "?" + new URLSearchParams({workspace_instance:linkedInstance}) : "";
+  model = await json("/api/workspace" + bootstrap, {headers:{"X-VoxelQC-Bootstrap":"1"}});
+  if (linkedInstance) {
+    const url = new URL(location.href);
+    url.searchParams.delete("workspace_instance");
+    caseAddress.delete("workspace_instance");
+    caseHistory.replace(url.pathname + url.search + url.hash);
+  }
   $("dataset").textContent = model.dataset;
   if (model.standalone_table) {
     $("source-kind").textContent = "Table";
@@ -3565,6 +3604,10 @@ async function start() {
   $("config-name").textContent = model.config_file.split(/[\\/]/).pop();
   $("config-file").textContent = model.config_file;
   $("dataset-root").textContent = model.dataset_root;
+  $("edit-workspace").hidden = !model.workspace_instance;
+  $("edit-workspace").onclick = editWorkspace;
+  $("review-history").hidden = !model.review_history_available;
+  $("review-history").href = reviewHistoryURL();
   for (const t of model.tasks) {
     for (const c of t.cases) c.meta = Object.assign(Object.create(null), c.meta);
     labelCases(t.cases);
