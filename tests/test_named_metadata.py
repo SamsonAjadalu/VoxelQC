@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 import yaml
 
+from review_client import put_current_review
 from serve_named_metadata import create_workspace
 from test_metric_jobs import save, wait_for_table
 from voxelqc.catalog import Catalog
@@ -97,6 +98,9 @@ def test_originals_remain_plottable_with_shared_details_and_exact_links(tmp_path
     assert scans["defaults"]["metric_labels"]["expert_rating"] == "Expert rating (visit)"
     assert scans["defaults"]["metric_help"]["expert_rating"]["source"] == "Anatomical QC"
     assert all(r["values"]["Brain mask / volume"] for r in scans["rows"])
+    other_cache = measure(open_workspace(tmp_path, path, "new-cache"), "Anatomy")
+    assert other_cache["table_key"] == scans["table_key"]
+    assert other_cache["source_file"] != scans["source_file"]
     assert table(client, "Anatomical QC") == visits
     assert table(client, "Participants") == people
     # Changing the number of acquisitions cannot change the dropdown or multiply visit statistics.
@@ -109,6 +113,69 @@ def test_originals_remain_plottable_with_shared_details_and_exact_links(tmp_path
     assert new_people["rows"][0]["row_key"] == subject["row_key"]
     assert len(table(reopened, "Anatomical QC")["rows"]) == 3
     assert len(measure(reopened, "Anatomy")["rows"]) == 5
+
+
+def test_replacing_one_scan_path_invalidates_a_participant_queue(tmp_path):
+    config = create_workspace(tmp_path)
+    before = table(open_workspace(tmp_path, config), "Participants")
+    for image in tmp_path.glob("*/*/anat/*/t1.nii.gz"):
+        save(image.with_name("other.nii.gz"), np.ones((4, 4, 4)))
+    config.write_text(config.read_text().replace("t1.nii.gz", "other.nii.gz"))
+    reopened = open_workspace(tmp_path, config)
+    after = table(reopened, "Participants")
+    assert before["rows"] == after["rows"]
+    assert before["table_key"] == after["table_key"]
+    assert before["table_revision"] != after["table_revision"]
+    query = {"task": "Participants", "table_key": before["table_key"], "table_revision": before["table_revision"]}
+    assert reopened.get("/api/group/queue", query_string=query).status_code == 409
+
+
+@pytest.mark.parametrize("name", ["Participants", "Anatomy"])
+def test_queue_detects_in_place_replacement_without_blocking_an_unchanged_scan(tmp_path, name):
+    config = create_workspace(tmp_path)
+    client = open_workspace(tmp_path, config)
+    # Anatomy measures masks only. A new T1 affects review but leaves the measurements current.
+    before = table(client, name) if name == "Participants" else measure(client, name)
+    query = {"task": name, "table_key": before["table_key"], "table_revision": before["table_revision"]}
+    queue = {"queue_task": name, "queue_revision": before["table_revision"]}
+    first, second = [case["id"] for row in before["rows"] for case in row["cases"]][:2]
+    review = f"/api/review/{first}"
+    context = review + "/context"
+    link = {"case": first, "review_queue": "saved", **queue}
+    assert client.get("/", query_string=link).status_code == 200
+    assert client.get(context, query_string=queue).status_code == 200
+    assert put_current_review(client, review, json={"status": "Passed", **queue}).status_code == 200
+    assert table(client, name)["table_revision"] == before["table_revision"]
+
+    # A scan can change while the case viewer is already on another queue item.
+    save(tmp_path / "001/01/anat/01/t1.nii.gz", np.full((4, 4, 4), 9))
+    assert client.get(context, query_string=queue).status_code == 409
+    assert client.get("/api/group/queue", query_string=query).status_code == 409
+    assert put_current_review(client, f"/api/review/{second}", json={"status": "Passed", **queue}).status_code == 200
+    for session in (client, open_workspace(tmp_path, config)):
+        assert session.get("/", query_string=link).status_code == 404
+        assert session.get("/api/group/queue", query_string=query).status_code == 409
+        assert session.get("/api/group/queue", query_string={**query, "reviews": 1}).status_code == 409
+        assert put_current_review(session, review, json={"status": "Passed", **queue}).status_code == 409
+        fresh = table(session, name)
+        assert fresh["rows"] == before["rows"]
+        assert fresh["table_revision"] != before["table_revision"]
+        refreshed = session.get("/api/group/queue", query_string={
+            **query, "table_revision": fresh["table_revision"], "reviews": 1})
+        assert refreshed.status_code == 200
+        assert first not in refreshed.json["reviews"] and refreshed.json["reviews"][second]["status"] == "Passed"
+        assert session.get(context, query_string={**queue, "queue_revision": fresh["table_revision"]}).status_code == 200
+
+
+def test_queue_rejects_a_case_outside_its_table(tmp_path):
+    config = create_workspace(tmp_path)
+    client = open_workspace(tmp_path, config)
+    anatomy = table(client, "Anatomical QC")
+    other = table(client, "Functional QC")["rows"][0]["case_id"]
+    queue = {"queue_task": "Anatomical QC", "queue_revision": anatomy["table_revision"]}
+    assert client.get("/", query_string={"case": other, "review_queue": "saved", **queue}).status_code == 404
+    assert client.get(f"/api/review/{other}/context", query_string=queue).status_code == 409
+    assert put_current_review(client, f"/api/review/{other}", json={"status": "Passed", **queue}).status_code == 409
 
 
 def test_combined_runs_keep_both_sides_and_block_ambiguous_keys(tmp_path):
@@ -151,6 +218,10 @@ def test_combined_runs_keep_both_sides_and_block_ambiguous_keys(tmp_path):
         if row is conflict:
             assert csv_row["source_revision"]
             assert csv_row["case_id"] == next(c["id"] for c in scans if c["key"] == ["020", "01", "01"])
+            # The metric belongs to a real scan, but the disputed CSV row
+            # cannot put it in this table's queue.
+            queue = {"queue_task": name, "queue_revision": measured["table_revision"]}
+            assert client.get(f"/api/review/{csv_row['case_id']}/context", query_string=queue).status_code == 409
         else:
             assert csv_row["case_id"] == (row["case_id"] or "")
         assert row["values"].items() <= csv_row.items()

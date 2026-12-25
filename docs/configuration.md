@@ -40,7 +40,9 @@ tasks:
 
 Run `voxelqc workspace.yaml` from your computer. OpenSSH handles sign-in and MFA. Keep credentials out of the YAML. The launcher checks for the pinned release in a dedicated environment under your cluster home. If it is missing, the launcher shows the version and destination and asks before installing. Declining leaves the cluster unchanged. Subsequent launches reuse the verified environment. Choose a release that supports your workspace settings and viewer features.
 
-The job uses Slurm on a compute node. After discovery finishes, VoxelQC opens the local browser URL through an SSH forward and a mutually authenticated, encrypted session connection. The reviewer uses the same browser features as a local workspace. The scans stay on the cluster.
+The pinned cluster package supplies the viewer. The example above uses a simple T1 task. The published 0.1.1 package predates named metadata tables, generated measurements and the pending-save panel. Those features require a cluster build that includes them. Updating only your local launcher leaves the cluster viewer unchanged.
+
+The job runs on a Slurm compute node. After discovery finishes, VoxelQC opens a local browser URL through SSH and a mutually authenticated, encrypted connection. The dataset stays in its original directory. Your browser receives the requested images, which can include a full 3D scan in Interactive mode. Use a computer approved for viewing those data. The remote worker requests that browsers avoid caching responses. Exports you download are local files.
 
 | Remote option | Behavior |
 | --- | --- |
@@ -53,15 +55,21 @@ The job uses Slurm on a compute node. After discovery finishes, VoxelQC opens th
 
 Use an absolute dataset root on the cluster. A supplied `--root` also needs to be an absolute cluster path. Set `remote: false` or `remote.enabled: false` to use the normal local launch.
 
-Each reviewer uses their own account and `work_dir` with the shared dataset. The launcher stores the Python environment under `~/.local/share/voxelqc/remote`. It stores staged configurations, reviews, session logs and caches under `<work_dir>/.voxelqc/`. It tests writing there on the login node before submission and on the compute node before starting the viewer. If either test fails, choose a path writable from both nodes. Changing `work_dir` starts a separate review history. Choose persistent storage when available. If only scratch is writable, export reviews before the cluster purges scratch. The `--state` and `--cache` options apply to local workspaces.
+Each reviewer uses their own account and `work_dir` with the shared dataset. The launcher stores the Python environment under `~/.local/share/voxelqc/remote`. It stores staged configurations, reviews, session logs and caches under `<work_dir>/.voxelqc/`.
+
+Choose a directory you own where only you can write. An existing `work_dir` with permissions `0755` is acceptable. The `.voxelqc` directories must be accessible only to you. The launcher creates missing directories with private permissions and leaves existing permissions unchanged. Cluster mount aliases above `work_dir` are fine. The work directory itself and the directories VoxelQC uses below it cannot be symbolic links.
+
+The launcher checks permissions and tests writing on the login node before submission and on the compute node before starting the viewer. If either check fails, inspect the path shown in the error on that node. Changing `work_dir` starts a separate review history. Choose persistent storage when available. If only scratch is writable, export reviews before the cluster purges scratch. The `--state` and `--cache` options apply to local workspaces.
 
 Slurm queue status appears in the terminal while waiting. The terminal also prints the job ID and log path. Keep the command running during review. Ctrl+C cancels the session's Slurm job, removes its session credentials and closes the SSH connection. If the connection drops before cancellation completes, the terminal reports the job ID so its status can be checked on the cluster.
 
 ### Recover a remote review
 
 1. Keep the original tab open if a save is pending. The status and counts reflect confirmed reviews. Use **Retry save** when the connection returns. Retrying the same change is safe even if the first response was lost. If another reviewer changed the record, compare both versions before deciding which to keep.
-2. Check the launcher terminal. Loss of contact alone cannot establish a Slurm timeout. The launcher reports a timeout only when Slurm confirms it for this job.
+2. Check the launcher terminal. While SSH remains connected, VoxelQC retries a failed Slurm status check twice, three seconds apart. The launcher reports a timeout only when Slurm confirms it for this job.
 3. If the launcher stopped, copy any pending notes before closing the old tab. Run the printed command again from the same local directory, using the same YAML path, dataset root and `remote.work_dir`. Open the new browser link and check the saved decision and notes. A fresh session can restore only changes that reached the server.
+
+Adding or removing a trailing slash on the dataset root reuses the same review history. If an earlier build already created two histories, VoxelQC warns you and uses the exact path spelling. The two databases stay separate.
 
 ## Dataset paths and case IDs
 
@@ -188,7 +196,9 @@ Put the file under the dataset root. Map identifiers to the exact column headers
 | A visit | Also `session_column` | All their runs at that visit |
 | A run within a visit | Also `run_column` | That exact run |
 
-For a dataset with runs and no sessions, map subject and run. Limit a table to specific tasks with `tasks: [Functional]`. Use `metric_details` only when a field needs a display name, unit or description. All the columns are available without these labels. Use **Choose columns** in the viewer and **Visible columns** in Group QC.
+For a dataset with runs and no sessions, map subject and run. If run numbers repeat across visits, include `session_column` to distinguish them. Otherwise one row for run `01` applies to every visit with that run number for the participant.
+
+Limit a table to specific tasks with `tasks: [Functional]`. Use `metric_details` only when a field needs a display name, unit or description. All the columns are available without these labels. Use **Choose columns** in the viewer and **Visible columns** in Group QC.
 
 ### Example with two visits and six scans
 

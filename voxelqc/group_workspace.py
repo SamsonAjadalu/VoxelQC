@@ -305,6 +305,7 @@ class GroupExplorer:
         self.generated_revision = None
         self.observations = None
         self.summary = {}
+        self._queue_inputs = ()
         if source := getattr(catalog, "named_tables", {}).get(name):
             self.name = name
             observations = self.observations = ObservationTable(catalog, source, plan, generated)
@@ -400,19 +401,54 @@ class GroupExplorer:
                 self.links.append((None, None))
 
     @cached_property
-    def table_revision(self):
+    def case_assets(self):
+        if self.observations is not None:
+            ids = (cid for cases in self.observations.cases for cid in cases)
+        else:
+            ids = (cid for cid, _ in self.links if cid)
+        return {cid: self.catalog.cases[cid][1]["assets"] for cid in ids}
+
+    @cached_property
+    def _row_revision(self):
         # PCA returns positional row indices. Hash the parsed data so another
         # server's ordering cannot be applied to this browser's table.
         signature = (workspace_key(self.catalog), str(self.table.path), self.table.fields,
-                     self.table.rows, self.links)
+                     self.table.rows, self.links, self.case_assets)
         if self.observations is not None:
             signature += (self.name, self.observations.cases, self.observations.status, self.row_keys)
         if self.generated_revision is not None:
             signature += (self.generated_revision,)
-        return digest(signature)[:24]
+        return digest(signature)
+
+    @property
+    def table_revision(self):
+        # Case and asset IDs both survive an in-place replacement. Sample each
+        # linked file once per table check, even when many runs share a reference.
+        assets = {asset for roles in self.case_assets.values() for asset in roles.values()}
+        stamps = {asset: source_stamp(self.catalog.assets[asset]) for asset in assets}
+        revision = digest((self._row_revision, stamps))[:24]
+        # Keep the previous snapshot for a second tab still on an unchanged
+        # scan. A cold or evicted snapshot requires a fresh full-table check.
+        if not self._queue_inputs or self._queue_inputs[0][0] != revision:
+            self._queue_inputs = ((revision, stamps), *self._queue_inputs[:1])
+        return revision
+
+    def current_queue_case(self, case_id, revision):
+        if case_id not in self.case_assets or self.catalog.cases[case_id][0]["scope"] != "case":
+            return False
+        # Next/Previous and review saves only need to recheck this scan.
+        for saved, stamps in self._queue_inputs:
+            if saved == revision:
+                return all(source_stamp(self.catalog.assets[asset]) == stamps[asset]
+                           for asset in self.case_assets[case_id].values())
+        return revision == self.table_revision
+
+    @property
+    def payload(self):
+        return {**self._payload, "table_revision": self.table_revision}
 
     @cached_property
-    def payload(self):
+    def _payload(self):
         rows = []
         for values, (case_id, preview), key in zip(self.table.rows, self.links, self.row_keys, strict=True):
             url = f"/api/assets/{preview}/{quote(self.catalog.assets[preview].name, safe='')}" if preview else None
@@ -426,13 +462,15 @@ class GroupExplorer:
                 rows[-1]["cases"] = [describe_case(self.catalog, case_id)]
         workspace = not isinstance(self.catalog, TableCatalog)
         scope = workspace_key(self.catalog)
-        table_key = digest((scope, str(self.table.path.resolve()), self.name))[:24]
+        # Relocating the calculation cache does not make a new QC table.
+        source = "generated" if self.generated_revision and not self.observations else str(self.table.path.resolve())
+        table_key = digest((scope, source, self.name))[:24]
         comma_fields = set(self.table.comma_decimal_fields)
         comma_fields.update(self.table.comma_decimal_candidates.intersection(self.defaults.get("metrics", ())))
         return dict(name=self.name, fields=self.table.schema, numeric_fields=self.table.numeric_fields,
                     missing_cells=sorted(MISSING_CELLS),
                     comma_decimal_fields=[field for field in self.table.fields if field in comma_fields],
                     rows=rows, defaults=self.defaults, workspace=workspace,
-                    workspace_key=scope, table_key=table_key, table_revision=self.table_revision,
+                    workspace_key=scope, table_key=table_key,
                     source_file=str(self.table.path), config_file=str(self.catalog.config) if workspace else None,
                     review_messages=self.catalog.warnings if not workspace else [], **self.summary)

@@ -33,7 +33,7 @@ export function createGroupQueue(data, query, label, {onLaunch, onChange}) {
   let filter, matches, entries = [], dirty = false, checking = false, stale = "";
   let filterVersion = 0, candidates, reviews, pending, manualToken, resumeToken, resumeCase;
   let tasks = new Set();
-  const needsChoice = () => candidates?.tasks.size > 1 && !tasks.size;
+  const needsChoice = () => candidates?.tasks.size > 0 && !tasks.size;
   const isManual = () => Boolean(!filter && matches?.size);
   const setMessage = text => { message.textContent = stale || text; };
 
@@ -73,7 +73,7 @@ export function createGroupQueue(data, query, label, {onLaunch, onChange}) {
     open.disabled = dirty || checking || stale || !entries.length || !reviews;
     resume.disabled = open.disabled;
     resume.hidden = !resumeCase;
-    download.disabled = dirty || checking || stale || !matches?.size || needsChoice();
+    download.disabled = dirty || checking || Boolean(pending) || stale || !matches?.size || needsChoice();
     clear.disabled = !matches && !dirty;
     selection.hidden = !isManual();
     if (isManual()) selection.textContent = `Preview queue (${matches.size.toLocaleString()})`;
@@ -101,7 +101,7 @@ export function createGroupQueue(data, query, label, {onLaunch, onChange}) {
     showPreview(data, entries, candidates?.unresolved || [], reviews, needsChoice());
   }
   function chooseTasks() {
-    entries = candidates.tasks.size < 2 ? candidates.entries : candidates.entries.filter(entry => tasks.has(entry.task));
+    entries = !candidates.tasks.size ? candidates.entries : candidates.entries.filter(entry => tasks.has(entry.task));
     preview();
     updateActions();
   }
@@ -109,9 +109,20 @@ export function createGroupQueue(data, query, label, {onLaunch, onChange}) {
     filterVersion++;
     dirty = false;
     resumeCase = resumeToken = undefined;
+    const choicePending = needsChoice();
     candidates = queueCandidates(data, matches);
-    tasks = new Set(restore ? query.getAll("queue_for").filter(task => candidates.tasks.has(task)) : []);
-    showTasks(candidates.tasks, tasks);
+    const requested = restore ? query.getAll("queue_for") : [];
+    // Never substitute the remaining task for a saved task that disappeared.
+    if (requested.some(task => !candidates.tasks.has(task))) {
+      candidates = matches = filter = manualToken = undefined;
+      dirty = true;
+      updateActions();
+      throw new Error("A selected task no longer matches these rows. Check the available scans and apply the filter or select rows again.");
+    }
+    const changedTasks = [...tasks].some(task => !candidates.tasks.has(task));
+    const confirm = (isManual() && (choicePending || changedTasks)) || (restore && query.has("queue_choose"));
+    tasks = new Set(candidates.tasks.size === 1 && !confirm ? candidates.tasks.keys() : requested);
+    showTasks(candidates.tasks, tasks, confirm);
     const count = candidates.entries.length.toLocaleString();
     const selected = isManual() ? "selected" : "matching";
     const rowLabel = data.row_unit && matches.size === 1 ? "row" : "rows";
@@ -135,10 +146,10 @@ export function createGroupQueue(data, query, label, {onLaunch, onChange}) {
   function checkDecisions() {
     if (!candidates?.entries.length || pending || stale) return;
     reviews = undefined;
-    updateActions();
     preview();
     pending = checkQueue(true).then(result => {
       reviews = result.reviews;
+      if (!dirty && message.textContent.startsWith("Could not check saved decisions.")) setMessage("");
       preview();
     }).catch(error => {
       if (error.status === 409) stale = error.message;
@@ -149,9 +160,13 @@ export function createGroupQueue(data, query, label, {onLaunch, onChange}) {
       pending = undefined;
       updateActions();
     });
+    updateActions();
   }
   window.addEventListener("focus", () => {
     if (details.open && !checking) checkDecisions();
+  });
+  details.addEventListener("toggle", () => {
+    if (details.open && !checking && !dirty) checkDecisions();
   });
   function resetForm() {
     for (const field of fields) controls[field].value = blank[field];
@@ -300,8 +315,10 @@ export function createGroupQueue(data, query, label, {onLaunch, onChange}) {
     checking = true;
     updateActions();
     try {
-      const {reviews} = await checkQueue(true);
+      const result = await checkQueue(true);
       if (version !== filterVersion) return;
+      reviews = result.reviews;
+      preview();
       exportQueue(data, entries, candidates.unresolved, reviews);
       if (!dirty) setMessage("Queue CSV downloaded.");
     } catch (error) {
@@ -331,6 +348,7 @@ export function createGroupQueue(data, query, label, {onLaunch, onChange}) {
         for (const field of fields) if (filter[field]) params.set("queue_" + field, filter[field]);
       } else if (manualToken) params.set("queue_selection", manualToken);
       for (const name of tasks) params.append("queue_for", name);
+      if (needsChoice()) params.set("queue_choose", "1");
       if (resumeCase) {
         params.set("queue_resume", resumeToken);
         params.set("queue_case", resumeCase.id);

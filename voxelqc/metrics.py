@@ -10,7 +10,8 @@ from .imaging import aligned, header, image_values, validate_payload, version
 from .mosaic import load_volume
 
 
-METRIC_VERSION = 1
+# Version 1 could cache measurements for images with zero-sized dimensions.
+METRIC_VERSION = 2
 # Each entry defines the exported column, its unit, and its interpretation.
 METRIC_FIELDS = {
     "image": {

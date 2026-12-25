@@ -41,7 +41,9 @@ export function chartChoices(data, numeric, query, saved, modes) {
     const value = query.get(name) ?? saved[name];
     if (numeric.includes(value) || value === "") return value;
     if (query.has(name)) return ""; // A stale bookmark must never plot a substitute.
-    return choices.find(k => k !== other) || "";
+    // The only numeric field remains a valid distribution even when it
+    // was also selected on the scatter plot's other axis.
+    return choices.find(k => k !== other) || (name === "x" && choices[0]) || "";
   }
   const x = axis("x", query.get("y") ?? saved.y);
   const group = query.get("group") ?? saved.group ?? defaults.group_by;

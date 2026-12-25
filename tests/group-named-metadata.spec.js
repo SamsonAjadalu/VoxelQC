@@ -1,7 +1,7 @@
 const {test:base, expect} = require("@playwright/test");
 const {spawn} = require("node:child_process");
 const {once} = require("node:events");
-const {mkdtemp, readFile, rm} = require("node:fs/promises");
+const {copyFile, mkdtemp, readFile, rm} = require("node:fs/promises");
 const {tmpdir} = require("node:os");
 const {join} = require("node:path");
 
@@ -180,6 +180,8 @@ test("participant links and review decisions follow the exact task and scan acro
   await page.locator("#queue-open").click();
   await expect(page.locator("#position")).toHaveText("1 of 6 in review queue");
   await expect(page.locator("#task")).toHaveValue("Anatomy");
+  for (const name of ["Anatomy", "Functional"])
+    await expect(button(page, name + " · 001 / 01 / 01")).toBeVisible();
   await button(page, "Flag").click();
   await button(page, "Next case").click();
   await button(page, "Next case").click();
@@ -196,6 +198,115 @@ test("participant links and review decisions follow the exact task and scan acro
   expect(reviews[anatomy[0]].status).toBe("Flagged");
   expect(reviews[functional[3]].status).toBe("Passed");
   expect(reviews[functional[0]]).toBeUndefined();
+  await page.evaluate(() => sessionStorage.removeItem("voxelqc.reviewQueue"));
+  await page.reload();
+  await expect(page.locator("#queue-notice")).toContainText("This review queue is unavailable");
+  await expect(page.locator("#task")).toHaveValue("Functional");
+  expect(new URL(page.url()).searchParams.get("case")).toBe(functional[0]);
+  await back(page).click();
+  await expect(page.locator("#row-select")).toHaveValue("0");
+  await expect(page.locator("#queue-value")).toHaveValue("001");
+  await expect(page.locator("#queue-resume")).toBeHidden();
+});
+
+test("an open queue blocks an in-place replacement on Next and keeps the other scans usable", async ({page, workspace}) => {
+  await page.goto(workspace.table("Participants"));
+  await page.getByRole("checkbox", {name:"Select row 1 for review"}).check();
+  await page.locator("#queue-selection").click();
+  await button(page, "Select all").click();
+  await page.locator("#queue-open").click();
+  await expect(button(page, "Pass")).toBeEnabled();
+  const folder = join(workspace.directory, "001/02/anat/01");
+  await copyFile(join(folder, "mask.nii.gz"), join(folder, "t1.nii.gz"));
+  await button(page, "Next case").click();
+  await expect(page.locator("#viewer")).toContainText("The queued scan or table changed");
+  await expect(page.locator("#viewer img, #viewer canvas")).toHaveCount(0);
+  await expect(button(page, "Pass")).toBeDisabled();
+  await expect(button(page, "Flag")).toBeDisabled();
+  await button(page, "Next case").click();
+  await expect(page.locator("#task")).toHaveValue("Functional");
+  await expect(button(page, "Pass")).toBeEnabled();
+  await button(page, "Pass").click();
+  await back(page).click();
+  await expect(page.locator("#queue-message")).toContainText("selection is unavailable");
+  await expect(page.locator("#queue-resume")).toBeHidden();
+});
+
+test("a saved queue never substitutes a remaining task when a selected task disappears", async ({page, workspace}) => {
+  await page.goto(workspace.table("Participants"));
+  await page.locator("#review-queue summary").first().click();
+  await page.locator("#queue-column").selectOption("participant_id");
+  await page.locator("#queue-value").fill("001");
+  await button(page, "Apply filter").click();
+  await task(page, "Functional (4)").check();
+  await expect(page.locator("#queue-open")).toBeEnabled();
+  await expect(page).toHaveURL(/queue_for=Functional/);
+  await page.route("**/api/group/table?*", async route => {
+    const response = await route.fetch();
+    const data = await response.json();
+    data.rows[0].cases = data.rows[0].cases.filter(c => c.task === "Anatomy");
+    await route.fulfill({response, json:data});
+  });
+  await page.reload();
+  await expect(page.locator("#queue-message")).toContainText("A selected task no longer matches");
+  await expect(page.locator("#queue-open")).toBeDisabled();
+  await expect(page.locator("#queue-export")).toBeDisabled();
+  await button(page, "Apply filter").click();
+  await expect(page.locator("#queue-preview")).toContainText("2 unique scans");
+  await expect(page.locator("#queue-open")).toBeEnabled();
+  await expect(page).toHaveURL(/queue_for=Anatomy/);
+  // Editing the same selection by hand must not auto-switch the task either.
+  await page.locator("#queue-clear").click();
+  const pick = n => page.getByRole("checkbox", {name:`Select row ${n} for review`});
+  await pick(1).check();
+  await pick(2).check();
+  await task(page, "Functional (1)").check();
+  await pick(2).uncheck();
+  await expect(task(page, "Anatomy (2)")).not.toBeChecked();
+  await expect(page.locator("#queue-open")).toBeDisabled();
+  await page.reload();
+  await expect(page.locator("#queue-open")).toBeDisabled();
+  await pick(3).check();
+  await expect(page.locator("#queue-open")).toBeDisabled();
+  await task(page, "Anatomy (2)").check();
+  await expect(page.locator("#queue-open")).toBeEnabled();
+});
+
+test("a saved scatter axis cannot hide the only distribution metric", async ({page, workspace}) => {
+  await page.goto(workspace.table("Participants"));
+  await expect(page.locator("#x-field")).toHaveValue("age");
+  await chart(page, "scatter").click();
+  await page.locator("#y-field").selectOption("age");
+  await chart(page, "distribution").click();
+  await page.locator("#table-select").selectOption("Anatomical QC");
+  await expect(page.locator("#table-size")).toContainText("3 visits");
+  await page.locator("#table-select").selectOption("Participants");
+  await expect(page.locator("#x-field")).toHaveValue("age");
+  await expect(page.locator("#plot .point")).toHaveCount(3);
+});
+
+test("opening a closed preview checks decisions saved in another tab", async ({page, workspace}) => {
+  await page.goto(workspace.table("Anatomical QC"));
+  await page.getByRole("checkbox", {name:"Select row 1 for review"}).check();
+  await expect(page.locator("#queue-preview")).toContainText("1 unreviewed");
+  const reviewer = await page.context().newPage();
+  await reviewer.goto(await page.locator("#open-case").evaluate(link => link.href));
+  const saved = reviewer.waitForResponse(r => r.request().method() === "PUT" && r.url().includes("/api/review/"));
+  await button(reviewer, "Pass").click();
+  expect((await saved).ok()).toBeTruthy();
+  await reviewer.close();
+  let resume;
+  const waiting = new Promise(resolve => { resume = resolve; });
+  await page.route("**/api/group/queue?*reviews=1", async route => {
+    await waiting;
+    await route.continue();
+  });
+  await page.locator("#queue-selection").click();
+  await expect(page.locator("#queue-preview")).toContainText("Checking saved decisions");
+  await expect(page.locator("#queue-export")).toBeDisabled();
+  resume();
+  await expect(page.locator("#queue-preview")).toContainText("1 passed");
+  await expect(page.locator("#queue-export")).toBeEnabled();
 });
 
 test("manual chart picks preserve selection order, and a hidden motion filter queues only matching runs", async ({page, workspace}) => {

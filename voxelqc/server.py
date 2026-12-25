@@ -274,15 +274,14 @@ def create_catalog_app(catalog, state, cache_dir, *, task_names=None):
         if standalone and catalog.bindings_changed(paths):
             abort(409, "An image path in the source table now resolves to another file. Restart VoxelQC.")
 
-    def current_queue(task_name, revision):
+    def current_queue_case(task_name, revision, case_id):
         if task_name in metrics.plans:
             _, result = metrics.inspect(task_name)
             if result is not None:
-                return revision == generated_explorer(task_name, result).table_revision
-        if (task_name not in table_stamps or source_stamp(table_paths[task_name]) != table_stamps[task_name]
-                or revision != explorer(task_name).table_revision):
+                return generated_explorer(task_name, result).current_queue_case(case_id, revision)
+        if task_name not in table_stamps or source_stamp(table_paths[task_name]) != table_stamps[task_name]:
             return False
-        return True
+        return explorer(task_name).current_queue_case(case_id, revision)
 
     def assert_current_table(con):
         if standalone:
@@ -448,7 +447,7 @@ def create_catalog_app(catalog, state, cache_dir, *, task_names=None):
         revision = request.args.get("queue_revision")
         if case_id is not None and "review_queue" in request.args and revision is not None:
             queue_task = request.args.get("queue_task")
-            if not current_queue(queue_task or None, revision):
+            if not current_queue_case(queue_task or None, revision, case_id):
                 return unavailable_case("The data table changed. Reopen Group QC to build a new review queue.")
         return app.send_static_file("index.html")
 
@@ -482,9 +481,19 @@ def create_catalog_app(catalog, state, cache_dir, *, task_names=None):
             abort(404, "Choose a task with a metadata table")
         return explorer(name)
 
+    generated_view = None
+
     def generated_explorer(name, result):
+        # inspect() validates the current inputs first. Reuse the view and its
+        # queue snapshots only for the same cached measurement file.
+        nonlocal generated_view
+        cached = generated_view
+        if cached is not None and cached[0] is result:
+            return cached[1]
         plan = metrics.plans[name]
-        return GroupExplorer(catalog, name, generated=result, source_path=plan.path, plan=plan)
+        source = GroupExplorer(catalog, name, generated=result, source_path=plan.path, plan=plan)
+        generated_view = (result, source)
+        return source
 
     @app.get("/api/group/table")
     def group_table():
@@ -579,9 +588,11 @@ def create_catalog_app(catalog, state, cache_dir, *, task_names=None):
 
     @app.get("/api/group/queue")
     def group_queue():
-        source = selected_table()
-        if (request.args.get("table_key") != source.payload["table_key"] or
-                not current_queue(request.args.get("task") or None, request.args.get("table_revision"))):
+        table = selected_table().payload
+        assert_current_source()
+        assert_current_bindings()
+        if (request.args.get("table_key") != table["table_key"] or
+                request.args.get("table_revision") != table["table_revision"]):
             abort(409, "The data table changed. Reload Group QC before using the queue.")
         if request.args.get("reviews") == "1":
             return jsonify(reviews=reviews(require_current=True))
@@ -825,6 +836,9 @@ def create_catalog_app(catalog, state, cache_dir, *, task_names=None):
         if task["scope"] != "case":
             abort(400)
         revision = review_source(task, paths)
+        if "queue_revision" in request.args and not current_queue_case(
+                request.args.get("queue_task") or None, request.args["queue_revision"], id):
+            abort(409, "The queued scan or table changed. Return to Group QC to build a new review queue.")
         with closing(sqlite3.connect(db)) as con:
             con.execute("BEGIN")
             assert_current_table(con)
@@ -912,7 +926,7 @@ def create_catalog_app(catalog, state, cache_dir, *, task_names=None):
             binds_decision = row.get("status") == "Passed" or writes_ratings
             if (browser or binds_decision or supplied_revision is not None) and supplied_revision != revision:
                 abort(409, "The review inputs changed. Reopen the case to review the current images.")
-            if "queue_revision" in row and not current_queue(row.get("queue_task") or None, row["queue_revision"]):
+            if "queue_revision" in row and not current_queue_case(row.get("queue_task") or None, row["queue_revision"], id):
                 abort(409, "The data table changed. Reopen Group QC or leave the queue before saving.")
             current = versioned_review(con, id, revision) or review_record()
             status = row["status"] if writes_review else current["status"]

@@ -82,15 +82,13 @@ test("a numeric queue limits navigation and exports the selected reviews", async
   }
 });
 
-test("a categorical queue preserves cross-task case identity and reports a stale tab queue", async ({page, request}) => {
-  const {tasks} = await (await request.get("/api/workspace")).json();
-  const anatomy = tasks.find(task => task.name === "Anatomy").cases[0];
-  // A standalone table can link adjacent rows to cases in different image tasks.
-  // Use the existing fixture's real Anatomy case while keeping the source-row identity.
+test("a categorical queue preserves case identity and reports a stale tab queue", async ({page, request}) => {
+  const {rows} = await (await request.get("/api/group/table?task=Group+QC")).json();
+  // Mixed-task queues use the named participant fixture. Here the source table
+  // links only Motion QC scans, including the second matching row.
   await page.route("**/api/group/table?*", async route => {
     const response = await route.fetch();
     const payload = await response.json();
-    payload.rows[1].case_id = anatomy.id;
     payload.rows[2].case_id = null;
     await route.fulfill({response, json: payload});
   });
@@ -111,14 +109,15 @@ test("a categorical queue preserves cross-task case identity and reports a stale
   await button(page, "Start review queue").click();
   await expect(page.getByLabel("QC task", {exact: true})).toHaveValue("Motion QC");
   await button(page, "Next case").click();
-  await expect(page.getByLabel("QC task", {exact: true})).toHaveValue("Anatomy");
+  await expect(page.getByLabel("QC task", {exact: true})).toHaveValue("Motion QC");
   await expect(page.locator("#position")).toHaveText("2 of 2 in review queue");
-  expect(new URL(page.url()).searchParams.get("case")).toBe(anatomy.id);
+  expect(new URL(page.url()).searchParams.get("case")).toBe(rows[1].case_id);
   await expect(button(page, "Next case")).toBeDisabled();
   await page.evaluate(() => sessionStorage.removeItem("voxelqc.reviewQueue"));
   await page.reload();
   await expect(page.locator("#queue-notice")).toContainText("This review queue is unavailable");
-  await expect(page.getByLabel("QC task", {exact: true})).toHaveValue("Anatomy");
+  await expect(page.getByLabel("QC task", {exact: true})).toHaveValue("Motion QC");
+  expect(new URL(page.url()).searchParams.get("case")).toBe(rows[1].case_id);
   await page.getByRole("link", {name: "Back to Group QC"}).click();
   await expect(page.getByLabel("Value", {exact: true})).toHaveValue("001");
   await expect(page.locator("#row-select")).toHaveValue("1");

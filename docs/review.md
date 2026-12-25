@@ -57,7 +57,9 @@ When the task supplies an imported flag list, **Pipeline flagged** shows its ava
 
 CSV downloads prefix formula-like text with an apostrophe for spreadsheet use. The saved reviews, in-app metadata and generated metric provenance retain the original values.
 
-Review records are stored in SQLite under `~/.local/share/voxelqc`. Reopen the same workspace to resume the same reviews. If you supplied `--state`, reuse that directory. When a case opens with changed inputs, it needs a fresh review. **Previous reviews** downloads archived decisions, including older records with an unknown input version. Moving a dataset or renaming a task can change its review identity. The Mosaic and volume cache is separate under `~/.cache/voxelqc`, and `--cache` sets its location. On first voxel-signal use, a compressed run can take approximately its uncompressed size in cache space.
+Local reviews are stored in SQLite under `~/.local/share/voxelqc` by default. Two local YAML files can share reviews when the dataset, task, case and input versions match. For independent reviews, give each reviewer a separate `--state` directory and reuse it on each launch. For cluster sessions, follow [Recover a remote review](configuration.md#recover-a-remote-review).
+
+When a case opens with changed inputs, it needs a fresh review. **Previous reviews** downloads archived decisions, including older records with an unknown input version. Moving a dataset or renaming a task can change its review identity. The Mosaic and volume cache is separate under `~/.cache/voxelqc`, and `--cache` sets its location. On first voxel-signal use, a compressed run can take approximately its uncompressed size in cache space.
 
 ## Explore Group QC
 

@@ -9,6 +9,19 @@ import ssl
 from pathlib import Path
 
 
+def private_responses(app):
+    """Apply the remote cache policy even when the pinned viewer is older."""
+    def serve(environ, start_response):
+        def start(status, headers, exc_info=None):
+            headers = [(key, value) for key, value in headers if key.lower() != "cache-control"]
+            headers.append(("Cache-Control", "private, no-store"))
+            return start_response(status, headers, exc_info)
+
+        return app(environ, start)
+
+    return serve
+
+
 def server_tls(directory):
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.minimum_version = ssl.TLSVersion.TLSv1_2
@@ -52,7 +65,7 @@ def main():
         print(f"VoxelQC: {warning}", flush=True)
     # The compute-node endpoint requires the session's client certificate.
     # The reviewer reaches it through the login node's SSH forward.
-    with make_server(address, 0, app, threaded=True, ssl_context=context) as server:
+    with make_server(address, 0, private_responses(app), threaded=True, ssl_context=context) as server:
         ready = {"job_id":job_id, "node":node, "address":address, "port":server.port}
         temp = args.session / "ready.tmp"
         temp.write_text(json.dumps(ready), encoding="utf-8")

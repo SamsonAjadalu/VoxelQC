@@ -52,11 +52,30 @@ def float_view_values(img):
     return values.reshape(mosaic.spatial_shape(img)).astype(np.float64)
 
 
+def _checked_volume(path):
+    """Treat malformed header fields as errors in this image, including for direct asset reads."""
+    try:
+        img = mosaic.load_volume(path)
+    except (nib.spatialimages.HeaderDataError, nib.spatialimages.HeaderTypeError) as exc:
+        raise ValueError(f"{Path(path).name} has an invalid image header: {exc}") from exc
+    if any(size <= 0 for size in img.shape):
+        raise ValueError(f"{Path(path).name} has invalid image dimensions: {img.shape}")
+    try:
+        units = img.header.get_xyzt_units()
+    except KeyError as exc:
+        # NiBabel looks up spatial and temporal codes separately and raises
+        # KeyError with only the unrecognized bit field.
+        code = int(img.header["xyzt_units"])
+        raise ValueError(f"{Path(path).name} has an invalid NIfTI xyzt_units code ({code})") from exc
+    return img, units
+
+
 @lru_cache(maxsize=256)
 def validate_payload(stamp):
     """Check the on-disk voxel extent without materializing a volume."""
     path = Path(stamp[0])
-    proxy = mosaic.load_volume(path).dataobj
+    img, _ = _checked_volume(path)
+    proxy = img.dataobj
     expected = proxy.offset + math.prod(proxy.shape) * proxy.dtype.itemsize
     if path.name.lower().endswith((".nii.gz", ".mgz")):
         # Check the gzip trailer as well as the number of uncompressed bytes.
@@ -77,7 +96,7 @@ def validate_payload(stamp):
 
 @lru_cache(maxsize=64)
 def header(stamp, allow_series=False):
-    img = mosaic.load_volume(stamp[0])
+    img, (unit, time_unit) = _checked_volume(stamp[0])
     if img.get_data_dtype().kind not in "biuf":
         raise ValueError(f"Expected a scalar real-valued volume, found {img.get_data_dtype().name}")
     frames = 1
@@ -86,7 +105,6 @@ def header(stamp, allow_series=False):
     shape = img.shape[:3] if frames > 1 else mosaic.spatial_shape(img)
     if not np.isfinite(img.affine).all() or abs(np.linalg.det(img.affine[:3, :3])) < 1e-10:
         raise ValueError("Invalid spatial transform")
-    unit, time_unit = img.header.get_xyzt_units()
     if unit not in {"mm", "unknown"}:
         raise ValueError(f"Expected spatial units in mm, found {unit}")
     qform, qcode = img.get_qform(coded=True)

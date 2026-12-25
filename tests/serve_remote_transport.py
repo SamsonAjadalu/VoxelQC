@@ -8,7 +8,7 @@ from werkzeug.serving import make_server
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from voxelqc.remote_transport import TLSRelay, client_tls, make_credentials
-from voxelqc.remote_worker import server_tls
+from voxelqc.remote_worker import private_responses, server_tls
 from voxelqc.server import create_app
 from scripts.make_demo import generate
 
@@ -32,7 +32,7 @@ tasks:
 credentials = root / "credentials"
 make_credentials(credentials)
 app = create_app(config, None, root / "state", root / "cache")
-worker = make_server("127.0.0.1", 0, app, threaded=True, ssl_context=server_tls(credentials))
+worker = make_server("127.0.0.1", 0, private_responses(app), threaded=True, ssl_context=server_tls(credentials))
 Thread(target=worker.serve_forever, daemon=True).start()
 
 

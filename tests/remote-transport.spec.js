@@ -42,7 +42,11 @@ const transport = test.extend({
 
 transport("the remote transport carries viewer assets, navigation and persistent reviews", async ({page, viewer}) => {
   const button = name => page.getByRole("button", {name, exact:true});
-  await page.goto(await viewer.launch());
+  const url = await viewer.launch();
+  const image = page.waitForResponse(r => r.url().includes("/api/assets/") && r.ok());
+  await page.goto(url);
+  expect((await image).headers()["cache-control"]).toBe("private, no-store");
+  expect((await page.request.get(url + "/api/workspace")).headers()["cache-control"]).toBe("private, no-store");
   await expect(page.locator("#identity")).toContainText("001");
   await expect(page.locator("#scan-panes canvas")).toHaveCount(1);
   await expect(button("Pass")).toBeEnabled();

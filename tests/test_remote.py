@@ -106,6 +106,8 @@ class FakeCluster:
         self.queued = False
         self.job = "12345"
         self.queue_reads = 0
+        self.queue_replies = []
+        self.accounting_state = "FAILED"
 
     def connect(self, host, socket_path):
         connection = FakeConnection(self, host)
@@ -165,12 +167,17 @@ class FakeConnection:
             c.queue_reads += 1
             if not c.queued:
                 return self.result()
+            if c.queue_replies:
+                reply = c.queue_replies.pop(0)
+                if isinstance(reply, Exception):
+                    raise reply
+                return reply
             if c.fail_job:
                 c.queued = False
                 return self.result("FAILED|nc123|NonZeroExitCode\n")
             return self.result("PENDING||Priority\n" if c.queue_reads == 1 else "RUNNING|nc123|nc123\n")
         if args[0] == "sacct":
-            return self.result(c.job + "|FAILED|1:0\n")
+            return self.result(f"{c.job}|{c.accounting_state}|1:0\n")
         if args[0] == "scancel":
             assert args == ["scancel", c.job]
             c.queued = False
@@ -226,7 +233,28 @@ def test_unwritable_login_directory_prevents_submission(tmp_path, fake_launcher)
     with pytest.raises(remote.RemoteError, match="login node"):
         remote.launch_remote(remote_settings(document["remote"]), document, tmp_path / "workspace.yaml")
     assert not any(command[0] == "shell" and "sbatch" in command[1] for command in cluster.commands)
+    assert not any(command[0] == "run" and command[1][0] == "rm" for command in cluster.commands)
     assert not served and cluster.connections[-1].closed
+
+
+def test_interrupted_credential_upload_cleans_up_only_the_staged_session(tmp_path, fake_launcher, monkeypatch):
+    cluster, served = fake_launcher
+    cluster.installed = True
+    shell = FakeConnection.shell
+
+    def interrupt(self, script, **kwargs):
+        if script.endswith("/server.key"):
+            raise remote.RemoteError("Upload interrupted")
+        return shell(self, script, **kwargs)
+
+    monkeypatch.setattr(FakeConnection, "shell", interrupt)
+    document = workspace()
+    with pytest.raises(remote.RemoteError, match="Upload interrupted"):
+        remote.launch_remote(remote_settings(document["remote"]), document, tmp_path / "workspace.yaml")
+    (removed,) = [command[1] for command in cluster.commands if command[0] == "run"]
+    assert removed[:3] == ["rm", "-f", "--"]
+    assert [Path(path).name for path in removed[3:]] == ["server.key", "server.pem", "ca.pem"]
+    assert not served and not cluster.queued and cluster.connections[-1].closed
 
 
 @pytest.mark.parametrize("node", ["login", "compute"])
@@ -250,6 +278,64 @@ def test_real_write_probes_report_node_path_and_remedy(tmp_path, node):
     assert str(work_dir) in result.stderr and "writable from both login and compute nodes" in result.stderr
     assert not list(tmp_path.rglob(".voxelqc-write-*"))
     assert not Path(layout.ready).exists()
+
+
+@pytest.mark.parametrize("node", ["login", "compute"])
+@pytest.mark.parametrize("directory,mode", [
+    ("work_dir", 0o775), ("work_dir", 0o702), ("work_dir", None),
+    ("private", 0o755), ("private", None), ("workspaces", None),
+    ("workspace", 0o710), ("configs", 0o704), ("state", None),
+    ("cache_parent", 0o740), ("cache", None), ("sessions", None),
+])
+def test_reject_unsafe_work_directories_before_writing(tmp_path, node, directory, mode):
+    layout = remote.RemoteLayout(tmp_path / "home", "0.1.1", tmp_path / "workspace.yaml",
+                                 "/project/data", "yaml", work_dir=tmp_path / "reviewer's folder")
+    paths = dict(work_dir=layout.work_dir, private=layout.private, workspaces=layout.state.parent.parent,
+                 workspace=layout.state.parent, configs=layout.config.parent, state=layout.state,
+                 cache_parent=layout.cache.parent, cache=layout.cache, sessions=layout.session.parent)
+    path = Path(paths[directory])
+    if node == "compute":
+        subprocess.run(["bash", "-c", remote.work_dir_check(layout, login=True)], check=True)
+    else:
+        for parent in reversed(path.parents):
+            if parent.is_relative_to(layout.work_dir):
+                parent.mkdir(mode=0o700)
+    if mode is None:
+        target = tmp_path / "other"
+        if path.exists():
+            path.rename(target)
+        else:
+            target.mkdir(mode=0o700)
+        path.symlink_to(target)
+    else:
+        path.mkdir(exist_ok=True)
+        path.chmod(mode)
+    before = set(path.rglob("*"))
+    script = remote.work_dir_check(layout, login=node == "login")
+    result = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+    assert result.returncode != 0 and f"on the {node} node" in result.stderr
+    assert str(path) in result.stderr and "writable from both login and compute nodes" in result.stderr
+    if mode is None:
+        assert path.is_symlink()
+    else:
+        assert path.stat().st_mode & 0o777 == mode
+    assert set(path.rglob("*")) == before
+
+
+def test_work_directory_allows_readable_parent_and_cluster_mount_alias(tmp_path):
+    mount = tmp_path / "cluster"
+    mount.mkdir()
+    alias = tmp_path / "scratch"
+    alias.symlink_to(mount)
+    work_dir = alias / "reviewer"
+    work_dir.mkdir()
+    work_dir.chmod(0o755)
+    layout = remote.RemoteLayout(tmp_path / "home", "0.1.1", tmp_path / "workspace.yaml",
+                                 "/project/data", "yaml", work_dir=work_dir)
+    for login in (True, False):
+        subprocess.run(["bash", "-c", remote.work_dir_check(layout, login=login)], check=True)
+    assert work_dir.stat().st_mode & 0o777 == 0o755
+    assert Path(layout.private).stat().st_mode & 0o777 == 0o700
 
 
 def test_decline_then_install_and_reuse_private_workspace(tmp_path, fake_launcher, capsys):
@@ -316,6 +402,147 @@ def test_remote_failure_cancels_only_its_own_slurm_job(tmp_path, fake_launcher, 
     assert cancelled == ([["scancel", cluster.job]] if lost_submission else [])
 
 
+def test_startup_retries_queue_errors_without_resubmitting(tmp_path, fake_launcher, monkeypatch, capsys):
+    cluster, served = fake_launcher
+    cluster.installed = True
+    cluster.accounting_state = "RUNNING"
+    unavailable = FakeConnection.result(stderr="Controller busy", code=1)
+    cluster.queue_replies = [unavailable, FakeConnection.result("PENDING||Priority\n"),
+                             remote.RemoteError("SSH command timed out: squeue"), FakeConnection.result(),
+                             FakeConnection.result("RUNNING|nc123|nc123\n")]
+    sleeps = []
+    monkeypatch.setattr(remote.time, "sleep", sleeps.append)
+    document = workspace()
+    remote.launch_remote(remote_settings(document["remote"]), document, tmp_path / "workspace.yaml")
+    assert sleeps == [3, 3, 3, 3]  # Retry, normal pending poll, two retries after the successful poll.
+    assert len(served) == 1 and not cluster.queue_replies
+    assert sum(cmd[0] == "shell" and "sbatch --parsable" in cmd[1] for cmd in cluster.commands) == 1
+    assert sum(cmd[0] == "run" and cmd[1][0] == "sacct" for cmd in cluster.commands) == 1
+    messages = capsys.readouterr()
+    assert messages.err.count("Retrying in 3 seconds") == 3
+    assert messages.out.count("Slurm status restored for job 12345") == 2
+
+
+def test_live_session_retries_then_stops_on_confirmed_timeout(tmp_path, fake_launcher, monkeypatch):
+    cluster, _ = fake_launcher
+    cluster.installed = True
+    cluster.accounting_state = "RUNNING"
+    delays = []
+
+    async def sleep(seconds):
+        delays.append(seconds)
+        assert len(delays) <= 6
+
+    async def monitor(connection, layout, job, *args):
+        unavailable = connection.result(stderr="Controller busy", code=1)
+        cluster.queue_replies = [connection.result(), connection.result("RUNNING|nc123|nc123\n"),
+                                 unavailable, unavailable, connection.result("SUSPENDED|nc123|nc123\n"),
+                                 connection.result("TIMEOUT|nc123|TimeLimit\n")]
+        monkeypatch.setattr(remote.asyncio, "sleep", sleep)
+        await remote.monitor_session(connection, layout, job)
+
+    monkeypatch.setattr(remote, "serve_session", monitor)
+    document = workspace()
+    with pytest.raises(remote.RemoteError, match="Slurm confirmed that job 12345 timed out"):
+        remote.launch_remote(remote_settings(document["remote"]), document, tmp_path / "workspace.yaml")
+    assert delays == [15, 3, 15, 3, 3, 15]
+    commands = [cmd[1][0] for cmd in cluster.commands if cmd[0] == "run"]
+    assert commands.count("sacct") == 1 and "scancel" not in commands
+
+
+def test_monitor_can_be_stopped_during_retry_delay(fake_launcher, monkeypatch):
+    cluster, _ = fake_launcher
+    connection = cluster.connect("example", None)
+    cluster.queued = True
+    cluster.queue_replies = [connection.result(stderr="Controller busy", code=1)]
+
+    async def exercise():
+        retry = asyncio.Event()
+
+        async def sleep(seconds):
+            if seconds == 3:
+                retry.set()
+                await asyncio.Event().wait()
+
+        monkeypatch.setattr(remote.asyncio, "sleep", sleep)
+        monitor = asyncio.create_task(remote.monitor_session(connection, None, cluster.job))
+        await asyncio.wait_for(retry.wait(), timeout=3)
+        monitor.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await monitor
+
+    asyncio.run(exercise())
+    assert cluster.queue_reads == 1
+
+
+@pytest.mark.parametrize("phase", ["startup", "monitor"])
+@pytest.mark.parametrize("accounting", ["RUNNING", "TIMEOUT"])
+def test_persistent_queue_errors_are_bounded_and_check_accounting(
+        tmp_path, fake_launcher, monkeypatch, phase, accounting):
+    cluster, _ = fake_launcher
+    cluster.installed = True
+    cluster.accounting_state = accounting
+    unavailable = FakeConnection.result(stderr="Controller unavailable", code=1)
+    delays = []
+
+    async def sleep(seconds):
+        delays.append(seconds)
+        assert len(delays) <= 3
+
+    async def monitor(connection, layout, job, *args):
+        assert phase == "monitor"
+        cluster.queue_replies = [unavailable] * 4
+        monkeypatch.setattr(remote.asyncio, "sleep", sleep)
+        await remote.monitor_session(connection, layout, job)
+
+    if phase == "startup":
+        cluster.queue_replies = [unavailable] * 4
+        monkeypatch.setattr(remote.time, "sleep", delays.append)
+    monkeypatch.setattr(remote, "serve_session", monitor)
+    document = workspace()
+    with pytest.raises(remote.RemoteError) as stopped:
+        remote.launch_remote(remote_settings(document["remote"]), document, tmp_path / "workspace.yaml")
+    assert delays == ([3, 3] if phase == "startup" else [15, 3, 3])
+    assert cluster.queue_replies == [unavailable]
+    commands = [cmd[1][0] for cmd in cluster.commands if cmd[0] == "run"]
+    assert commands.count("sacct") == 1 and commands[-1] == "rm"
+    assert "Reopen the same YAML" in str(stopped.value)
+    if accounting == "TIMEOUT":
+        assert "Slurm confirmed that job 12345 timed out" in str(stopped.value)
+        assert "scancel" not in commands
+    else:
+        assert "Slurm status failed after 3 attempts" in str(stopped.value)
+        assert "Controller unavailable" in str(stopped.value)
+        assert "has not confirmed" in str(stopped.value)
+        assert commands.count("scancel") == 1
+
+
+@pytest.mark.parametrize("phase", ["startup", "monitor"])
+def test_ssh_loss_during_queue_check_skips_retries(fake_launcher, monkeypatch, phase):
+    cluster, _ = fake_launcher
+    connection = cluster.connect("example", None)
+    cluster.queued = True
+    delays = []
+
+    def disconnect(arguments, **kwargs):
+        assert arguments[0] == "squeue"
+        connection.close()
+        return connection.result(stderr="Connection closed", code=255)
+
+    async def sleep(seconds):
+        delays.append(seconds)
+
+    monkeypatch.setattr(connection, "run", disconnect)
+    monkeypatch.setattr(remote.time, "sleep", delays.append)
+    monkeypatch.setattr(remote.asyncio, "sleep", sleep)
+    with pytest.raises(remote.RemoteError, match="The SSH connection was lost"):
+        if phase == "startup":
+            remote.wait_ready(connection, None, cluster.job)
+        else:
+            asyncio.run(remote.monitor_session(connection, None, cluster.job))
+    assert delays == ([] if phase == "startup" else [15])
+
+
 @pytest.mark.parametrize("outcome", ["disconnected", "accounting_missing", "accounting_failed", "timeout",
                                      "completing", "queue_timeout"])
 def test_session_recovery_distinguishes_contact_loss_and_confirmed_timeout(
@@ -352,7 +579,14 @@ def test_session_recovery_distinguishes_contact_loss_and_confirmed_timeout(
                     return run(arguments, **kwargs)
 
                 monkeypatch.setattr(connection, "run", accounting)
-        remote.check_session(connection, layout, job)
+        waits = []
+
+        async def sleep(seconds):
+            waits.append(seconds)
+            assert len(waits) <= 3
+
+        monkeypatch.setattr(remote.asyncio, "sleep", sleep)
+        await remote.monitor_session(connection, layout, job)
 
     monkeypatch.setattr(remote, "serve_session", monitor)
     with pytest.raises(SystemExit) as stopped:
@@ -432,6 +666,41 @@ class LocalShell:
                                 text=True, capture_output=True)
         assert result.returncode == 0, result.stderr
         return result
+
+
+def test_dataset_spelling_preserves_existing_review_history(tmp_path, capsys):
+    home = tmp_path / "home"
+    data = tmp_path / "reviewer's scans"
+    data.mkdir()
+    settings = remote_settings({**workspace()["remote"], "work_dir": str(tmp_path / "work")})
+    source = tmp_path / "workspace.yaml"
+
+    def locate(path):
+        return remote.workspace_layout(LocalShell(), home, settings, source, path, "yaml").state
+
+    base = str(data)
+    state = locate(base)
+    assert locate(base + "/") == locate(base + "/./") == state
+    assert not Path(settings.work_dir).exists()
+    # A pre-existing slash-based database must still be found, without moving it.
+    legacy = remote.RemoteLayout(home, settings.version, source, base + "/", "yaml",
+                                work_dir=settings.work_dir).state
+    assert state != legacy
+    legacy_file = Path(legacy) / "reviews.sqlite"
+    legacy_file.parent.mkdir(parents=True)
+    legacy_file.write_bytes(b"old history")
+    assert locate(base) == locate(base + "/") == legacy
+    # Do not silently combine histories if an earlier version already made both.
+    current_file = Path(state) / "reviews.sqlite"
+    current_file.parent.mkdir(parents=True)
+    current_file.write_bytes(b"other history")
+    assert locate(base) == state
+    assert locate(base + "/") == legacy
+    assert "Multiple review histories" in capsys.readouterr().err
+    with pytest.raises(remote.RemoteError, match="original dataset.root spelling"):
+        locate(base + "/./")
+    assert legacy_file.read_bytes() == b"old history" and current_file.read_bytes() == b"other history"
+    assert locate(str(tmp_path)) not in (state, legacy)
 
 
 @pytest.fixture

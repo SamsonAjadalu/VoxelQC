@@ -134,7 +134,7 @@ const caseHistory = createNavigationHistory("voxelqc.case.pendingURL", "/?");
 const caseAddress = new URLSearchParams(location.search);
 const source = caseAddress.get("from_group");
 const groupReturnURL = source === "/group" || source?.startsWith("/group?") ? source : undefined;
-let reviewQueue, queuedCases, pipelineQueue = false;
+let reviewQueue, queuedCases, mixedQueue = false, pipelineQueue = false;
 const columnChoices = new Map();
 const caseFields = new Map();
 const fieldLabels = new Map();
@@ -466,7 +466,8 @@ function sidebar(rows) {
       }
       focusActiveCaseRow();
     });
-    b.setAttribute("aria-label", identity(c));
+    const queueTask = mixedQueue && reviewQueue.get(c.id).task;
+    b.setAttribute("aria-label", queueTask ? queueTask + " · " + identity(c) : identity(c));
     b.dataset.caseId = c.id;
     b.setAttribute("aria-description", caseDescription(c));
     b.append(el("span", node === list || c.label ? identity(c) : caseLabels.get(c)?.detail));
@@ -481,8 +482,7 @@ function sidebar(rows) {
     );
     if ($("sort").value)
       b.append(el("span", caseMetricValue(c, $("sort").value) || "—", { class: "metric" }));
-    if (reviewQueue && reviewQueue.get(c.id).task !== task.name)
-      b.append(el("span", reviewQueue.get(c.id).task, { class: "metric" }));
+    if (queueTask) b.append(el("span", queueTask, { class: "metric" }));
     if (pipelineAlerts(c).length)
       b.append(el("small", "Pipeline flagged", {class:"pipeline-badge"}));
     node.append(b);
@@ -675,6 +675,14 @@ function scanFetcher(geometry, c, view) {
     }
   };
 }
+function queueParameters(c) {
+  if (!reviewQueue?.has(c.id) || !caseAddress.has("queue_revision")) return;
+  return {queue_revision:caseAddress.get("queue_revision"), queue_task:caseAddress.get("queue_task") || ""};
+}
+function reviewContextURL(c) {
+  const queue = queueParameters(c);
+  return "/api/review/" + c.id + "/context" + (queue ? "?" + new URLSearchParams(queue) : "");
+}
 function beginReviewView(c, signal, geometryLoaded) {
   const context = geometryLoaded && reviewView && reviewView.case === c && !reviewView.error ? reviewView.context : undefined;
   const view = {case:c, panes:new Map(), context};
@@ -686,7 +694,7 @@ function beginReviewView(c, signal, geometryLoaded) {
     return view;
   }
   const reviewAtRequest = model.reviews[c.id];
-  c.reviewContextPending = json("/api/review/" + c.id + "/context", {signal}).then(context => {
+  c.reviewContextPending = json(reviewContextURL(c), {signal}).then(context => {
     if (reviewView !== view || signal.aborted) return;
     const current = c.reviewContext;
     view.context = context;
@@ -703,9 +711,9 @@ function beginReviewView(c, signal, geometryLoaded) {
     }
     syncReviewReadiness();
     return context;
-  }).catch(() => {
+  }).catch(error => {
     if (reviewView === view && !signal.aborted) {
-      view.error = "Could not check the review inputs. Reload this case.";
+      view.error = error.status === 409 ? error.message : "Could not check the review inputs. Reload this case.";
       syncReviewReadiness();
     }
     return undefined;
@@ -811,13 +819,10 @@ async function persist(c, record, taskName, expected, contextPromise) {
   try {
     context = await contextPromise;
     if (!context) throw new Error("Reopen the case to check the current review inputs.");
-    const queue = reviewQueue?.has(c.id) && caseAddress.has("queue_revision") ? {
-      queue_revision:caseAddress.get("queue_revision"), queue_task:caseAddress.get("queue_task"),
-    } : {};
     const response = await fetchForWorkspace("/api/review/" + c.id, {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({...record, expected, ...queue, review_revision:context.revision}),
+      body: JSON.stringify({...record, expected, ...queueParameters(c), review_revision:context.revision}),
       signal: deadline,
     });
     const result = await response.json();
@@ -1143,7 +1148,7 @@ async function openEvidence(c, evidence, output) {
     const fresh = await json("/api/geometry/" + c.id + (evidence.timeline_revisions ? "?timeline_revisions=1" : ""),
       {signal:request.view?.signal});
     if (!isCurrent()) return;
-    const context = await json("/api/review/" + c.id + "/context", {signal:request.view?.signal});
+    const context = await json(reviewContextURL(c), {signal:request.view?.signal});
     if (!isCurrent()) return;
     const changedSources = Object.entries(evidence.sources).some(([role, revision]) =>
       evidenceRevision(fresh, role, evidence.mode) !== revision);
@@ -3136,6 +3141,7 @@ async function showView(prepared = new Map(), retryPosition = false, preserveSet
     if (task.scope === "case" && !reviewing.context) {
       await item.reviewContextPending;
       signal.throwIfAborted();
+      if (reviewQueue && !reviewing.context) throw new Error(reviewing.error);
       if (priorRevision && reviewing.context?.revision !== priorRevision) {
         geom = null;
         prepared.clear();
@@ -3776,6 +3782,7 @@ async function start() {
       }
       if (found.size === saved.size) {
         reviewQueue = new Map([...saved].map(([id, entry]) => [id, {...entry, ...found.get(id)}]));
+        mixedQueue = new Set(Array.from(found.values(), entry => entry.task)).size > 1;
         queuedCases = Array.from(reviewQueue.values(), entry => entry.item);
         $("case-filters").hidden = true;
         $("task").disabled = true;

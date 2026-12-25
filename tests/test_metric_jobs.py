@@ -1,4 +1,5 @@
 import csv
+import gzip
 import io
 import json
 import shutil
@@ -56,7 +57,7 @@ def wait_for_table(client, url, state="ready"):
         if status == state:
             return response
         if status == "failed" and state != "failed":
-            pytest.fail(response.json)
+            pytest.fail(str(response.json))
         time.sleep(.02)
     pytest.fail(f"Metric table did not reach {state}: {response.json}")
 
@@ -137,6 +138,73 @@ def test_metrics_link_exact_cases_cache_and_export(metric_workspace, monkeypatch
     assert new_table["rows"][1]["values"]["Intensity / mean"] == "50.0"
     assert client.get(case_urls[1]).json["values"]["Intensity / mean"] == "50.0"
     assert client.get("/api/metrics/export.csv", query_string={**query, "revision":current["revision"]}).status_code == 409
+
+
+@pytest.mark.parametrize("field, value, detail", [
+    ("xyzt_units", 255, "xyzt_units"),
+    ("xyzt_units", 58, "xyzt_units"),  # valid spatial units, invalid temporal units
+    ("datatype", 443, "443"),
+    ("dim", [3, 0, 2, 2, 1, 1, 1, 1], "dimensions"),
+])
+def test_malformed_header_isolated_to_affected_measurements_and_image(metric_workspace, field, value, detail):
+    config, state, cache = metric_workspace
+    config.write_text(config.read_text() + "    ratings:\n      quality: {choices: [Good, Poor]}\n")
+    path = config.parent / "001/A/01/raw.nii.gz"
+    # Change only the header field, preserving a valid compressed voxel payload.
+    data = bytearray(gzip.decompress(path.read_bytes()))
+    np.frombuffer(data, dtype=nib.Nifti1Header.template_dtype, count=1)[field] = value
+    path.write_bytes(gzip.compress(data))
+
+    client = create_app(config, None, state, cache).test_client()
+    manifest = client.get("/api/workspace").json
+    name = manifest["generated_metric_tables"]["MRI"]
+    case = manifest["tasks"][0]["cases"][0]
+    assert client.post("/api/metrics/job", json={"task":name, "action":"start"}).status_code == 200
+    table = wait_for_table(client, "/api/group/table?task=" + name).json
+    assert table["generated"]["completed"] == 3
+    assert table["generated"]["unavailable"] == 2  # one missing mask and one malformed scan
+    assert table["rows"][-1]["values"]["Intensity / mean"] == "10.5"
+    affected = next(row["values"] for row in table["rows"] if row["case_id"] == case["id"])
+    assert affected["Intensity / mean"] == ""
+    assert affected["Intensity / status"].startswith("Unavailable")
+    assert detail in affected["Intensity / status"]
+    assert affected["Coverage / voxels"] == "8"
+
+    geometry = client.get("/api/geometry/" + case["id"])
+    assert geometry.status_code == 200
+    assert set(geometry.json["headers"]) == {"mask"}
+    assert detail in geometry.json["errors"]["raw"]
+    asset = client.get(f"/api/assets/{case['assets']['raw']}/{path.name}")
+    assert asset.status_code == 422 and detail in asset.json["error"]
+    review = "/api/review/" + case["id"]
+    rating = {"ratings":{"quality":{"label":"Good"}}, "review_revision":geometry.json["review_revision"]}
+    rejected = client.put(review, json=rating)
+    assert rejected.status_code == 422 and detail in rejected.json["error"]
+    assert client.get(review + "/context").json["record"] is None
+
+
+def test_old_metric_version_invalidates_table_and_per_image_cache(metric_workspace, monkeypatch):
+    import voxelqc.metric_jobs as jobs
+
+    config, state, cache = metric_workspace
+    with monkeypatch.context() as previous:
+        previous.setattr(jobs, "METRIC_VERSION", 1)
+        app = create_app(config, None, state, cache)
+        client = app.test_client()
+        name, = app.extensions["metric_jobs"].plans
+        url = "/api/group/table?task=" + name
+        request = {"task":name, "action":"start"}
+        client.post("/api/metrics/job", json=request)
+        old = wait_for_table(client, url).json
+        cached = app.extensions["metric_jobs"].cache.generated
+
+    app = create_app(config, None, state, cache)
+    client = app.test_client()
+    assert client.get(url).json["generated"]["state"] == "stale"
+    client.post("/api/metrics/job", json=request)
+    updated = wait_for_table(client, url).json
+    assert old["generated"]["revision"] != updated["generated"]["revision"]
+    assert app.extensions["metric_jobs"].cache.generated == cached > 0
 
 
 def test_cancel_does_not_publish_partial_table(metric_workspace, monkeypatch):

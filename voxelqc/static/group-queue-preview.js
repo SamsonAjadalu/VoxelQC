@@ -18,11 +18,12 @@ export function queueCandidates(data, matches) {
   return {entries:[...cases.values()], tasks, unresolved};
 }
 
-export function showTasks(tasks, selected) {
-  byId("queue-tasks").hidden = tasks.size < 2;
+export function showTasks(tasks, selected, confirm = false) {
+  const hidden = !tasks.size || (tasks.size === 1 && !confirm);
+  byId("queue-tasks").hidden = hidden;
   const choices = byId("queue-choices");
   choices.replaceChildren();
-  if (tasks.size < 2) return;
+  if (hidden) return;
   for (const [task, count] of tasks) {
     const label = document.createElement("label"), input = document.createElement("input");
     input.type = "checkbox";
