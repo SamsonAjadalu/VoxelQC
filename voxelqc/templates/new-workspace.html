@@ -68,6 +68,37 @@
           <label>Display<select id="starting-display"><option value="grid">View separately</option><option value="combined">Stack</option></select></label>
         </div>
         <p class="muted">Use {subject}, {session} and {run} in paths. Fixed paths open a single image or can provide a shared reference. Enter alternative paths on separate lines.</p>
+        <details class="builder-options" id="task-ratings">
+          <summary>Ratings <span class="muted" id="rating-count"></span></summary>
+          <div class="builder-fields">
+            <p class="muted">Set the choices reviewers can record for this task. Saved ratings stay in the review data if you change or remove a choice.</p>
+            <p class="muted" id="ratings-unavailable" hidden>Add a path with {subject} to rate individual cases.</p>
+            <div id="rating-criteria" class="builder-fields"></div>
+            <div><button id="add-criterion" type="button">Add criterion</button></div>
+          </div>
+        </details>
+        <details class="builder-options" id="task-metrics" hidden>
+          <summary>Calculate QC metrics <span class="muted" id="metric-count"></span></summary>
+          <div class="builder-fields">
+            <p class="muted">Choose measurements for this MRI task. Start the calculation in Group QC after opening the workspace.</p>
+            <div id="metric-definitions" class="builder-fields"></div>
+            <div><button id="add-measurement" type="button">Add measurement</button></div>
+          </div>
+        </details>
+        <details class="builder-options" id="workspace-metadata">
+          <summary>Metadata <span class="muted" id="metadata-count"></span></summary>
+          <div class="builder-fields">
+            <p class="muted">Check the suggested identifiers. Values must match exactly, including leading zeros. Leave run blank to share a visit across runs, or use subject alone to share a participant across visits.</p>
+            <div id="metadata-tables" class="builder-fields"></div>
+            <p class="muted" id="legacy-shared" hidden>This workspace uses a single shared table. To add more tables, first convert its metadata to named tables in YAML and check any inherited Group QC settings.</p>
+            <div id="table-picker" class="builder-actions">
+              <label class="grow" id="discovered-table-label">Discovered CSV or TSV<select id="metadata-files"></select></label>
+              <label class="grow">Dataset-relative CSV or TSV path<input id="metadata-path" placeholder="qc/participants.csv" autocomplete="off"></label>
+              <button id="add-table" type="button">Add table</button>
+            </div>
+            <p id="metadata-status" role="status"></p>
+          </div>
+        </details>
         <div class="builder-actions">
           <button id="preview-workspace" type="button">Preview matches</button>
           <span id="preview-status" role="status"></span>
@@ -75,6 +106,13 @@
       </section>
       <section id="workspace-preview" class="panel builder-section" aria-labelledby="preview-heading" hidden>
         <h2 id="preview-heading">Matched cases</h2>
+        <div id="metadata-preview" class="builder-fields" hidden>
+          <h3>Metadata matches</h3>
+          <div class="builder-table" tabindex="0" aria-label="Metadata matches">
+            <table id="metadata-summary"></table>
+          </div>
+          <p class="muted">Each table row counts once even if it covers several cases. Duplicate and incomplete identifiers leave the affected scans without values.</p>
+        </div>
         <ul id="preview-warnings" class="muted" hidden></ul>
         <label>Preview task<select id="preview-task"></select></label>
         <p id="preview-counts" role="status"></p>

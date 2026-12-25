@@ -639,3 +639,315 @@ def test_edit_reserves_reviewed_task_names_and_reuses_unreviewed_names(tmp_path)
     preview = preview_edit(client, headers, draft)
     assert client.post("/api/builder/save", headers=headers, json={"token":preview["token"]}).status_code == 200
     assert "Unused" in yaml.safe_load(config.read_text())["tasks"]
+
+
+def test_builder_read_headers_requires_session_and_only_suggests_unambiguous_keys(tmp_path):
+    builder = WorkspaceBuilder(tmp_path, tmp_path / "state", tmp_path / "cache")
+    client = Client(builder, Response)
+    route = "/api/builder/metadata"
+    headers = {"X-VoxelQC-Builder":builder.token}
+    (tmp_path / "qc.tsv").write_text("\ufeffParticipant ID\tVisit\tRun_ID\tMeasure\n")
+    (tmp_path / "ambiguous.csv").write_text("subject,participant_id,Visit,session,stage,score\n")
+    (tmp_path / "bad.csv").write_text("id,name,id\n")
+    data = {"root":str(tmp_path), "file":"qc.tsv"}
+    assert client.post(route, json=data).status_code == 403
+    result = client.post(route, json=data, headers=headers).json
+    assert result["headers"] == ["Participant ID", "Visit", "Run_ID", "Measure"]
+    assert result["suggested"] == {"subject_column":"Participant ID", "session_column":"Visit", "run_column":"Run_ID"}
+    data["file"] = "ambiguous.csv"
+    assert client.post(route, json=data, headers=headers).json["suggested"] == {}
+    for data["file"] in ("../qc.tsv", "other.ini", "bad.csv", "missing.csv", str(tmp_path / "qc.tsv")):
+        assert client.post(route, json=data, headers=headers).status_code == 422
+
+
+def test_builder_scoped_tables_visit_matches_and_round_trip(tmp_path):
+    create_dataset(tmp_path)
+    for run in ("01", "02"):
+        path = tmp_path / "sub-001/ses-A" / f"run-{run}" / "bold.nii.gz"
+        path.parent.mkdir()
+        shutil.copyfile(tmp_path / RAW.format(subject="001", session="A"), path)
+    (tmp_path / "participants.csv").write_text(
+        "pid,site\n001,North\n1,South\n010,East\n010,West\n,Central\n")
+    visits = tmp_path / "visits.tsv"
+    visits.write_text("pid\tvisit\tmean_fd\n001\tA\t0.2\n")
+    builder = WorkspaceBuilder(tmp_path, tmp_path / "state", tmp_path / "cache")
+    client = Client(builder, Response)
+    headers = {"X-VoxelQC-Builder":builder.token}
+    data = definitions(tmp_path)
+    data["tasks"][0]["key"] = "a"
+    data["tasks"].append({"key":"f", "name":"Functional", "underlay":"bold", "files":[
+        {"key":"bold", "kind":"image", "name":"BOLD", "path":"sub-{subject}/ses-{session}/run-{run}/bold.nii.gz"}]})
+    data["metadata"] = [
+        {"name":"Participants", "file":"participants.csv", "subject_column":"pid"},
+        {"name":"Visits", "file":"visits.tsv", "subject_column":"pid", "session_column":"visit", "tasks":["f"],
+         "details":[{"column":"mean_fd", "name":"Mean FD", "unit":"mm", "description":"Mean displacement"}]}]
+    preview = preview_edit(client, headers, data)
+    counts = preview["metadata"]["Participants"]
+    assert (counts["total"], counts["matched"], counts["unused"], counts["duplicates"],
+            counts["incomplete"], counts["missing"]) == (5, 1, 1, 2, 1, 1)
+    assert preview["metadata"]["Visits"]["matched"] == 1 and preview["metadata"]["Visits"]["missing"] == 0
+    assert "Duplicate key" in str(counts["examples"]) and "010" in str(counts["examples"])
+    expected = yaml.safe_load(preview["yaml"])
+    assert "tasks" not in expected["metadata"]["Participants"]
+    assert expected["metadata"]["Visits"]["tasks"] == ["Functional"]
+    assert expected["metadata"]["Visits"]["metric_details"]["mean_fd"]["unit"] == "mm"
+    config = tmp_path / "workspace.yaml"
+    visits.write_text("pid\tvisit\tmean_fd\n001\tA\t0.3\n")
+    save = {"token":preview["token"], "path":str(config)}
+    assert client.post("/api/builder/save", headers=headers, json=save).status_code == 409
+    assert not config.exists()
+    save["token"] = preview_edit(client, headers, data)["token"]
+    assert client.post("/api/builder/save", headers=headers, json=save).status_code == 200
+    tasks = builder.active.extensions["catalog"].tasks
+    assert [case["meta"] for case in tasks["Functional"]["cases"]] == [{"site":"North", "mean_fd":"0.3"}] * 2
+    assert [case["meta"] for case in tasks["Anatomy"]["cases"]] == [{"site":"North"}, {"site":"North"}, {}]
+    before = config.read_bytes()
+    headers, draft = open_editor(client)
+    table = draft["metadata"][1]
+    assert table["headers"] == ["pid", "visit", "mean_fd"]
+    assert table["tasks"] == [draft["tasks"][1]["key"]]
+    preview = preview_edit(client, headers, draft)
+    assert yaml.safe_load(preview["yaml"]) == expected
+    assert client.post("/api/builder/save", headers=headers, json={"token":preview["token"]}).status_code == 200
+    assert config.read_bytes() == before
+    headers, draft = open_editor(client)
+    draft["tasks"][1]["name"] = "BOLD review"
+    updated = yaml.safe_load(preview_edit(client, headers, draft)["yaml"])
+    assert updated["metadata"]["Visits"]["tasks"] == ["BOLD review"]
+    draft["tasks"].pop()
+    assert client.post("/api/builder/preview", headers=headers, json=draft).status_code == 422
+    assert config.read_bytes() == before
+
+
+def test_builder_accepts_all_metric_inputs_and_rating_forms_and_preserves_historical_ids(tmp_path):
+    create_dataset(tmp_path)
+    builder = WorkspaceBuilder(tmp_path, tmp_path / "state", tmp_path / "cache")
+    client = Client(builder, Response)
+    headers = {"X-VoxelQC-Builder":builder.token}
+    data = definitions(tmp_path)
+    raw = np.arange(64).reshape((4, 4, 4))
+    for key, name, values in (("4", "Second mask", raw < 32), ("5", "Repeat", raw + 1),
+                              ("6", "BOLD", raw[..., None] + np.arange(3))):
+        pattern = "sub-{subject}/ses-{session}/" + key + ".nii.gz"
+        data["tasks"][0]["files"].append({"kind":"image", "key":key, "name":name, "path":pattern})
+        image = nib.Nifti1Image(values.astype(np.float32), np.eye(4))
+        image.header.set_xyzt_units("mm")
+        image.set_sform(np.eye(4), 1)
+        nib.save(image, tmp_path / pattern.format(subject="001", session="A"))
+    data["tasks"][0].update(ratings=[
+        {"name":"Coverage", "type":"text", "choices":[{"label":"Partial"}, {"label":"Complete"}]},
+        {"name":"Confidence", "type":"score", "choices":[{"score":"-2"}, {"score":"0.5"}]},
+        {"name":"Motion", "type":"pair", "choices":[{"score":"0", "label":"Still"}, {"score":"1", "label":"Moved"}]},
+    ], metrics=[
+        {"name":"Intensity", "type":"image", "image":"1", "mask":"2"},
+        {"name":"Volume", "type":"mask", "image":"2"},
+        {"name":"Compare masks", "type":"overlap", "image":"2", "second":"4"},
+        {"name":"Correlation", "type":"correlation", "image":"1", "second":"5", "mask":"2"},
+        {"name":"Time series", "type":"temporal", "image":"6", "mask":"2"},
+    ])
+    preview = preview_edit(client, headers, data)
+    expected = yaml.safe_load(preview["yaml"])
+    task = expected["tasks"]["Anatomy"]
+    assert task["metrics"]["Correlation"] == {"type":"correlation", "images":["raw_t1","repeat"], "mask":"brain_mask"}
+    assert task["metrics"]["Volume"] == {"type":"mask", "image":"brain_mask"}
+    assert task["ratings"]["coverage"]["choices"] == ["Partial", "Complete"]
+    assert task["ratings"]["confidence"]["choices"] == [-2, .5]
+    assert task["ratings"]["motion"]["choices"][0] == {"score":0, "label":"Still"}
+    config = tmp_path / "ratings.yaml"
+    assert client.post("/api/builder/save", headers=headers,
+                       json={"token":preview["token"], "path":str(config)}).status_code == 200
+    manifest = client.get("/api/workspace").json
+    case = manifest["tasks"][0]["cases"][0]["id"]
+    name = manifest["generated_metric_tables"]["Anatomy"]
+    assert client.post("/api/metrics/job", json={"task":name, "action":"start"}).status_code == 200
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        result = client.get("/api/metrics/case/" + case).json
+        if result["state"] in ("ready", "failed"):
+            break
+        time.sleep(.02)
+    assert result["state"] == "ready", result
+    values = result["values"]
+    assert float(values["Intensity / mean"]) == pytest.approx(31.5)
+    assert float(values["Volume / volume"]) == pytest.approx(.064)
+    assert float(values["Compare masks / dice"]) == pytest.approx(2 / 3)
+    assert float(values["Correlation / pearson_r"]) == pytest.approx(1)
+    assert float(values["Time series / mean_tsnr"]) == pytest.approx(32.5)
+    context = f"/api/review/{case}/context"
+    saved = {"coverage":{"label":"Partial"}, "motion":{"score":0, "label":"Still"}}
+    assert client.put(f"/api/review/{case}", json={
+        "ratings":saved, "review_revision":client.get(context).json["revision"]}).status_code == 200
+    headers, draft = open_editor(client)
+    assert yaml.safe_load(preview_edit(client, headers, draft)["yaml"]) == expected
+    edited = draft["tasks"][0]
+    edited["files"][1]["name"] = "Label changed"
+    edited["ratings"].pop(0)
+    edited["ratings"][1].update(name="Motion severity", choices=[{"score":"3", "label":"Severe"}])
+    preview = preview_edit(client, headers, draft)
+    updated = yaml.safe_load(preview["yaml"])["tasks"]["Anatomy"]
+    assert updated["metrics"] == task["metrics"]
+    assert updated["ratings"]["motion"]["name"] == "Motion severity"
+    assert client.post("/api/builder/save", headers=headers, json={"token":preview["token"]}).status_code == 200
+    assert client.get(context).json["record"]["ratings"] == saved
+    headers, draft = open_editor(client)
+    draft["tasks"][0]["ratings"].append({"name":"Coverage", "type":"text", "choices":[{"label":"New scale"}]})
+    current = yaml.safe_load(preview_edit(client, headers, draft)["yaml"])["tasks"]["Anatomy"]
+    assert "coverage" not in current["ratings"] and "coverage_2" in current["ratings"]
+    assert client.get(context).json["record"]["ratings"] == saved
+
+
+@pytest.mark.parametrize("upgrade", [False, True])
+def test_retired_rating_ids_follow_task_across_roots_and_renames(editable_workspace, tmp_path, upgrade):
+    root, config, document, builder, client = editable_workspace
+    alternate = tmp_path / "alternate"
+    shutil.copytree(root, alternate)
+    case = next(t for t in client.get("/api/workspace").json["tasks"] if t["name"] == "Anatomy")["cases"][0]["id"]
+    context = f"/api/review/{case}/context"
+    original = {"quality":{"label":"Good"}}
+    assert client.put(f"/api/review/{case}", json={
+        "ratings":original, "review_revision":client.get(context).json["revision"]}).status_code == 200
+
+    def reopen(path):
+        app = create_app(path, None, builder.state, builder.cache)
+        return Client(WorkspaceBuilder(root, builder.state, builder.cache, active=app), Response)
+
+    if upgrade:
+        with sqlite3.connect(builder.state / "reviews.sqlite") as con:
+            con.execute("DROP TABLE IF EXISTS workspace_task_datasets")
+        client = reopen(config)
+
+    headers, draft = open_editor(client)
+    draft["root"] = str(alternate)
+    draft["tasks"][0].update(name="Renamed", ratings=[])
+    preview = preview_edit(client, headers, draft)
+    assert client.post("/api/builder/save", headers=headers, json={"token":preview["token"]}).status_code == 200
+
+    # Create the replacement while still on the other dataset, then restore the original root and name.
+    client = reopen(config)
+    headers, draft = open_editor(client)
+    replacement = {"name":"Quality", "type":"text", "choices":[{"label":"Good"}, {"label":"Excellent"}]}
+    draft["tasks"][0]["ratings"].append(replacement)
+    preview = preview_edit(client, headers, draft)
+    assert list(yaml.safe_load(preview["yaml"])["tasks"]["Renamed"]["ratings"]) == ["quality_2"]
+    assert client.post("/api/builder/save", headers=headers, json={"token":preview["token"]}).status_code == 200
+    headers, draft = open_editor(client)
+    draft["tasks"][0]["name"] = "Anatomy"
+    draft["root"] = str(root)
+    preview = preview_edit(client, headers, draft)
+    assert client.post("/api/builder/save", headers=headers, json={"token":preview["token"]}).status_code == 200
+    assert client.get(context).json["record"]["ratings"] == original
+    assert list(yaml.safe_load(config.read_text())["tasks"]["Anatomy"]["ratings"]) == ["quality_2"]
+
+    # The same task name in a separate workspace and dataset must not inherit this reservation.
+    unrelated = tmp_path / "another.yaml"
+    document["dataset"]["root"] = str(alternate)
+    document["tasks"]["Anatomy"].pop("ratings")
+    unrelated.write_text(yaml.safe_dump(document, sort_keys=False))
+    client = reopen(unrelated)
+    headers, draft = open_editor(client)
+    draft["tasks"][0]["ratings"].append(replacement)
+    preview = preview_edit(client, headers, draft)
+    assert list(yaml.safe_load(preview["yaml"])["tasks"]["Anatomy"]["ratings"]) == ["quality"]
+
+
+def test_legacy_table_changes_preserve_group_settings_and_reject_invalid_mappings(editable_workspace):
+    root, config, document, builder, client = editable_workspace
+    headers, draft = open_editor(client)
+    legacy = draft["legacy_metadata"]
+    assert legacy["headers"] == ["subject", "session", "score", "site"]
+    (root / "alternate.csv").write_text("pid,session,score,site\n001,A,3,B\n")
+    legacy["file"] = "alternate.csv"
+    assert client.post("/api/builder/preview", headers=headers, json=draft).status_code == 422
+    legacy["subject_column"] = "pid"
+    updated = yaml.safe_load(preview_edit(client, headers, draft)["yaml"])
+    assert updated["metadata"]["file"] == "alternate.csv"
+    assert updated["metadata"]["subject_column"] == "pid"
+    assert updated["group_qc"] == document["group_qc"]
+    assert updated["tasks"] == document["tasks"]
+    draft["metadata"] = [{"name":"Participants", "file":"quality.csv", "subject_column":"subject"}]
+    response = client.post("/api/builder/preview", headers=headers, json=draft)
+    assert response.status_code == 422 and "legacy shared metadata" in response.json["error"]
+    assert yaml.safe_load(config.read_text()) == document
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_edit_rechecks_legacy_table_in_different_dataset(tmp_path, shared):
+    first, second = tmp_path / "dataset", tmp_path / "other"
+    for root in (first, second):
+        create_dataset(root)
+    (first / "qc.csv").write_text("id,score\n001,3\n")
+    task = {"images":{"raw":{"name":"Raw", "path":RAW}}}
+    document = {"dataset":{"root":"dataset"}, "tasks":{"Anatomy":task}}
+    target = document if shared else task
+    target["metadata"] = {"file":"qc.csv", "subject_column":"id", "columns":["score"]}
+    config = tmp_path / "workspace.yaml"
+    config.write_text(yaml.safe_dump(document))
+    state, cache = tmp_path / "state", tmp_path / "cache"
+    client = Client(WorkspaceBuilder(first, state, cache, active=create_app(config, None, state, cache)), Response)
+    headers, draft = open_editor(client)
+    draft["root"] = str(second)
+    result = client.post("/api/builder/preview", headers=headers, json=draft)
+    assert result.status_code == 422 and "qc.csv" in result.json["error"]
+    (second / "qc.csv").write_text("id,site\n001,A\n")
+    result = client.post("/api/builder/preview", headers=headers, json=draft)
+    assert result.status_code == 422 and "score" in result.json["error"]
+    assert yaml.safe_load(config.read_text()) == document
+    (second / "qc.csv").write_text("id,score\n001,7\n")
+    preview = preview_edit(client, headers, draft)
+    assert client.post("/api/builder/save", headers=headers, json={"token":preview["token"]}).status_code == 200
+    assert client.get("/api/workspace").json["tasks"][0]["cases"][0]["meta"] == {"score":"7"}
+
+
+def test_edit_legacy_task_table_alongside_named_tables_retains_columns(tmp_path):
+    create_dataset(tmp_path)
+    (tmp_path / "legacy.csv").write_text("subject,session,score\n001,A,5\n")
+    (tmp_path / "participants.csv").write_text("id,age\n001,20\n")
+    doc = {"tasks":{"Anatomy":{
+        "images":{"raw":{"name":"Raw", "path":RAW}},
+        "metadata":{"file":"legacy.csv", "columns":["score"], "subject_column":"subject", "session_column":"session"},
+    }}, "metadata":{"Participants":{"file":"participants.csv", "subject_column":"id"}}}
+    config = tmp_path / "workspace.yaml"
+    config.write_text(yaml.safe_dump(doc))
+    state, cache = tmp_path / "state", tmp_path / "cache"
+    builder = WorkspaceBuilder(tmp_path, state, cache, active=create_app(config, None, state, cache))
+    client = Client(builder, Response)
+    headers, draft = open_editor(client)
+    legacy = draft["tasks"][0]["legacy_metadata"]
+    assert legacy["headers"] == ["subject", "session", "score"]
+    prior = preview_edit(client, headers, draft)
+    legacy.update(file="participants.csv", subject_column="id", session_column="")
+    failed = client.post("/api/builder/preview", headers=headers, json=draft)
+    assert failed.status_code == 422 and "score" in failed.json["error"]
+    assert client.post("/api/builder/save", headers=headers, json={"token":prior["token"]}).status_code == 409
+    (tmp_path / "new.csv").write_text("id,score\n001,5\n")
+    legacy["file"] = "new.csv"
+    updated = yaml.safe_load(preview_edit(client, headers, draft)["yaml"])
+    assert updated["tasks"]["Anatomy"]["metadata"] == {"file":"new.csv", "columns":["score"], "subject_column":"id"}
+    assert updated["metadata"] == doc["metadata"]
+    assert yaml.safe_load(config.read_text()) == doc
+
+
+@pytest.mark.parametrize("field, entry", [
+    ("metadata", {"file":"table.csv", "name":"Quality", "subject_column":"absent"}),
+    ("metadata", {"file":"table.csv", "name":"Quality", "subject_column":"id", "session_column":"id"}),
+    ("metadata", {"file":"table.csv", "name":"Quality", "subject_column":"id", "tasks":[]}),
+    ("metadata", {"file":"table.csv", "name":"Quality", "subject_column":"id", "details":[{"column":"absent"}]}),
+    ("metrics", {"name":"Missing input", "type":"overlap", "image":"1", "second":"3"}),
+    ("metrics", {"name":"Repeated input", "type":"correlation", "image":"1", "second":"1"}),
+    ("metrics", {"name":"Unsupported mask", "type":"mask", "image":"1", "mask":"2"}),
+    ("ratings", {"name":"Invalid score", "type":"score", "choices":[{"score":"nan"}]}),
+    ("ratings", {"name":"Invalid scale", "type":"score", "choices":[{"score":"1"}, {"score":"1.0"}]}),
+    ("ratings", {"name":"Invalid label", "type":"pair", "choices":[{"score":"0"}]}),
+    ("ratings", {"name":"Reused ID", "id":"stolen", "type":"text", "choices":[{"label":"New"}]}),
+])
+def test_builder_invalid_optional_fields_block_preview(tmp_path, field, entry):
+    create_dataset(tmp_path)
+    (tmp_path / "table.csv").write_text("id,score\n001,3\n")
+    builder = WorkspaceBuilder(tmp_path, tmp_path / "state", tmp_path / "cache")
+    client = Client(builder, Response)
+    draft = definitions(tmp_path)
+    target = draft if field == "metadata" else draft["tasks"][0]
+    target[field] = [entry]
+    response = client.post("/api/builder/preview", headers={"X-VoxelQC-Builder":builder.token}, json=draft)
+    assert response.status_code == 422, response.text
+    assert builder.preview is None

@@ -18,6 +18,8 @@ def create_review_versions(con):
                  PRIMARY KEY(config,name))""")
     if "reviewed" not in {row[1] for row in con.execute("PRAGMA table_info(workspace_task_names)")}:
         con.execute("ALTER TABLE workspace_task_names ADD COLUMN reviewed INTEGER NOT NULL DEFAULT 1")
+    con.execute("""CREATE TABLE IF NOT EXISTS workspace_task_datasets
+                (identity TEXT NOT NULL, dataset TEXT NOT NULL, PRIMARY KEY(identity,dataset))""")
 
 
 def remember_review_identities(con, dataset, cases, ids):
@@ -62,6 +64,10 @@ def remember_workspace_tasks(con, catalog, recorded, proposed=None):
                       (names[name][0] if name in names else secrets.token_urlsafe(18))) for name in active))
     con.executemany("DELETE FROM workspace_task_names WHERE config=? AND name=? AND reviewed=0",
                     ((str(catalog.config), name) for name in names.keys() - active))
+    # Seed existing workspaces on open and remember each root across edits and task renames.
+    con.executemany("""INSERT OR IGNORE INTO workspace_task_datasets(identity,dataset)
+                       SELECT identity,? FROM workspace_task_names WHERE config=? AND name=?""",
+                    ((catalog.namespace, str(catalog.config), name) for name in active))
     mark_reviewed_tasks(con, catalog, {catalog.cases[id][0]["name"] for id in recorded if id in catalog.cases})
 
 

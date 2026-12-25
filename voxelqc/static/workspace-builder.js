@@ -6,7 +6,10 @@ const token = document.querySelector('meta[name="voxelqc-builder"]').content;
 const editing = Boolean(document.querySelector('meta[name="voxelqc-editing"]'));
 const endpoint = "/api/builder/";
 const tasks = [];
+const metadata = [];
+const headerInfo = new WeakMap();
 const reservedNames = new Set();
+let legacyMetadata;
 let current, chosenRoot, browsedRoot, parentFolder, suggestions = [], discovered = [], scanTimer;
 let browseRevision = 0, scanRevision = 0;
 let nextId = 0, preview, revision = 0, page = 0, pageRequest = 0, previewing = false, previousSavePath;
@@ -79,6 +82,9 @@ function chooseRoot(root) {
   if (root === chosenRoot) return;
   chosenRoot = root;
   discovered = [];
+  $("metadata-path").value = "";
+  status("metadata-status", "");
+  tableFiles([]);
   renderSuggestions();
   status("selected-root", identifierText(root));
   $("task-setup").hidden = false;
@@ -97,9 +103,11 @@ function displayScan(result) {
     status("scan-status", (result.state === "cancelling" ? "Cancelling · " : "Finding files · ") + progress);
   } else if (result.state === "done") {
     discovered = result.suggestions;
+    tableFiles(result.tables);
     renderSuggestions();
     warnings("scan-warnings", result.warnings);
-    status("scan-status", `${result.files.toLocaleString()} supported files · ${discovered.length.toLocaleString()} path suggestions`);
+    status("scan-status", `${result.files.toLocaleString()} supported files · ${discovered.length.toLocaleString()} path suggestions` +
+      (result.tables.length ? ` · ${result.tables.length.toLocaleString()} CSV or TSV files` : ""));
   } else if (result.state !== "idle") {
     status("scan-status", result.state === "failed" ? result.error : "Discovery cancelled. You can enter paths manually.");
   }
@@ -152,7 +160,8 @@ $("cancel-scan").onclick = async () => {
 function addTask() {
   let number = tasks.length + 1;
   while (reservedNames.has(`Review ${number}`) || tasks.some(task => task.name === `Review ${number}`)) number++;
-  current = {key:String(++nextId), name:`Review ${number}`, files:[], underlay:null, overlays:[], mode:"mosaic", display:"grid"};
+  current = {key:String(++nextId), name:`Review ${number}`, files:[], ratings:[], metrics:[],
+    underlay:null, overlays:[], mode:"mosaic", display:"grid"};
   tasks.push(current);
   renderTask();
   invalidatePreview();
@@ -166,6 +175,7 @@ function renderTask() {
   $("task-name").value = current.name;
   renderFiles();
   renderView();
+  renderRatings();
 }
 $("task-picker").onchange = () => {
   current = tasks.find(task => task.key === $("task-picker").value);
@@ -174,11 +184,15 @@ $("task-picker").onchange = () => {
 $("task-name").oninput = () => {
   current.name = $("task-name").value;
   taskOptions();
+  renderTables();
   invalidatePreview();
 };
 $("add-task").onclick = addTask;
 $("remove-task").onclick = () => {
   const index = tasks.indexOf(current);
+  for (const table of metadata) {
+    if (table.tasks) table.tasks = table.tasks.filter(key => key !== current.key);
+  }
   tasks.splice(index, 1);
   current = tasks[Math.min(index, tasks.length - 1)];
   renderTask();
@@ -244,7 +258,7 @@ function renderFiles() {
       rows:String(Math.min(3, row.path.split("\n").length)), autocomplete:"off"});
     pathField.value = row.path;
     pathField.readOnly = Boolean(row.reference);
-    pathField.oninput = () => {row.path = pathField.value; invalidatePreview();};
+    pathField.oninput = () => {row.path = pathField.value; updateScope(); invalidatePreview();};
     path.append(pathField);
     const remove = node("button", "Remove", {type:"button", "aria-label":`Remove ${prefix} ${index + 1}`});
     remove.onclick = () => {
@@ -259,6 +273,8 @@ function renderFiles() {
 }
 function renderView() {
   const images = current.files.filter(row => row.kind === "image");
+  updateScope();
+  renderMeasurements(images);
   $("starting-view").hidden = !images.length;
   const label = row => row.name.trim() || "Unnamed image";
   options($("starting-underlay"), [["","None"], ...images.map(row => [row.key, label(row)])], current.underlay ?? "");
@@ -289,6 +305,280 @@ $("starting-underlay").onchange = () => {
 };
 $("starting-mode").onchange = () => {current.mode = $("starting-mode").value; invalidatePreview();};
 $("starting-display").onchange = () => {current.display = $("starting-display").value; invalidatePreview();};
+
+function action(label, click, accessible = label) {
+  const button = node("button", label, {type:"button", "aria-label":accessible});
+  button.onclick = click;
+  return button;
+}
+function choice(label, value, entries, change) {
+  const field = node("label", label);
+  const select = node("select");
+  if (value && !entries.some(([key]) => key === value)) entries.push([value, `Missing · ${identifierText(value)}`]);
+  options(select, entries, value ?? "");
+  select.onchange = () => {change(select.value); invalidatePreview();};
+  field.append(select);
+  return field;
+}
+function property(row, key, label, attrs = {}) {
+  return labelledInput(label, row[key] ?? "", value => {row[key] = value; invalidatePreview();}, attrs);
+}
+function removeItem(rows, row, name, render) {
+  return action("Remove", () => {
+    rows.splice(rows.indexOf(row), 1);
+    render();
+    invalidatePreview();
+  }, "Remove " + name);
+}
+function box(...children) {
+  const group = node("div", undefined, {class:"builder-fields builder-block"});
+  group.append(...children);
+  return group;
+}
+function line(...children) {
+  const fields = node("div", undefined, {class:"builder-line"});
+  fields.append(...children);
+  return fields;
+}
+function hasCases(task) {
+  const kind = task.files.some(row => row.kind === "image") ? "image" : "figure";
+  return task.files.some(row => row.kind === kind && row.path.includes("{subject}"));
+}
+function updateScope() {
+  $("add-criterion").disabled = !hasCases(current);
+  $("ratings-unavailable").hidden = hasCases(current);
+  renderTables();
+}
+
+function renderRatings() {
+  const rows = current.ratings;
+  status("rating-count", rows.length ? `· ${rows.length} for this task` : "· optional");
+  $("rating-criteria").replaceChildren(...rows.map((row, index) => {
+    const types = [["text", "Text"], ["score", "Numeric"], ["pair", "Score and label"]];
+    const card = box(line(property(row, "name", "Criterion name"),
+      choice("Choice type", row.type, types, value => {row.type = value; renderRatings();}),
+      removeItem(rows, row, `criterion ${index + 1}`, renderRatings)));
+    if (row.id) card.append(node("small", `Criterion ID · ${row.id}`));
+    row.choices.forEach((item, i) => {
+      const fields = line();
+      if (row.type !== "text") fields.append(property(item, "score", `Score ${i + 1}`, {inputmode:"decimal"}));
+      if (row.type !== "score") fields.append(property(item, "label", `Label ${i + 1}`));
+      fields.append(removeItem(row.choices, item, `choice ${i + 1}`, renderRatings));
+      card.append(fields);
+    });
+    card.append(line(action("Add choice", () => {row.choices.push({}); renderRatings(); invalidatePreview();})));
+    return card;
+  }));
+}
+$("add-criterion").onclick = () => {
+  current.ratings.push({name:"", type:"text", choices:[{}, {}]});
+  renderRatings();
+  invalidatePreview();
+  $("rating-criteria").lastElementChild.querySelector("input").focus();
+};
+
+const measurements = [
+  ["image", "Image intensity", "Image dimensions, spacing and intensity statistics."],
+  ["mask", "Mask volume", "Active voxels and volume in a 3D binary mask."],
+  ["overlap", "Mask overlap", "Dice, Jaccard and volume difference for two aligned binary masks."],
+  ["correlation", "Image correlation", "Pearson correlation between registered 3D images of the same contrast."],
+  ["temporal", "Temporal quality", "Mean tSNR and DVARS for a 4D image with at least two frames."],
+];
+function renderMeasurements(images = current.files.filter(row => row.kind === "image")) {
+  const rows = current.metrics;
+  $("task-metrics").hidden = !images.length && !rows.length;
+  $("add-measurement").disabled = !images.length;
+  status("metric-count", rows.length ? `· ${rows.length} for this task` : "· optional");
+  const inputs = images.map((row, i) => [row.key, `${i + 1} · ${row.name || "Unnamed image"}`]);
+  $("metric-definitions").replaceChildren(...rows.map((row, index) => {
+    const paired = ["overlap", "correlation"].includes(row.type);
+    const mask = ["mask", "overlap"].includes(row.type);
+    const type = choice("Measurement type", row.type, measurements.map(([key, label]) => [key, label]), value => {
+      row.type = value;
+      if (!["correlation", "overlap"].includes(value)) delete row.second;
+      if (["mask", "overlap"].includes(value)) delete row.mask;
+      renderMeasurements();
+    });
+    function input(label, field, prompt = "Choose an image") {
+      return choice(label, row[field], [["", prompt], ...inputs], value => {row[field] = value;});
+    }
+    const selections = line(input(mask ? "Mask" : "Image", "image"));
+    if (paired) selections.append(input(mask ? "Second mask" : "Second image", "second"));
+    if (!mask) selections.append(input("Region mask", "mask", "None · whole image"));
+    return box(line(property(row, "name", "Measurement name"), type,
+      removeItem(rows, row, `measurement ${index + 1}`, renderMeasurements)),
+      node("small", measurements.find(([key]) => key === row.type)[2]), selections);
+  }));
+}
+$("add-measurement").onclick = () => {
+  current.metrics.push({name:"", type:"image", image:current.underlay ?? ""});
+  renderMeasurements();
+  invalidatePreview();
+  $("metric-definitions").lastElementChild.querySelector("input").focus();
+};
+
+function tableFiles(files) {
+  $("discovered-table-label").hidden = !files.length;
+  options($("metadata-files"), [["", "Choose a file"], ...files.map(file => [file, identifierText(file)])]);
+}
+$("metadata-files").onchange = () => {$("metadata-path").value = $("metadata-files").value;};
+$("metadata-path").oninput = () => {$("metadata-files").value = "";};
+
+$("add-table").onclick = async () => {
+  const root = chosenRoot, file = $("metadata-path").value;
+  invalidatePreview();
+  $("add-table").disabled = true;
+  $("preview-workspace").disabled = true;
+  status("metadata-status", "Reading table headers…");
+  let message = "";
+  try {
+    const result = await api("metadata", {root, file});
+    if (chosenRoot !== root || $("metadata-path").value !== file) return;
+    const base = file.split("/").at(-1).replace(/\.(csv|tsv)$/i, "").replace(/[_-]+/g, " ").trim() || "Table";
+    const row = {file, name:base[0].toUpperCase() + base.slice(1), ...result.suggested};
+    metadata.push(row);
+    headerInfo.set(row, result);
+    renderTables();
+    invalidatePreview();
+    $("metadata-path").value = $("metadata-files").value = "";
+    $("metadata-tables").lastElementChild.querySelector("input").focus();
+  } catch (error) {
+    if (root === chosenRoot && file === $("metadata-path").value) message = error.message;
+  } finally {
+    $("add-table").disabled = false;
+    $("preview-workspace").disabled = previewing;
+    status("metadata-status", message);
+  }
+};
+
+function taskScope(row) {
+  const field = choice("Apply table to", row.tasks ? "some" : "all",
+    [["all", "All case tasks"], ["some", "Selected tasks"]], scope => {
+      if (scope === "all") delete row.tasks;
+      else row.tasks = hasCases(current) ? [current.key] : [];
+      renderTables();
+    });
+  const controls = line(field);
+  if (!row.tasks) return controls;
+  const tasksList = node("div", undefined, {class:"builder-checks"});
+  for (const task of tasks) {
+    const label = node("label");
+    const check = node("input", undefined, {type:"checkbox"});
+    check.checked = row.tasks.includes(task.key);
+    check.disabled = !check.checked && !hasCases(task);
+    check.onchange = () => {
+      if (check.checked) row.tasks.push(task.key);
+      else row.tasks = row.tasks.filter(key => key !== task.key);
+      invalidatePreview();
+    };
+    label.append(check, node("span", (task.name || "Unnamed task") + (hasCases(task) ? "" : " (needs {subject})")));
+    tasksList.append(label);
+  }
+  controls.append(tasksList);
+  return controls;
+}
+
+function metricDetails(row, headers) {
+  const identifiers = [row.subject_column, row.session_column, row.run_column];
+  const fields = headers.filter(column => !identifiers.includes(column));
+  const columns = fields.map(column => [column, identifierText(column)]);
+  const container = node("div", undefined, {class:"builder-fields"});
+  for (const detail of row.details ?? []) {
+    container.append(line(
+      choice("Metric column", detail.column, [["", "Choose a column"], ...columns], value => {detail.column = value;}),
+      property(detail, "name", "Metric label"), property(detail, "unit", "Unit"),
+      property(detail, "description", "Description"),
+      removeItem(row.details, detail, "metric details", renderTables)));
+  }
+  const add = action("Add metric details", () => {
+    (row.details ??= []).push({column:""});
+    renderTables();
+    invalidatePreview();
+  });
+  add.disabled = !fields.length;
+  container.append(line(add));
+  return container;
+}
+
+function tableCard(row, legacyTitle) {
+  if (!headerInfo.has(row)) {
+    // Headers are display hints. Only confirmed mappings go back to Preview.
+    headerInfo.set(row, {headers:row.headers, error:row.error});
+    delete row.headers;
+    delete row.error;
+  }
+  const info = headerInfo.get(row);
+  const file = labelledInput("CSV or TSV path", row.file, value => {
+    row.file = value;
+    invalidatePreview();
+  });
+  const report = node("small", info.error ?? "", {role:"status"});
+  const refresh = action("Read headers", async () => {
+    const root = chosenRoot, filename = row.file;
+    invalidatePreview();
+    const pending = {headers:info.headers, error:"Reading table headers…"};
+    headerInfo.set(row, pending);
+    renderTables();
+    let result;
+    try {
+      result = await api("metadata", {root, file:filename});
+    } catch (error) {
+      result = {headers:info.headers, error:error.message};
+    }
+    if (headerInfo.get(row) !== pending) return;
+    headerInfo.set(row, root === chosenRoot && filename === row.file ? result : info);
+    renderTables();
+  });
+  const card = box();
+  if (legacyTitle) card.append(node("h3", legacyTitle));
+  const source = line(file, refresh);
+  if (!legacyTitle) {
+    source.prepend(property(row, "name", "Table name"));
+    source.append(removeItem(metadata, row, "table", renderTables));
+  }
+  card.append(source, report);
+  const identifiers = line();
+  for (const field of ["Subject", "Session", "Run"]) {
+    const key = field.toLowerCase() + "_column";
+    const fields = info.headers.map(column => [column, identifierText(column)]);
+    identifiers.append(choice(field + " column", row[key], [["", key === "subject_column" ? "Choose a column" : "None"],
+      ...fields], value => {row[key] = value; renderTables();}));
+  }
+  card.append(identifiers);
+  if (!legacyTitle) card.append(taskScope(row), metricDetails(row, info.headers));
+  return card;
+}
+function renderTables() {
+  const cards = [];
+  if (legacyMetadata) cards.push(tableCard(legacyMetadata, "Existing shared table"));
+  for (const task of tasks) {
+    if (task.legacy_metadata) cards.push(tableCard(task.legacy_metadata, `Existing task table · ${task.name}`));
+  }
+  cards.push(...metadata.map(row => tableCard(row)));
+  $("metadata-tables").replaceChildren(...cards);
+  $("legacy-shared").hidden = !legacyMetadata;
+  $("table-picker").hidden = Boolean(legacyMetadata);
+  status("metadata-count", cards.length ? `· ${cards.length} in this workspace` : "· optional for the workspace");
+}
+function previewTables(tables) {
+  const entries = Object.entries(tables);
+  const examples = [];
+  $("metadata-preview").hidden = !entries.length;
+  const header = node("tr"), head = node("thead"), body = node("tbody");
+  for (const title of ["Table", "Rows", "Matched", "Unused", "Duplicate rows", "Incomplete", "Scans without a match"])
+    header.append(node("th", title, {scope:"col"}));
+  head.append(header);
+  for (const [name, counts] of entries) {
+    const row = node("tr");
+    row.append(node("th", identifierText(name), {scope:"row"}));
+    for (const field of ["total", "matched", "unused", "duplicates", "incomplete", "missing"])
+      row.append(node("td", counts[field].toLocaleString()));
+    body.append(row);
+    if (counts.examples.length) examples.push(`${identifierText(name)} · ${counts.examples.join(" · ")}`);
+  }
+  $("metadata-summary").replaceChildren(head, body);
+  return examples;
+}
 
 async function previewPage() {
   if (!preview) return;
@@ -335,10 +625,11 @@ $("preview-workspace").onclick = async () => {
   $("preview-workspace").disabled = true;
   status("preview-status", "Matching files…");
   try {
-    const result = await api("preview", {root:chosenRoot, tasks});
+    const result = await api("preview", {root:chosenRoot, tasks, metadata, legacy_metadata:legacyMetadata});
     if (revision !== start) return;
     preview = result;
-    warnings("preview-warnings", result.warnings);
+    const examples = previewTables(result.metadata);
+    warnings("preview-warnings", [...result.warnings, ...examples]);
     options($("preview-task"), result.tasks.map(task => [task.name, task.name]));
     if (result.tasks.some(task => task.name === current.name)) $("preview-task").value = current.name;
     $("workspace-yaml").value = result.yaml;
@@ -355,7 +646,7 @@ $("preview-workspace").onclick = async () => {
     if (revision === start) status("preview-status", error.message);
   } finally {
     previewing = false;
-    $("preview-workspace").disabled = false;
+    $("preview-workspace").disabled = $("add-table").disabled;
   }
 };
 $("download-yaml").onclick = () => {
@@ -405,6 +696,8 @@ if (editing) {
   try {
     const draft = await api("draft");
     for (const name of draft.reserved_names) reservedNames.add(name);
+    legacyMetadata = draft.legacy_metadata;
+    metadata.push(...draft.metadata ?? []);
     tasks.push(...draft.tasks);
     if (tasks.length) {
       current = tasks.find(task => task.name === draft.selected_task) ?? tasks[0];

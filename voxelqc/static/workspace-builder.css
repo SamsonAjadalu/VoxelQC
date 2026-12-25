@@ -30,3 +30,20 @@
   .builder-file button { grid-column: 2; }
   .builder-view { grid-template-columns: minmax(0,1fr); }
 }
+.builder-options { border-top: 1px solid var(--edge); padding-top: .6rem; min-width: 0; }
+.builder-options summary { cursor: pointer; font-weight: 600; }
+.builder-options summary span { font-weight: 400; font-size: .85rem; }
+.builder-options[open] summary { margin-bottom: .65rem; }
+.builder-fields { display: grid; grid-template-columns: minmax(0, 1fr); gap: .65rem; }
+.builder-fields :is(div, p, small):empty { display: none; }
+.builder-block { padding: .8rem; background: #1c1e20; border-radius: .45rem; border: 1px solid var(--edge); }
+.builder-line { display: flex; align-items: end; gap: .5rem; flex-wrap: wrap; }
+.builder-line label { flex: 1 1 9rem; min-width: 0; }
+.builder-checks { display: flex; align-items: center; flex: 2 1 14rem; gap: .5rem 1rem; flex-wrap: wrap; min-height: 2.15rem; }
+.builder-checks label { display: flex; flex: 0 1 auto; align-items: center; }
+.builder-checks input { width: auto; }
+#metadata-summary th[scope=row] { position: static; font-weight: 500; background: none; }
+@media (max-width: 42rem) {
+  .builder-line label { flex-basis: 100%; }
+  .builder-checks label { flex-basis: auto; }
+}

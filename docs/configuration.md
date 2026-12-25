@@ -7,9 +7,9 @@ Save a plain-text file with a `.yaml` or `.yml` extension. Use spaces for indent
 Run `voxelqc` without a file and open the printed local address. You can start the folder browser in a particular directory with `voxelqc --root /path/to/data`.
 
 1. Browse to the dataset folder and choose **Use this folder and find files**. Discovery reports progress and can be cancelled. It suggests MRI and saved figure paths based on explicit subject, session and run identifiers or repeated folder layouts. It skips hidden entries and linked directories. Browse a linked directory directly when its contents are needed.
-2. Name the review task. Select suggestions or enter your own paths, and choose the starting underlay, overlays and view. Add more tasks if needed. Check inferred identifiers and edit the patterns when the folder or filenames have another meaning.
+2. Name the review task. Select suggestions or enter your own paths, and choose the starting underlay, overlays and view. Add more tasks if needed. Check inferred identifiers and edit the patterns when the folder or filenames have another meaning. Optionally [add tables, rating scales or measurements](workspace-builder.md).
 3. Choose **Preview matches** to inspect the exact subject, session and run values and their file paths. Missing images are marked per case. Preview warns if a pattern includes hidden files or linked directories that discovery skipped. Ambiguous path matches are reported using the same discovery rules as a YAML workspace. Correct the definitions and preview again when necessary. If a matched file changes before saving, preview the workspace again.
-4. Open **Workspace YAML** to view or download the configuration. Choose **Save and open workspace** to create a YAML file and immediately review the dataset at the same browser address. Existing YAML files are preserved. You can reopen the saved file with `voxelqc /path/to/workspace.yaml` and edit it to add metadata, measurements or other settings.
+4. Open **Workspace YAML** to view or download the configuration. Choose **Save and open workspace** to create a YAML file and immediately review the dataset at the same browser address. Existing YAML files are preserved. You can reopen the saved file with `voxelqc /path/to/workspace.yaml`.
 
 The folder browser reads paths on the computer running VoxelQC. The data stay in their original locations.
 
@@ -17,7 +17,7 @@ The folder browser reads paths on the computer running VoxelQC. The data stay in
 
 Open **Config** in the viewer and select **Edit workspace**. The builder loads the current dataset, tasks, paths and starting views. Change the definitions, preview the matched files and select **Save changes** to update the YAML and return to the viewer. **Cancel** returns to the workspace without saving. Use one path per line for alternative filenames.
 
-The editor keeps the other YAML settings, including metadata, flags, ratings, timelines, measurements and Group QC. Edits to a task name or review inputs can create a new review identity. Earlier records remain in the review database and are available under **Review history** in the Cases panel. A name with review history remains associated with its original task. Saving actual changes regenerates the YAML formatting.
+The editor preserves settings outside the form, including pipeline flags, timelines and existing Group QC definitions. Edits to a task name or review inputs can create a new review identity. Earlier records remain in the review database and are available under **Review history** in the Cases panel. A name with review history remains associated with its original task. Saving actual changes regenerates the YAML formatting.
 
 ## Remote workspace on Narval
 
@@ -29,6 +29,7 @@ dataset:
 remote:
   host: your-username@narval.alliancecan.ca
   version: "0.1.1"
+  work_dir: /scratch/your-username/voxelqc
   local_port: 8896
   account: def-your-allocation
 tasks:
@@ -37,7 +38,7 @@ tasks:
       t1: {name: T1, path: "{subject}/anat.nii.gz"}
 ```
 
-Run `voxelqc workspace.yaml` from your computer. The launcher checks for the pinned release in a dedicated environment under your cluster home. On the first launch it asks before installing the package from compatible wheels and verifies the installation. Subsequent launches reuse the environment. Choose a release that supports your workspace settings.
+Run `voxelqc workspace.yaml` from your computer. OpenSSH handles sign-in and MFA. Keep credentials out of the YAML. The launcher checks for the pinned release in a dedicated environment under your cluster home. If it is missing, the launcher shows the version and destination and asks before installing. Declining leaves the cluster unchanged. Subsequent launches reuse the verified environment. Choose a release that supports your workspace settings and viewer features.
 
 The job uses Slurm on a compute node. After discovery finishes, VoxelQC opens the local browser URL through an SSH forward and a mutually authenticated, encrypted session connection. The reviewer uses the same browser features as a local workspace. The scans stay on the cluster.
 
@@ -47,14 +48,20 @@ The job uses Slurm on a compute node. After discovery finishes, VoxelQC opens th
 | `local_port` | Preferred browser port on the reviewer's computer. Omit it or set 0 for an available port. The CLI `--port` can override it. |
 | `account` | Slurm allocation, when your account requires an explicit selection. |
 | `time`, `cpus`, `memory` | Slurm wall time, CPU cores and memory. Defaults are 2 hours, 2 CPU cores and the scheduler’s memory allocation. Omit `memory` on clusters that reject explicit memory requests. |
-| `work_dir` | Optional absolute, private directory writable from both login and compute nodes. Use it when compute nodes have read-only home directories. |
+| `work_dir` | Required absolute path to a private cluster directory. Both the login and compute nodes must be able to write there. |
 | `python_module` | Python environment module on the cluster, default `python/3.12`. Set it to the module your cluster provides, or null to use Python already available there. |
 
 Use an absolute dataset root on the cluster. A supplied `--root` also needs to be an absolute cluster path. Set `remote: false` or `remote.enabled: false` to use the normal local launch.
 
-Reopen the same local YAML path with the same dataset root and work directory to resume reviews. The launcher stores the Python environment in `~/.local/share/voxelqc/remote`. By default it also stores staged configurations, reviews and session logs there and caches images under `~/.cache/voxelqc/remote`. Setting `work_dir` puts staged configurations, reviews, sessions and caches under `<work_dir>/.voxelqc/`. Changing it starts a separate review history. Choose persistent storage when available. If only scratch is writable, export reviews before the cluster purges scratch. The local `--state` and `--cache` options apply to local workspaces.
+Each reviewer uses their own account and `work_dir` with the shared dataset. The launcher stores the Python environment under `~/.local/share/voxelqc/remote`. It stores staged configurations, reviews, session logs and caches under `<work_dir>/.voxelqc/`. It tests writing there on the login node before submission and on the compute node before starting the viewer. If either test fails, choose a path writable from both nodes. Changing `work_dir` starts a separate review history. Choose persistent storage when available. If only scratch is writable, export reviews before the cluster purges scratch. The `--state` and `--cache` options apply to local workspaces.
 
 Slurm queue status appears in the terminal while waiting. The terminal also prints the job ID and log path. Keep the command running during review. Ctrl+C cancels the session's Slurm job, removes its session credentials and closes the SSH connection. If the connection drops before cancellation completes, the terminal reports the job ID so its status can be checked on the cluster.
+
+### Recover a remote review
+
+1. Keep the original tab open if a save is pending. The status and counts reflect confirmed reviews. Use **Retry save** when the connection returns. Retrying the same change is safe even if the first response was lost. If another reviewer changed the record, compare both versions before deciding which to keep.
+2. Check the launcher terminal. Loss of contact alone cannot establish a Slurm timeout. The launcher reports a timeout only when Slurm confirms it for this job.
+3. If the launcher stopped, copy any pending notes before closing the old tab. Run the printed command again from the same local directory, using the same YAML path, dataset root and `remote.work_dir`. Open the new browser link and check the saved decision and notes. A fresh session can restore only changes that reached the server.
 
 ## Dataset paths and case IDs
 
@@ -164,33 +171,110 @@ Live settings override task defaults. Use **Reset settings** to return to the co
 
 ## Metadata and Group QC
 
-Workspace-level `metadata` applies across tasks. Put `metadata` inside a task to add a task-specific table. Set `file`, `subject_column`, and any `session_column` or `run_column` needed to identify the table's rows. CSV separates columns with commas. TSV separates them with tabs. Use the exact header spelling. The IDs join as exact text, including leading zeros and spaces. An unmatched or ambiguous key leaves metadata unattached. The optional `columns` list chooses which metrics initially appear in **QC information**. Other fields remain available for display and sorting.
-
-Under `group_qc`, name each table and set `case_task` to the task a linked point should open. The explorer uses that task's metadata, or the workspace metadata when the task has no table. A Group QC entry can also declare separate `metadata`. Its optional `plots` list selects starting metrics, and `group_by` sets the initial grouping column. Numeric metrics and range bounds use a decimal point, such as `0.25`. In categorical columns, text such as `NA` and `None` is a label that can be filtered like other values. Each plot takes a `column` and optional `name`, `unit`, and `description`. Units appear next to labels, and descriptions appear under **Metric help**.
+To plot an existing CSV or TSV, give it a name under `metadata` at the top level of your workspace. **Group QC** picks it up automatically. For example, add this block beside `tasks` to share one participant table across all case tasks.
 
 ```yaml
-tasks:
-  Review BOLD:
-    images:
-      bold: {name: BOLD, path: "{subject}/bold.nii.gz"}
-    metadata:
-      file: qc/functional.csv
-      subject_column: participant_id
-      columns: [mean_tsnr, motion]
-
-group_qc:
-  Functional:
-    case_task: Review BOLD
-    plots:
-      - column: motion
-        name: Mean motion
-        unit: mm
-        description: Mean displacement across the run
-      - column: mean_tsnr
-        name: Mean temporal SNR
+metadata:
+  Participants:
+    file: participants.csv
+    subject_column: participant_id
 ```
 
-Give Group QC entries names distinct from task names. Case tasks sharing a source table and identifier columns share one automatic entry. Every table row can be explored. Clicking a point opens the corresponding scan when the identifiers uniquely match a row and a case in the target task.
+Put the file under the dataset root. Map identifiers to the exact column headers. Keep IDs as text, including spaces and leading zeros. A visit called `01` does not match `1`. Use a comma between CSV fields and a tab between TSV fields.
+
+| One row describes | Columns to map | Scans that receive its values |
+| --- | --- | --- |
+| A participant | `subject_column` | All their visits and runs |
+| A visit | Also `session_column` | All their runs at that visit |
+| A run within a visit | Also `run_column` | That exact run |
+
+For a dataset with runs and no sessions, map subject and run. Limit a table to specific tasks with `tasks: [Functional]`. Use `metric_details` only when a field needs a display name, unit or description. All the columns are available without these labels. Use **Choose columns** in the viewer and **Visible columns** in Group QC.
+
+### Example with two visits and six scans
+
+Save this as `workspace.yaml` in the dataset folder. Participant `001` has visits `01` and `02`. Each has one T1 acquisition in `anat/01/` and two BOLD runs in `func/01/` and `func/02/`. The T1 path uses `{run}` for its acquisition ID, so another T1 can be added later. The optional `metrics` blocks say which measurements to calculate from the scans.
+
+```yaml
+dataset:
+  root: .
+tasks:
+  Anatomy:
+    images:
+      t1: {name: Anatomical T1, path: "{subject}/{session}/anat/{run}/t1.nii.gz"}
+      mask: {name: Brain mask, path: "{subject}/{session}/anat/{run}/mask.nii.gz"}
+    default_underlay: t1
+    default_overlays: [mask]
+    metrics:
+      Brain mask: {type: mask, image: mask}
+  Functional:
+    images:
+      bold: {name: Processed BOLD, path: "{subject}/{session}/func/{run}/bold.nii.gz"}
+    metrics:
+      Temporal: {type: temporal, image: bold}
+metadata:
+  Participants:
+    file: participants.csv
+    subject_column: participant_id
+  Anatomical QC:
+    file: anatomical.csv
+    subject_column: participant_id
+    session_column: visit
+    tasks: [Anatomy]
+    metric_details:
+      expert_rating: {name: Expert rating, description: Assessment of the T1 at this visit}
+  Functional QC:
+    file: functional.csv
+    subject_column: participant_id
+    session_column: visit
+    run_column: run
+    tasks: [Functional]
+    metric_details:
+      mean_fd: {name: Mean motion, unit: mm, description: Mean framewise displacement}
+```
+
+The three example tables go beside the YAML.
+
+**`participants.csv`**
+
+```csv
+participant_id,site,age
+001,North,31
+```
+
+**`anatomical.csv`**
+
+```csv
+participant_id,visit,expert_rating
+001,01,2
+001,02,3
+```
+
+**`functional.csv`**
+
+```csv
+participant_id,visit,run,mean_fd
+001,01,01,0.1
+001,01,02,0.7
+001,02,01,0.2
+001,02,02,0.8
+```
+
+Run `voxelqc workspace.yaml`. In **Group QC**, use **QC table** to switch between these views. Select **Compute metrics** in Anatomy and Functional QC to fill in the calculated columns.
+
+| QC table | Rows | What to plot |
+| --- | ---: | --- |
+| Participants | 1 | Age once per participant |
+| Anatomical QC | 2 | Expert rating once per visit |
+| Anatomy | 2 | Brain mask volume per T1, alongside the visit rating |
+| Functional QC | 4 | Imported mean motion against calculated mean tSNR for each run |
+
+The identifiers in the paths and tables determine which measurements belong together. Adding a second T1 in `001/02/anat/02/` increases Anatomy to three scans. Both T1s at visit 02 show rating 3. Plot the original **Anatomical QC** table to count that rating once. The same rule applies to Functional ratings keyed by participant and visit when several runs share one rating.
+
+**Functional QC** combines the CSV and measurements because exactly one table for this task uses the same identifiers as its cases. A run found only in the CSV has blank calculations and **Scan missing**. A run found only on disk has blank imported values and **No CSV match**. Duplicate or incomplete keys block links from the affected rows. Disputed values stay blank. Check the match counts and examples under **Data source** or in the builder preview. The original files stay unchanged.
+
+1. Select participant `001` in **Participants**. In **Row details**, choose Functional, visit 02, run 01 to open that specific scan.
+2. To review all six, filter **Build a review queue** by `participant_id` equal to `001`. Click **Apply filter**. Choose **Functional** for four runs or **Select all** for all six scans. Check the preview and choose **Start review queue**.
+3. To review the two higher-motion runs, open **Functional QC**, select `mean_fd` and **Numeric range**, set **Minimum** to `0.5` and apply the filter. Only run 02 of each visit matches. This example threshold is your filter. **Group by** changes how the chart is drawn, while a queue chooses which scans to visit.
 
 ### Measurements generated from MRI images
 
@@ -221,6 +305,34 @@ tasks:
 The optional `mask` image restricts image, correlation and temporal measurements to its active region. Otherwise all voxels are considered, including background. Intensity statistics use the original scaled image units. Spatial comparisons and region masks require identical voxel grids, compatible coded transforms and matching world coordinates. Register and resample the files before doing these calculations when necessary. Display resampling does not change the measurement inputs.
 
 Open the generated table in **Group QC** to start calculation. Unavailable inputs, undefined metrics and their reasons appear in the result table. Measurements are descriptive, and reviewer decisions remain independent of their values. Imported CSV or TSV metadata can be used alongside the generated columns.
+
+Generated tables and their CSV exports include the identifiers used in the task paths. A subject-only task needs just `subject`. If a task uses a mix of paths, a missing session or run stays blank for the individual case.
+
+### Compatibility with earlier workspaces
+
+Existing files can still use a single `metadata` block with `file` and identifier mappings at workspace or task level. A legacy `columns` list selects the initial fields in **QC information**. A legacy `group_qc` entry can name a view, link it to a `case_task`, provide its own `metadata`, choose initial `plots` or set `group_by`. Give these entries names distinct from the tasks. For example, this older definition still works.
+
+```yaml
+tasks:
+  Review BOLD:
+    images:
+      bold: {name: BOLD, path: "{subject}/bold.nii.gz"}
+    metadata:
+      file: qc/functional.csv
+      subject_column: participant_id
+      columns: [mean_tsnr, motion]
+
+group_qc:
+  Functional:
+    case_task: Review BOLD
+    plots:
+      - column: motion
+        name: Mean motion
+        unit: mm
+        description: Mean displacement across the run
+      - column: mean_tsnr
+        name: Mean temporal SNR
+```
 
 ## Pipeline flags and manual ratings
 

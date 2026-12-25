@@ -1,6 +1,8 @@
 """Case, visit and participant identity across imported tables and computed QC."""
 import csv
 import io
+import re
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -32,6 +34,35 @@ def export(client, name):
     response = client.get("/api/metrics/export.csv", query_string={"task": name})
     assert response.status_code == 200
     return list(csv.DictReader(io.StringIO(response.text)))
+
+
+def test_six_scan_configuration_guide_is_runnable(tmp_path):
+    guide = (Path(__file__).resolve().parents[1] / "docs/configuration.md").read_text()
+    example = guide.split("### Example with two visits and six scans", 1)[1].split("\n### ", 1)[0]
+    config = tmp_path / "workspace.yaml"
+    config.write_text(example.split("```yaml\n", 1)[1].split("```", 1)[0])
+    for filename, rows in re.findall(r"`(\w+\.csv)`\*\*\n\n```csv\n(.*?)```", example, re.S):
+        (tmp_path / filename).write_text(rows)
+    volume = np.arange(64).reshape((4, 4, 4))
+    for visit in ("01", "02"):
+        folder = tmp_path / "001" / visit
+        save(folder / "anat/01/t1.nii.gz", volume)
+        save(folder / "anat/01/mask.nii.gz", volume > 5)
+        for run in ("01", "02"):
+            save(folder / f"func/{run}/bold.nii.gz", volume[..., None] + np.arange(4))
+
+    client = open_workspace(tmp_path, config)
+    participants = table(client, "Participants")
+    assert participants["table_choices"] == ["Participants", "Anatomical QC", "Anatomy", "Functional QC"]
+    person, = participants["rows"]
+    assert len(person["cases"]) == 6
+    assert len(table(client, "Anatomical QC")["rows"]) == 2
+    assert len(measure(client, "Anatomy")["rows"]) == 2
+    runs = measure(client, "Functional QC")["rows"]
+    assert len(runs) == 4 and all(row["values"]["Temporal / mean_tsnr"] for row in runs)
+    high_motion = [row["cases"][0] for row in runs if float(row["values"]["mean_fd"]) >= 0.5]
+    assert [(c["subject"], c["session"], c["run"]) for c in high_motion] == [
+        ("001", "01", "02"), ("001", "02", "02")]
 
 
 def test_originals_remain_plottable_with_shared_details_and_exact_links(tmp_path):

@@ -1,6 +1,6 @@
 const {test, expect} = require("@playwright/test");
 const {spawn} = require("node:child_process");
-const {mkdtempSync, rmSync, readFileSync} = require("node:fs");
+const {mkdtempSync, rmSync, readFileSync, writeFileSync} = require("node:fs");
 const {tmpdir} = require("node:os");
 const {join} = require("node:path");
 const {once} = require("node:events");
@@ -271,6 +271,109 @@ test("edit a running YAML workspace, cancel or save, retain reviews and reject s
     expect(new URL(page.url()).searchParams.has("workspace_instance")).toBe(false);
   } finally {
     await stale?.close();
+    await stop();
+    rmSync(root, {recursive:true, force:true});
+  }
+});
+
+test("build named metadata, ratings and MRI measurements, then edit without changing a saved rating", async ({page}) => {
+  test.setTimeout(90000);
+  page.setDefaultTimeout(10000);
+  const root = mkdtempSync(join(tmpdir(), "voxelqc-builder-options-"));
+  const {start, stop} = builderServer();
+  const button = name => page.getByRole("button", {name, exact:true});
+  const field = name => page.getByRole("textbox", {name, exact:true}).or(page.getByRole("combobox", {name, exact:true}));
+  const tables = page.locator("#metadata-tables .builder-block");
+  const errors = [];
+  page.on("pageerror", error => errors.push(error.message));
+  try {
+    const url = await start(["tests/serve_builder.py", root]);
+    writeFileSync(join(root, "dataset", "participants.csv"), "participant_id,site\n001,A\n1,B\n010,C\n010,D\n");
+    writeFileSync(join(root, "dataset", "visits.tsv"), "code\tvisit\tscore\n001\tA\t3\n010\tA\t5\n");
+    await page.goto(url);
+    await button("Use this folder and find files").click();
+    await expect(page.locator("#scan-status")).toContainText("7 supported files");
+    await field("Task name").fill("Anatomy");
+    for (const path of [raw, mask]) {
+      await field("Path suggestions").selectOption(path);
+      await button("Add to task").click();
+    }
+    await field("MRI 2 name").fill("Brain mask");
+    await page.locator("#task-ratings summary").click();
+    await button("Add criterion").click();
+    await field("Criterion name").fill("Head motion");
+    await field("Choice type").selectOption("pair");
+    await field("Label 1").fill("None");
+    await field("Label 2").fill("Visible");
+    await field("Score 1").fill("0");
+    await field("Score 2").fill("2");
+    await page.locator("#task-metrics summary").click();
+    await button("Add measurement").click();
+    await field("Measurement name").fill("Brain volume");
+    await field("Measurement type").selectOption("mask");
+    await field("Mask").selectOption({label:"2 · Brain mask"});
+    await page.locator("#workspace-metadata summary").click();
+    for (const filename of ["participants.csv", "visits.tsv"]) {
+      await field("Discovered CSV or TSV").selectOption(filename);
+      await button("Add table").click();
+      await expect(tables.last().getByLabel("CSV or TSV path")).toHaveValue(filename);
+    }
+    await expect(tables.first().getByLabel("Subject column")).toHaveValue("participant_id");
+    await expect(tables.last().getByLabel("Session column")).toHaveValue("visit");
+    await expect(tables.last().getByLabel("Subject column")).toHaveValue("");
+    await tables.last().getByLabel("Subject column").selectOption("code");
+    await tables.last().getByLabel("Apply table to").selectOption("some");
+    await expect(tables.last().getByLabel("Anatomy")).toBeChecked();
+    await tables.last().getByRole("button", {name:"Add metric details"}).click();
+    await field("Metric column").selectOption("score");
+    await field("Metric label").fill("Visit score");
+    await field("Unit").fill("points");
+    await field("Description").fill("Rating for this visit");
+    await button("Add task").click();
+    await field("Task name").fill("Figures");
+    await field("Path suggestions").selectOption(figure);
+    await button("Add to task").click();
+    await expect(tables.last().getByLabel("Figures")).not.toBeChecked();
+    await expect(page.locator("#metric-definitions .builder-block")).toHaveCount(0);
+    await expect(page.locator("#rating-criteria .builder-block")).toHaveCount(0);
+    await field("Task").selectOption({label:"Anatomy"});
+    await expect(field("Criterion name")).toHaveValue("Head motion");
+    await button("Preview matches").click();
+    const summary = page.locator("#metadata-summary tbody tr");
+    await expect(summary.first().locator("th,td")).toHaveText(["Participants", "4", "1", "1", "2", "0", "2"]);
+    await expect(summary.last().locator("th,td")).toHaveText(["Visits", "2", "2", "0", "0", "0", "1"]);
+    await expect(page.locator("#preview-warnings")).toContainText("Duplicate key");
+    await page.setViewportSize({width:390, height:844});
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+    await page.setViewportSize({width:1280, height:900});
+    await field("Save YAML to").fill(join(root, "workspace.yaml"));
+    await button("Save and open workspace").click();
+    await expect(page.locator("#task")).toHaveValue("Anatomy");
+    await expect(page.getByRole("link", {name:"Group QC", exact:true})).toBeVisible();
+    await page.locator("#rating-settings summary").click();
+    const saved = page.waitForResponse(response => response.request().method() === "PUT" && response.url().includes("/api/review/"));
+    await field("Head motion").selectOption({label:"0 — None"});
+    expect((await saved).ok()).toBe(true);
+    await page.locator("#workspace-source summary").click();
+    await button("Edit workspace").click();
+    await expect(field("Task name")).toHaveValue("Anatomy");
+    await page.locator("#workspace-metadata summary").click();
+    await expect(field("Metric label")).toHaveValue("Visit score");
+    await expect(field("Description")).toHaveValue("Rating for this visit");
+    await expect(tables.last().getByLabel("Anatomy")).toBeChecked();
+    await expect(tables.last().getByLabel("Figures")).not.toBeChecked();
+    await page.locator("#task-metrics summary").click();
+    await expect(field("Mask").locator("option:checked")).toHaveText("2 · Brain mask");
+    await page.locator("#task-ratings summary").click();
+    await expect(page.locator("#rating-criteria")).toContainText("Criterion ID · head_motion");
+    await field("Criterion name").fill("Motion severity");
+    await field("Label 1").fill("Absent");
+    await button("Preview matches").click();
+    await button("Save changes").click();
+    await page.locator("#rating-settings summary").click();
+    await expect(field("Motion severity").locator("option:checked")).toHaveText("0 — None (saved)");
+    expect(errors).toEqual([]);
+  } finally {
     await stop();
     rmSync(root, {recursive:true, force:true});
   }

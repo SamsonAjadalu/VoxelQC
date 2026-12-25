@@ -97,7 +97,8 @@ Open <http://127.0.0.1:8896> for that command. If you choose another port, use t
 
 Run `voxelqc --docs` to find the installed guides. They are also in `docs/` in the source tree.
 
-- `configuration.md` covers workspace YAML, image layers, metadata, ratings, and pipeline flags.
+- `workspace-builder.md` shows how to add tables, ratings and measurements in the browser.
+- `configuration.md` covers workspace YAML, image layers, metadata, Group QC and pipeline flags.
 - `review.md` covers scan controls, saved reviews, and Group QC with screenshots.
 - `development.md` covers the synthetic demo, tests, and wheel builds.
 

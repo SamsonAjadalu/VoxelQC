@@ -36,7 +36,8 @@ def main():
         subprocess.run([cli, "--help"], cwd=root, check=True, stdout=subprocess.DEVNULL)
         doc_root = Path(subprocess.check_output([cli, "--docs"], cwd=root, text=True).strip())
         assert doc_root.is_relative_to(Path(sys.prefix))
-        assert all((doc_root / name).is_file() for name in ("configuration.md", "review.md", "development.md"))
+        assert all((doc_root / name).is_file() for name in
+                   ("configuration.md", "workspace-builder.md", "review.md", "development.md"))
         assert (doc_root / "images" / "overlay-review.png").is_file()
         assert (doc_root / "images" / "bundled-demo.png").is_file()
         config = root / "workspace.yaml"
@@ -89,7 +90,9 @@ def main():
         table = create_app(measurements, None, root / "state", root / "cache").test_client()
         assert b"group.js" in table.get("/").data
         for url in ("/group", "/static/group.js", "/static/group-row-picker.js", "/static/group.css",
-                    "/static/group-queue-controls.js"):
+                    "/static/group-queue-controls.js", "/static/group-cases.js", "/static/group-preferences.js",
+                    "/static/group-queue-preview.js", "/static/group-table.js", "/static/group-csv.js",
+                    "/static/workspace-builder.js", "/static/workspace-builder.css"):
             assert table.get(url).status_code == 200, url
         case_id = table.get("/api/group/table").json["rows"][0]["case_id"]
         assert table.get(f"/api/geometry/{case_id}").json["headers"]["underlay"]["shape"] == [10, 10, 10]

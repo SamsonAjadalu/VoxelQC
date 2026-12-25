@@ -19,6 +19,9 @@ import yaml
 from flask import Flask, abort, jsonify, render_template, request
 from werkzeug.exceptions import HTTPException
 
+from .builder_options import (metadata_draft, metric_definitions, rating_definitions, recorded_criteria,
+                              suggest_identifiers, table_draft, table_headers, task_options_draft,
+                              update_legacy_table, update_metadata)
 from .catalog import Catalog, digest, source_stamp
 from .config import FIGURE_SUFFIXES, IDS, TOKEN, VOLUME_SUFFIXES
 from .group_workspace import GroupExplorer, workspace_key
@@ -231,6 +234,7 @@ def suggested_paths(files):
 
 def discover_files(root, stop, progress):
     files, examined, folders, errors, skipped_links = [], 0, 0, 0, 0
+    tables = []
     pending = [root]
     limited = False
     while pending:
@@ -253,8 +257,11 @@ def discover_files(root, stop, progress):
                                 pending.append(Path(entry.path))
                             elif entry.is_dir():
                                 skipped_links += 1
-                            elif asset_kind(entry.name) and entry.is_file() and os.access(entry.path, os.R_OK):
-                                files.append(Path(entry.path).relative_to(root).as_posix())
+                            else:
+                                kind = asset_kind(entry.name)
+                                if (kind or entry.name.lower().endswith((".csv", ".tsv"))) and entry.is_file() and os.access(entry.path, os.R_OK):
+                                    target = files if kind else tables
+                                    target.append(Path(entry.path).relative_to(root).as_posix())
                         except OSError:
                             errors += 1
                     if examined % 256 == 0:
@@ -277,7 +284,9 @@ def discover_files(root, stop, progress):
         warnings.append(f"{errors} folders or entries could not be read.")
     if skipped_links:
         warnings.append(f"{skipped_links} linked directories were skipped. Browse directly to one to discover its contents.")
-    return suggestions, warnings
+    if len(tables) > MAX_SUGGESTIONS:
+        warnings.append(f"Showing {MAX_SUGGESTIONS} of {len(tables)} CSV or TSV files. Enter another table path manually.")
+    return suggestions, warnings, sorted(tables, key=str.casefold)[:MAX_SUGGESTIONS]
 
 
 def role_id(name, reserved):
@@ -319,8 +328,11 @@ def workspace_draft(catalog, document):
         options = task["options"]
         tasks.append(dict(key=key, name=name, files=files, underlay=roles.get(options.get("default_underlay")),
                           overlays=[roles[role] for role in options.get("default_overlays", [])],
+                          **task_options_draft(task, roles),
                           mode=options.get("default_mode", "mosaic"), display=options.get("default_display", "combined")))
-    return {"root":str(catalog.root), "tasks":tasks}
+        if "metadata" in definition:
+            tasks[-1]["legacy_metadata"] = table_draft(catalog.root, definition["metadata"])
+    return {"root":str(catalog.root), "tasks":tasks, **metadata_draft(catalog.root, document, tasks)}
 
 
 def draft_name(value, old, field):
@@ -402,25 +414,40 @@ def task_document(definition, name, original, previous):
         task["figures"] = figures
     else:
         task.pop("figures", None)
+    if "ratings" in definition:
+        ratings = rating_definitions(definition["ratings"], original.get("ratings", {}),
+                                     previous.get("recorded_criteria", []) if previous else [])
+        if ratings:
+            task["ratings"] = ratings
+        else:
+            task.pop("ratings", None)
+    if "metrics" in definition:
+        metrics = metric_definitions(definition["metrics"], roles)
+        if metrics:
+            task["metrics"] = metrics
+        else:
+            task.pop("metrics", None)
     return task
 
 
 def workspace_document(data, edit=None):
     data = mapping(data, "Workspace")
     root = directory(data.get("root"))
+    root_changed = edit is not None and root != edit.catalog.root
     document = deepcopy(edit.document) if edit else {}
     original_tasks = document.get("tasks", {})
     prior = {task["key"]:task for task in edit.draft["tasks"]} if edit else {}
-    tasks, renamed, used, bindings = {}, {}, set(), {}
+    tasks, renamed, task_names, bindings = {}, {}, {}, {}
     for definition in sequence(data.get("tasks"), "Tasks"):
         definition = mapping(definition, "Task")
         key = definition.get("key")
         previous = prior.get(key) if isinstance(key, str) else None
-        if previous:
-            if key in used:
-                raise ValueError("Duplicate existing task selection")
-            used.add(key)
         name = draft_name(definition.get("name"), previous["name"] if previous else None, "Task name")
+        if key is not None:
+            key = text(key, "Task selection")
+            if key in task_names:
+                raise ValueError("Duplicate task selection")
+            task_names[key] = name
         if name in tasks:
             raise ValueError(f"Duplicate task name: {name}")
         if edit:
@@ -430,6 +457,7 @@ def workspace_document(data, edit=None):
             bindings[name] = identity
         original = original_tasks[previous["name"]] if previous else {}
         tasks[name] = task_document(definition, name, original, previous)
+        update_legacy_table(tasks[name], definition, root, root_changed=root_changed)
         if previous:
             renamed[previous["name"]] = name
     if edit:
@@ -454,7 +482,13 @@ def workspace_document(data, edit=None):
         ordered.update((name, task) for name, task in tasks.items() if name not in ordered)
         tasks = ordered
     document["tasks"] = tasks
-    if not edit or (root != edit.catalog.root and
+    if edit and "legacy_metadata" in edit.draft:
+        if data.get("metadata"):
+            raise ValueError("Convert the legacy shared metadata to named tables in YAML before adding more tables.")
+        update_legacy_table(document, data, root, root_changed=root_changed)
+    else:
+        update_metadata(document, data.get("metadata", edit.draft.get("metadata", []) if edit else []), task_names)
+    if not edit or (root_changed and
                     (edit.catalog.config.parent / document.get("dataset", {}).get("root", ".")).resolve() != root):
         document.setdefault("dataset", {})["root"] = str(root)
     return document, bindings
@@ -634,6 +668,9 @@ class WorkspaceEdit:
             draft["selected_task"] = catalog.cases[case][0]["name"]
         with closing(sqlite3.connect(state / "reviews.sqlite")) as con:
             names = workspace_task_names(con, config)
+            recorded = recorded_criteria(con, config)
+        for task in draft["tasks"]:
+            task["recorded_criteria"] = sorted(recorded[names[task["name"]][0]])
         draft["reserved_names"] = [name for name, (_, reviewed) in names.items() if reviewed]
         if return_path:
             try:
@@ -703,8 +740,8 @@ class WorkspaceBuilder:
                 scan.update(examined=examined, folders=folders, files=files)
 
         try:
-            suggestions, warnings = discover_files(root, stop, progress)
-            result = {"state":"done", "suggestions":suggestions, "warnings":warnings}
+            suggestions, warnings, tables = discover_files(root, stop, progress)
+            result = {"state":"done", "suggestions":suggestions, "warnings":warnings, "tables":tables}
         except InterruptedError:
             result = {"state":"cancelled"}
         except Exception as exc:
@@ -838,6 +875,16 @@ class WorkspaceBuilder:
                 Thread(target=self.scan_worker, args=(root, self.stop, self.scan), daemon=True, name="voxelqc-discovery").start()
                 return jsonify(self.scan)
 
+        @app.post("/api/builder/metadata")
+        def metadata_headers():
+            data = mapping(request.get_json(), "Metadata")
+            root = directory(data.get("root"))
+            filename = text(data.get("file"), "Metadata path")
+            if not filename.lower().endswith((".csv", ".tsv")):
+                raise ValueError("Choose a CSV or TSV file from the dataset folder")
+            headers = table_headers(root, filename)
+            return jsonify(headers=headers, suggested=suggest_identifiers(headers))
+
         @app.get("/api/builder/discovery")
         def scan_status():
             with self.lock:
@@ -859,6 +906,7 @@ class WorkspaceBuilder:
             with self.lock:
                 self.require_session()
                 edit = self.edit
+                self.preview = None
             root = directory(data.get("root"))
             document, names = workspace_document(data, edit)
             catalog = preview_catalog(document, root)
@@ -871,7 +919,8 @@ class WorkspaceBuilder:
                 self.require_session()
                 self.preview = (token, document, catalog, preview_signature(catalog), names)
                 blocked = self.blocked_tasks(document, catalog)
-            return jsonify(token=token, tasks=summaries, warnings=[*catalog.warnings, *preview_scope_warnings(catalog)], yaml=yaml_text(document),
+            return jsonify(token=token, tasks=summaries, metadata=catalog.metadata_matches,
+                           warnings=[*catalog.warnings, *preview_scope_warnings(catalog)], yaml=yaml_text(document),
                            can_save=not blocked, save_path=str(edit.catalog.config if edit else root / "workspace.yaml"))
 
         @app.get("/api/builder/preview")
@@ -903,7 +952,8 @@ class WorkspaceBuilder:
                 _, document, prior, signature, names = self.preview
                 if self.blocked_tasks(document, prior):
                     abort(422, "Every task needs at least one matched case or fixed image. Correct the paths and preview again.")
-                if preview_signature(preview_catalog(document, prior.root)) != signature:
+                if (any(source_stamp(path) != stamp for path, stamp in prior.source_stamps.items() if path != prior.config)
+                        or preview_signature(preview_catalog(document, prior.root)) != signature):
                     abort(409, "The matched files or metadata changed. Preview the workspace again before saving.")
                 if self.edit is not None:
                     destination, url = self.save_edit(document, prior.root, signature, names)
