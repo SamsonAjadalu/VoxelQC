@@ -1,0 +1,199 @@
+"""Case, visit and participant identity across imported tables and computed QC."""
+import csv
+import io
+
+import numpy as np
+import pytest
+import yaml
+
+from serve_named_metadata import create_workspace
+from test_metric_jobs import save, wait_for_table
+from voxelqc.catalog import Catalog
+from voxelqc.server import create_app
+
+
+def open_workspace(root, config, cache="cache"):
+    return create_app(config, None, root / "state", root / cache).test_client()
+
+
+def table(client, name):
+    response = client.get("/api/group/table", query_string={"task": name})
+    assert response.status_code == 200, response.text
+    return response.json
+
+
+def measure(client, name):
+    response = client.post("/api/metrics/job", json={"task": name, "action": "start"})
+    assert response.status_code == 200, response.text
+    return wait_for_table(client, "/api/group/table?task=" + name).json
+
+
+def export(client, name):
+    response = client.get("/api/metrics/export.csv", query_string={"task": name})
+    assert response.status_code == 200
+    return list(csv.DictReader(io.StringIO(response.text)))
+
+
+def test_originals_remain_plottable_with_shared_details_and_exact_links(tmp_path):
+    path = create_workspace(tmp_path)
+    client = open_workspace(tmp_path, path)
+    workspace = client.get("/api/workspace").json
+    assert sum("Duplicate key" in warning for warning in workspace["warnings"]) == 2
+    assert workspace["generated_metric_tables"] == {"Anatomy": "Anatomy", "Functional": "Functional QC"}
+    assert workspace["group_table_for_task"] == workspace["generated_metric_tables"]
+    people = table(client, "Participants")
+    assert people["table_choices"] == ["Participants", "Anatomical QC", "Anatomy", "Functional QC"]
+    assert people["row_unit"] == "participant"
+    subject, second, conflict, unused = people["rows"]
+    assert subject["values"]["participant_id"] == "001"
+    assert subject["case_id"] is None and len(subject["cases"]) == 6
+    assert [c["task"] for c in subject["cases"]] == ["Anatomy"] * 2 + ["Functional"] * 4
+    assert len({c["id"] for c in subject["cases"]}) == 6
+    assert conflict["values"]["age"] == "" and conflict["values"]["site"] == ""
+    assert conflict["match_status"] == "Duplicate key" and conflict["cases"] == []
+    assert unused["values"]["participant_id"] == "1" and unused["cases"] == []
+    assert people["match_summary"]["duplicates"] == 2 and people["match_summary"]["unused"] == 1
+    visits = table(client, "Anatomical QC")
+    assert visits["row_unit"] == "visit" and len(visits["rows"]) == 3
+    assert visits["rows"][0]["case_id"] == subject["cases"][0]["id"]
+    repeat = visits["rows"][2]
+    assert repeat["values"]["expert_rating"] == "4"
+    assert [c["run"] for c in repeat["cases"]] == ["01", "02"]
+    assert all(c["task"] == "Anatomy" for c in repeat["cases"])
+    scans = measure(client, "Anatomy")
+    assert scans["participant_count"] == 2 and len(scans["rows"]) == 4
+    assert [r["values"]["expert_rating"] for r in scans["rows"]] == ["2", "3", "4", "4"]
+    assert scans["defaults"]["metric_labels"]["expert_rating"] == "Expert rating (visit)"
+    assert scans["defaults"]["metric_help"]["expert_rating"]["source"] == "Anatomical QC"
+    assert all(r["values"]["Brain mask / volume"] for r in scans["rows"])
+    assert table(client, "Anatomical QC") == visits
+    assert table(client, "Participants") == people
+    # Changing the number of acquisitions cannot change the dropdown or multiply visit statistics.
+    save(tmp_path / "001/02/anat/02/t1.nii.gz", np.ones((4, 4, 4)))
+    reopened = open_workspace(tmp_path, path)
+    new_people = table(reopened, "Participants")
+    assert new_people["table_choices"] == people["table_choices"]
+    assert len(new_people["rows"][0]["cases"]) == 7
+    assert new_people["table_revision"] != people["table_revision"]
+    assert new_people["rows"][0]["row_key"] == subject["row_key"]
+    assert len(table(reopened, "Anatomical QC")["rows"]) == 3
+    assert len(measure(reopened, "Anatomy")["rows"]) == 5
+
+
+def test_combined_runs_keep_both_sides_and_block_ambiguous_keys(tmp_path):
+    path = create_workspace(tmp_path)
+    original = (tmp_path / "functional.tsv").read_bytes()
+    client = open_workspace(tmp_path, path)
+    name = "Functional QC"
+    before = table(client, name)
+    assert before["generated"]["state"] == "idle"
+    query = {"task": name, "table_key": before["table_key"], "table_revision": before["table_revision"]}
+    assert client.get("/api/group/queue", query_string=query).status_code == 200
+    measured = measure(client, name)
+    assert measured["row_unit"] == "run" and measured["participant_count"] == 3
+    assert measured["table_key"] == before["table_key"]
+    assert measured["table_revision"] != before["table_revision"]
+    assert client.get("/api/group/queue", query_string=query).status_code == 409
+    assert [r["row_key"] for r in measured["rows"]] == [r["row_key"] for r in before["rows"]]
+    assert measured["defaults"]["metric_labels"]["mean_fd"] == "Mean motion"
+    assert measured["defaults"]["metric_help"]["mean_fd"]["unit"] == "mm"
+    assert measured["defaults"]["metric_help"]["Temporal / mean_tsnr"]["source"] == "Generated"
+    assert len(measured["rows"]) == 7
+    first, *_, missing, conflict, extra = measured["rows"]
+    assert first["values"]["site"] == "North"
+    assert first["values"]["mean_fd"] == "0.1" and first["values"]["Temporal / mean_tsnr"]
+    assert missing["match_status"] == "Scan missing" and missing["case_id"] is None
+    assert missing["values"]["mean_fd"] == "0.3" and not missing["values"]["Temporal / mean_tsnr"]
+    assert extra["match_status"] == "No CSV match" and extra["case_id"]
+    assert extra["values"]["Temporal / mean_tsnr"] and not extra["values"]["mean_fd"]
+    assert conflict["match_status"] == "Duplicate key" and not conflict["values"]["mean_fd"]
+    assert conflict["values"]["Temporal / mean_tsnr"]
+    assert conflict["cases"] == [] and not conflict["case_id"]
+    assert [f["name"] for f in measured["fields"]][:4] == ["participant_id", "visit", "run", "mean_fd"]
+    exported = export(client, name)
+    assert len(exported) == len(measured["rows"])
+    tasks = client.get("/api/workspace").json["tasks"]
+    scans = next(t for t in tasks if t["name"] == "Functional")["cases"]
+    assert {r["case_id"] for r in exported if r["case_id"]} == {c["id"] for c in scans}
+    for row, csv_row in zip(measured["rows"], exported, strict=True):
+        assert csv_row["match_status"] == row["match_status"]
+        if row is conflict:
+            assert csv_row["source_revision"]
+            assert csv_row["case_id"] == next(c["id"] for c in scans if c["key"] == ["020", "01", "01"])
+        else:
+            assert csv_row["case_id"] == (row["case_id"] or "")
+        assert row["values"].items() <= csv_row.items()
+    assert original == (tmp_path / "functional.tsv").read_bytes()
+    assert table(open_workspace(tmp_path, path), name)["table_revision"] == measured["table_revision"]
+    (tmp_path / "participants.csv").write_text("participant_id,age\n001,99\n")
+    assert client.get("/api/group/table", query_string={"task": name}).status_code == 409
+    assert client.get("/api/metrics/export.csv", query_string={"task": name}).status_code == 409
+    restarted = open_workspace(tmp_path, path)
+    assert table(restarted, name)["generated"]["state"] == "stale"
+    assert measure(restarted, name)["rows"][0]["values"]["age"] == "99"
+
+
+@pytest.mark.parametrize(("paths", "files", "expected"), [
+    (["{subject}.nii"], ["001.nii"], ["subject"]),
+    (["{subject}/{run}.nii"], ["001/02.nii"], ["subject", "run"]),
+    (["{subject}/{session}.nii"], ["001/01.nii"], ["subject", "session"]),
+    (["{subject}.nii", "{subject}/{session}/{run}.nii"], ["001.nii", "002/A/B.nii"],
+     ["subject", "session", "run"]),
+    (["reference.nii"], ["reference.nii"], []),
+])
+def test_generated_identity_schema_follows_config_and_csv(tmp_path, paths, files, expected):
+    config = tmp_path / "workspace.yaml"
+    config.write_text(yaml.safe_dump({"tasks": {"Test": {
+        "images": {"scan": {"name": "Scan", "path": paths}},
+        "metrics": {"Image": {"type": "image", "image": "scan"}},
+    }}}))
+    for scan in files:
+        save(tmp_path / scan, np.ones((4, 4, 4)))
+    client = open_workspace(tmp_path, config)
+    name = client.get("/api/workspace").json["generated_metric_tables"]["Test"]
+    result = measure(client, name)
+    assert [f["name"] for f in result["fields"] if f["kind"] == "identifier"] == expected
+    rows = export(client, name)
+    assert [f for f in rows[0] if f in ("subject", "session", "run")] == expected
+    assert len(rows) == len(files)
+    assert rows[0]["case_id"] == result["rows"][0]["case_id"]
+    if len(files) > 1:
+        assert rows[0]["session"] == rows[0]["run"] == ""
+        assert rows[1]["session"] == "A" and rows[1]["run"] == "B"
+
+
+@pytest.mark.parametrize(("change", "error"), [
+    ({"tasks": ["Typo"]}, "case-review tasks"),
+    ({"tasks": []}, "nonempty list"),
+    ({"run_column": "participant_id"}, "distinct identifier"),
+    ({"run_column": "typo"}, "missing from the table"),
+    ({"file": "../outside.csv"}, "dataset-relative"),
+    ({"columns": ["site"]}, "unexpected keys"),
+    ({"metric_details": {"unknown": {"unit": "mm"}}}, "missing from the table"),
+    ({"metric_details": {"site": {"title": "Hospital"}}}, "unexpected keys"),
+])
+def test_named_tables_reject_invalid_definitions(tmp_path, change, error):
+    config = create_workspace(tmp_path)
+    doc = yaml.safe_load(config.read_text())
+    doc["metadata"]["Participants"].update(change)
+    config.write_text(yaml.safe_dump(doc))
+    with pytest.raises(ValueError, match=error):
+        Catalog(config)
+
+
+def test_shared_visit_attributes_do_not_override_same_named_run_metrics(tmp_path):
+    config = create_workspace(tmp_path)
+    (tmp_path / "participants.csv").write_text("participant_id,mean_fd,site\n001,10,East\n")
+    with (tmp_path / "functional.tsv").open("a") as file:
+        file.write("001\t\t01\t99\n")
+    client = open_workspace(tmp_path, config)
+    workspace = client.get("/api/workspace").json
+    task = next(t for t in workspace["tasks"] if t["name"] == "Functional")
+    assert task["cases"][0]["meta"]["mean_fd"] == "10"
+    assert task["cases"][0]["meta"]["Functional QC / mean_fd"] == "0.1"
+    combined = measure(client, "Functional QC")
+    assert combined["rows"][0]["values"]["mean_fd"] == "0.1"
+    assert combined["rows"][0]["values"]["Metadata / mean_fd"] == "10"
+    assert combined["match_summary"]["incomplete"] == 1
+    incomplete = next(r for r in combined["rows"] if r["match_status"] == "Incomplete key")
+    assert not incomplete["cases"] and not incomplete["values"]["mean_fd"]

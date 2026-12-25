@@ -17,6 +17,7 @@ from .catalog import digest, unique_columns
 from .config import IDS
 from .group_table import spreadsheet_row
 from .imaging import Cache, version
+from .metadata import case_dimensions
 from .metrics import METRIC_FIELDS, METRIC_VERSION, calculate_metrics, metric_column, required_images
 
 
@@ -81,13 +82,15 @@ class MetricPlan:
         self.roles = sorted({role for spec in self.specs for role in required_images(spec)})
         self.indices = {item["id"]:index for index, item in enumerate(task["cases"])}
         self.path = directory / (digest((str(catalog.config), str(catalog.root), task["name"])) + ".json")
-        metadata = list(dict.fromkeys(key for item in task["cases"] for key in item["meta"]))
+        self.dimensions = case_dimensions(task)
+        metadata = list(dict.fromkeys([*task.get("metadata_details", {}),
+                                      *(key for item in task["cases"] for key in item["meta"])]))
         reserved = set(IDS) | {"case_id", "metric_definition_version", "source_revision"}
         self.metadata_columns = unique_columns(metadata, reserved, "Metadata")
         raw = [metric_column(spec, field) for spec in self.specs
                for field in (*METRIC_FIELDS[spec["type"]], "status")]
         self.columns = unique_columns(raw, reserved | set(metadata), "Generated")
-        self.fields = [*IDS, *self.metadata_columns.values(), *self.columns.values()]
+        self.fields = [*self.dimensions, *self.metadata_columns.values(), *self.columns.values()]
         self.help = {}
         self.preferred = []
         self.numeric = []
@@ -126,7 +129,7 @@ class MetricPlan:
         return (isinstance(row, dict) and row.get("case_id") == item["id"] and
                 isinstance(row.get("values"), dict) and set(row["values"]) == set(self.fields) and
                 all(isinstance(value, str) for value in row["values"].values()) and
-                [row["values"][column] for column in IDS] == list(item["key"]) and
+                all(row["values"][col] == item["key"][IDS.index(col)] for col in self.dimensions) and
                 all(row["values"][alias] == item["meta"].get(column, "")
                     for column, alias in self.metadata_columns.items()) and
                 isinstance(row.get("source_revision"), str))
@@ -145,15 +148,26 @@ class MetricJobs:
         self.jobs = {}
         self.active = None
         self.invalidated = {}
-        reserved = set(catalog.tasks)
+        tables = getattr(catalog, "named_tables", {})
+        reserved = set(tables) | set(catalog.tasks)
         for task in catalog.tasks.values():
             if not task.get("metrics"):
                 continue
-            name = base = task["name"] + " · Generated QC metrics"
-            suffix = 2
-            while name in reserved:
-                name = f"{base} ({suffix})"
-                suffix += 1
+            # Fuse only when the declarations identify the same observations.
+            # Never infer granularity from today's files or arbitrarily pick
+            # one of several equally applicable tables.
+            peers = [title for title, table in tables.items()
+                     if table.tasks == [task["name"]] and table.dimensions == case_dimensions(task)]
+            if len(peers) == 1:
+                name = peers[0]
+            elif tables and task["name"] not in tables and task["name"] + ".metadata" not in catalog.table_specs:
+                name = task["name"]
+            else:
+                name = base = task["name"] + " · Generated QC metrics"
+                suffix = 2
+                while name in reserved:
+                    name = f"{base} ({suffix})"
+                    suffix += 1
             reserved.add(name)
             self.plans[name] = MetricPlan(catalog, task, directory / "tables")
             self.by_task[task["name"]] = name
@@ -164,6 +178,10 @@ class MetricJobs:
             for key in ("metadata", task["name"] + ".metadata"):
                 if spec := catalog.table_specs.get(key):
                     path = catalog.root / spec["file"]
+                    self.sources[name][path] = stamp(path)
+            for table in tables.values():
+                if task["name"] in table.tasks:
+                    path = catalog.root / table.spec["file"]
                     self.sources[name][path] = stamp(path)
         self.cache = Cache(directory / "values") if self.plans else None
 
@@ -300,7 +318,7 @@ class MetricJobs:
                 check()
                 paths = plan.paths(self.catalog, item)
                 values = dict.fromkeys(plan.fields, "")
-                values.update(zip(IDS, item["key"]))
+                values.update((col, item["key"][IDS.index(col)]) for col in plan.dimensions)
                 values.update((alias, item["meta"].get(column, "")) for column, alias in plan.metadata_columns.items())
                 for spec in plan.specs:
                     check()

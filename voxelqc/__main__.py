@@ -46,10 +46,13 @@ def main():
             parser.exit(2, f"VoxelQC: {exc}\n")
         if remote is not None:
             if args.state is not None or args.cache is not None:
-                parser.error("remote workspaces use private review state and cache directories under the cluster account")
+                parser.error("remote workspaces use remote.work_dir for review state and cache")
             from .remote import RemoteError, launch_remote
             try:
-                launch_remote(remote, document, args.config, root=args.root, port=args.port)
+                command = sys.argv
+                if Path(sys.argv[0]).name == "__main__.py":
+                    command = [sys.executable, "-m", "voxelqc", *sys.argv[1:]]
+                launch_remote(remote, document, args.config, root=args.root, port=args.port, command=command)
             except (OSError, ValueError, RemoteError, subprocess.SubprocessError) as exc:
                 parser.exit(2, f"VoxelQC: {exc}\n")
             return

@@ -6,7 +6,7 @@ from pathlib import Path
 
 from . import mosaic
 
-from .workspace_yaml import yaml_sections
+from .workspace_yaml import named_metadata, yaml_sections
 
 IDS = ("subject", "session", "run")
 FIGURE_SUFFIXES = (".png", ".jpg", ".jpeg", ".svg")
@@ -99,6 +99,9 @@ def read_workspace_options(path):
         relative(dataset["inventory"])
     tasks, metadata = {}, {}
     for name, values in raw.items():
+        if name == "metadata" and named_metadata(values):
+            metadata[name] = values
+            continue
         if name == "metadata" or name.endswith(".metadata"):
             if set(values) - META or "file" not in values or "subject_column" not in values:
                 raise ValueError(f"[{name}] requires file and subject_column")
@@ -212,6 +215,16 @@ def read_workspace_options(path):
                 task["metrics"] = metrics
     if not tasks:
         raise ValueError("No tasks defined")
+    shared = metadata.get("metadata")
+    if named_metadata(shared):
+        for title, spec in shared.items():
+            relative(spec["file"])
+            if title in group_names or title + ".metadata" in metadata:
+                raise ValueError(f"metadata.{title} conflicts with an existing Group QC table")
+            for target in spec.get("tasks", ()):
+                if target not in tasks or tasks[target]["scope"] != "case":
+                    raise ValueError(f"metadata.{title}.tasks must name case-review tasks: {target!r}")
+        shared = None
     for name in metadata:
         if name != "metadata" and name[:-9] not in tasks:
             raise ValueError(f"Unknown task for [{name}]")
@@ -229,7 +242,7 @@ def read_workspace_options(path):
         if not target or target["scope"] != "case":
             raise ValueError(f"group_qc.{name}.case_task must name a case task: {target_name!r}")
         if source not in metadata:
-            inherited = metadata.get(target_name + ".metadata", metadata.get("metadata"))
+            inherited = metadata.get(target_name + ".metadata", shared)
             if inherited is None:
                 raise ValueError(f"group_qc.{name} needs metadata on {target_name!r}, in the workspace, or on this entry")
             metadata[source] = inherited

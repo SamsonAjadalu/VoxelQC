@@ -19,6 +19,7 @@
     <main>
       <div class="table-heading"><h1 id="table-name">Group QC</h1><span id="table-size" class="muted"></span></div>
       <label id="table-choice" hidden>QC table <select id="table-select"></select></label>
+      <p id="match-summary" class="muted" hidden></p>
       <details id="table-source" hidden>
         <summary>Data source</summary>
         <dl class="metadata">
@@ -59,7 +60,20 @@
             </div>
           </form>
           <p id="queue-summary" class="muted" role="status">Choose a column to select runs for review.</p>
+          <fieldset id="queue-tasks" hidden>
+            <legend>Choose tasks to review</legend>
+            <div class="queue-actions">
+              <button id="queue-all" type="button">Select all</button>
+              <div id="queue-choices"></div>
+            </div>
+          </fieldset>
+          <p id="queue-preview" role="status" hidden></p>
+          <details id="queue-scans" hidden>
+            <summary>Scans and decisions</summary>
+            <ol id="queue-list"></ol>
+          </details>
           <div class="queue-actions">
+            <button id="queue-resume" type="button" hidden>Resume review queue</button>
             <button id="queue-open" type="button" disabled>Start review queue</button>
             <button id="queue-export" type="button" disabled>Export queue CSV</button>
             <span id="queue-message" class="muted" role="status"></span>
@@ -80,8 +94,13 @@
           </div>
           <div class="chart-heading">
             <h2 id="chart-title"></h2>
-            <button type="button" id="print-report" disabled>Print report</button>
+            <div class="queue-actions">
+              <button type="button" id="queue-selection" hidden>Preview queue</button>
+              <button type="button" id="queue-pick" aria-pressed="false">Select rows</button>
+              <button type="button" id="print-report" disabled>Print report</button>
+            </div>
           </div>
+          <p id="pick-help" class="muted" hidden>Select points or heatmap rows to add or remove them from the queue. Turn off Select rows to open cases.</p>
           <p id="chart-status" role="status"></p>
           <details id="metric-help" hidden><summary>Metric help</summary><dl id="metric-definitions"></dl></details>
           <div id="heat-legend" role="img" aria-label="Relative to the column average. Blue is below average, the dark center is average, and warm shades are above average." hidden>
@@ -128,8 +147,33 @@
           <a id="open-case" class="action-link" hidden>Open case</a>
           <figure id="preview" hidden><img id="preview-image" alt="Selected row preview"><figcaption id="preview-error" hidden>Preview unavailable</figcaption></figure>
           <p id="link-status" class="muted"></p>
+          <div id="case-links"></div>
           <details id="row-details"><summary>Row metadata</summary><dl id="metadata-values"></dl></details>
         </aside>
+        <details id="table-panel" class="chart-panel">
+          <summary>Data table</summary>
+          <div class="table-tools">
+            <details id="column-control">
+              <summary>Visible columns</summary>
+              <div class="queue-actions">
+                <button id="columns-all" type="button">Show all</button>
+                <button id="columns-none" type="button">Hide all</button>
+                <small>Hidden columns stay available for charts, filters and exports.</small>
+              </div>
+              <div id="column-list"></div>
+            </details>
+            <button id="table-export" type="button">Export table CSV</button>
+          </div>
+          <div id="table-export-status" role="status"></div>
+          <div id="data-scroll" tabindex="0" role="region" aria-label="Table rows">
+            <table id="data-table" aria-label="QC measurements"></table>
+          </div>
+          <div id="data-pages" class="queue-actions" hidden>
+            <button type="button" id="data-previous">Previous rows</button>
+            <span id="data-range"></span>
+            <button type="button" id="data-next">Next rows</button>
+          </div>
+        </details>
       </div>
     </main>
   </div>

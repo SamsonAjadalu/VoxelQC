@@ -55,6 +55,39 @@ def table(value, field):
     }
 
 
+def named_metadata(value):
+    """The original single table uses a scalar file, never a nested mapping."""
+    return isinstance(value, dict) and bool(value) and all(isinstance(v, dict) for v in value.values())
+
+
+def metadata_tables(value):
+    result = {}
+    for name, definition in value.items():
+        field = "metadata." + name
+        allowed = {"file", "subject_column", "session_column", "run_column", "tasks", "metric_details"}
+        spec = mapping(definition, field, allowed)
+        parsed = {k: text(v, field + "." + k) for k, v in spec.items() if k not in {"tasks", "metric_details"}}
+        if not text(parsed.get("file"), field + ".file").lower().endswith((".csv", ".tsv")):
+            raise ValueError(f"{field}.file requires a CSV or TSV path")
+        text(parsed.get("subject_column"), field + ".subject_column")
+        columns = [v for k, v in parsed.items() if k.endswith("_column")]
+        if len(set(columns)) != len(columns):
+            raise ValueError(f"{field} requires distinct identifier columns")
+        if "tasks" in spec:
+            names = [text(t, field + ".tasks") for t in sequence(spec["tasks"], field + ".tasks")]
+            if len(set(names)) != len(names):
+                raise ValueError(f"{field}.tasks requires distinct task names")
+            parsed["tasks"] = names
+        details = {}
+        for column, values in mapping(spec.get("metric_details", {}), field + ".metric_details").items():
+            label = field + ".metric_details." + column
+            details[column] = {k: text(v, label + "." + k)
+                               for k, v in mapping(values, label, {"name", "unit", "description"}).items()}
+        parsed["metric_details"] = details
+        result[name] = parsed
+    return result
+
+
 def named_images(value, field):
     result = {}
     for image_id, spec in mapping(value, field).items():
@@ -213,7 +246,8 @@ def workspace_sections(document, render_keys):
     dataset = {key: text(value, "dataset." + key) for key, value in dataset.items()}
     sections = {}
     if "metadata" in workspace:
-        sections["metadata"] = table(workspace["metadata"], "metadata")
+        value = workspace["metadata"]
+        sections["metadata"] = metadata_tables(value) if named_metadata(value) else table(value, "metadata")
     for name, definition in mapping(workspace.get("tasks"), "tasks").items():
         if name == "metadata" or name.endswith(".metadata"):
             raise ValueError(f"Reserved task name: {name!r}")

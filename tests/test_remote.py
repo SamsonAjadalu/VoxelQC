@@ -5,6 +5,7 @@ import signal
 import socket
 import ssl
 import subprocess
+import sys
 from pathlib import Path, PurePosixPath
 from threading import Thread
 from urllib.request import ProxyHandler, Request, build_opener
@@ -25,7 +26,8 @@ from voxelqc.server import create_app
 def workspace():
     return {
         "dataset":{"root":"/project/approved data"},
-        "remote":{"host":"reviewer@narval.alliancecan.ca", "version":"0.1.1", "account":"def-lab"},
+        "remote":{"host":"reviewer@narval.alliancecan.ca", "version":"0.1.1", "account":"def-lab",
+                  "work_dir":"/scratch/reviewer/voxelqc"},
         "tasks":{"Review":{"images":{"t1":{"name":"T1", "path":"{subject}/anat.nii.gz"}}}}
     }
 
@@ -34,6 +36,7 @@ def workspace():
     {"host":"-oProxyCommand=bad"}, {"host":"user@host; bad"}, {"version":">=0.1.1"},
     {"local_port":True}, {"local_port":65536}, {"cpus":0}, {"memory":"4G; bad"},
     {"work_dir":"relative"}, {"work_dir":"/data/../wrong"}, {"work_dir":"/scratch/%j"},
+    {"work_dir":"//shared"}, {"work_dir":"/."}, {"work_dir":"/scratch/bad\npath"}, {"work_dir":42},
     {"time":"0:00:00"}, {"enabled":"yes"}, {"password":"secret"},
 ])
 def test_remote_configuration_rejects_invalid_settings(overrides):
@@ -41,11 +44,27 @@ def test_remote_configuration_rejects_invalid_settings(overrides):
         remote_settings({**workspace()["remote"], **overrides})
 
 
+@pytest.mark.parametrize("overrides", [{}, {"work_dir":None}, {"work_dir":""}, {"work_dir":"   "}])
+def test_work_dir_required_before_connecting(tmp_path, monkeypatch, capsys, overrides):
+    document = workspace()
+    document["remote"].pop("work_dir")
+    document["remote"].update(overrides)
+    source = tmp_path / "workspace.yaml"
+    source.write_text(yaml.safe_dump(document))
+    monkeypatch.setattr(remote, "launch_remote", lambda *a, **kw: pytest.fail("Started a remote launch"))
+    monkeypatch.setattr("sys.argv", ["voxelqc", str(source)])
+    with pytest.raises(SystemExit) as stopped:
+        cli.main()
+    assert stopped.value.code == 2
+    error = capsys.readouterr().err
+    assert "remote.work_dir" in error and "work_dir: /scratch/your-username/voxelqc" in error
+
+
 def test_remote_configuration_disabled_and_backend_paths(tmp_path):
     document = workspace()
     settings = remote_settings(document["remote"])
-    assert settings == RemoteSettings("reviewer@narval.alliancecan.ca", "0.1.1", account="def-lab")
-    assert remote_settings(False) is None and remote_settings({"enabled":False}) is None
+    assert settings == RemoteSettings("reviewer@narval.alliancecan.ca", "0.1.1", "/scratch/reviewer/voxelqc", account="def-lab")
+    assert remote_settings(None) is None and remote_settings(False) is None and remote_settings({"enabled":False}) is None
     backend = remote_document(document)
     assert "remote" not in backend and document["remote"]["version"] == "0.1.1"
     assert remote_document(document, "/scratch/another dataset")["dataset"]["root"] == "/scratch/another dataset"
@@ -71,7 +90,7 @@ def test_cli_remote_dispatches_before_touching_local_state(tmp_path, monkeypatch
     (args, kwargs), = calls
     assert args[0].host == "reviewer@narval.alliancecan.ca"
     assert args[1] == workspace() and args[2] == path
-    assert kwargs == {"root":None, "port":8899}
+    assert kwargs == {"root":None, "port":8899, "command":["voxelqc", str(path), "--port", "8899"]}
 
 
 class FakeCluster:
@@ -83,6 +102,7 @@ class FakeCluster:
         self.installed = False
         self.fail_submit = False
         self.fail_job = False
+        self.fail_login_probe = False
         self.queued = False
         self.job = "12345"
         self.queue_reads = 0
@@ -104,6 +124,9 @@ class FakeConnection:
     def close(self):
         self.closed = True
 
+    def alive(self):
+        return not self.closed
+
     @staticmethod
     def result(stdout="", stderr="", code=0):
         return subprocess.CompletedProcess([], code, stdout, stderr)
@@ -117,6 +140,8 @@ class FakeConnection:
             return self.result("VOXELQC_ENV=" + ("ready" if c.installed else "missing"))
         if "pip install" in script:
             c.installed = True
+        if c.fail_login_probe and "work_dir_error()" in script:
+            raise remote.RemoteError("Cannot use remote.work_dir /scratch/reviewer/voxelqc on the login node.")
         if script.find("sbatch --parsable") >= 0:
             c.queued = True
             c.queue_reads = 0
@@ -141,6 +166,7 @@ class FakeConnection:
             if not c.queued:
                 return self.result()
             if c.fail_job:
+                c.queued = False
                 return self.result("FAILED|nc123|NonZeroExitCode\n")
             return self.result("PENDING||Priority\n" if c.queue_reads == 1 else "RUNNING|nc123|nc123\n")
         if args[0] == "sacct":
@@ -187,8 +213,43 @@ def test_compute_writable_directory_and_explicit_memory(tmp_path, fake_launcher)
     for path in (layout.state, layout.session, layout.cache, layout.config, layout.log):
         assert path.is_relative_to("/scratch/reviewer/.voxelqc")
     assert layout.environment.is_relative_to("/home/reviewer")
+    login_probe = next(i for i, cmd in enumerate(cluster.commands) if "on the login node" in cmd[1])
+    assert login_probe < next(i for i, cmd in enumerate(cluster.commands) if "sbatch --parsable" in cmd[1])
     submit = next(cmd for kind, cmd, *_ in cluster.commands if kind == "shell" and "sbatch --parsable" in cmd)
     assert "--mem=8G" in submit and f"--output={layout.log}" in submit
+
+
+def test_unwritable_login_directory_prevents_submission(tmp_path, fake_launcher):
+    cluster, served = fake_launcher
+    cluster.installed = cluster.fail_login_probe = True
+    document = workspace()
+    with pytest.raises(remote.RemoteError, match="login node"):
+        remote.launch_remote(remote_settings(document["remote"]), document, tmp_path / "workspace.yaml")
+    assert not any(command[0] == "shell" and "sbatch" in command[1] for command in cluster.commands)
+    assert not served and cluster.connections[-1].closed
+
+
+@pytest.mark.parametrize("node", ["login", "compute"])
+def test_real_write_probes_report_node_path_and_remedy(tmp_path, node):
+    work_dir = tmp_path / "reviewer's workspace"
+    settings = remote_settings(workspace()["remote"])
+    layout = remote.RemoteLayout(tmp_path / "home", settings.version, tmp_path / "workspace.yaml",
+                                 "/project/data", "yaml", work_dir=work_dir)
+    login = remote.work_dir_check(layout, login=True)
+    if node == "login":
+        work_dir.write_text("existing file")
+        script = login
+    else:
+        subprocess.run(["bash", "-c", login], check=True)
+        # The login node sees a usable state directory. The compute mount does not.
+        Path(layout.state).rmdir()
+        Path(layout.state).write_text("unavailable mount")
+        script = remote.batch_script(settings, layout)
+    result = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+    assert result.returncode != 0 and f"on the {node} node" in result.stderr
+    assert str(work_dir) in result.stderr and "writable from both login and compute nodes" in result.stderr
+    assert not list(tmp_path.rglob(".voxelqc-write-*"))
+    assert not Path(layout.ready).exists()
 
 
 def test_decline_then_install_and_reuse_private_workspace(tmp_path, fake_launcher, capsys):
@@ -232,11 +293,12 @@ def test_decline_then_install_and_reuse_private_workspace(tmp_path, fake_launche
     later = served[1]
     assert later.session != layout.session and later.config == layout.config and later.state == layout.state
     changed = remote.RemoteLayout(PurePosixPath("/home/reviewer"), settings.version, source,
-                                  document["dataset"]["root"], "changed YAML")
+                                  document["dataset"]["root"], "changed YAML", work_dir=settings.work_dir)
     assert changed.state == layout.state and changed.config != layout.config
     second_user = remote.RemoteLayout(PurePosixPath("/home/other"), settings.version, source,
-                                     document["dataset"]["root"], config_upload)
-    assert second_user.state != layout.state and str(second_user.state).startswith("/home/other/")
+                                     document["dataset"]["root"], config_upload, work_dir="/scratch/other/voxelqc")
+    assert second_user.state != layout.state and str(second_user.state).startswith("/scratch/other/voxelqc/")
+    assert second_user.environment.is_relative_to("/home/other/")
 
 
 @pytest.mark.parametrize("lost_submission", [False, True])
@@ -250,7 +312,61 @@ def test_remote_failure_cancels_only_its_own_slurm_job(tmp_path, fake_launcher, 
     with pytest.raises(remote.RemoteError, match="SSH interrupted" if lost_submission else "FAILED"):
         remote.launch_remote(remote_settings(document["remote"]), document, source)
     assert not served and not cluster.queued and cluster.connections[-1].closed
-    assert any(command[0] == "run" and command[1] == ["scancel", cluster.job] for command in cluster.commands)
+    cancelled = [command[1] for command in cluster.commands if command[0] == "run" and command[1][0] == "scancel"]
+    assert cancelled == ([["scancel", cluster.job]] if lost_submission else [])
+
+
+@pytest.mark.parametrize("outcome", ["disconnected", "accounting_missing", "accounting_failed", "timeout",
+                                     "completing", "queue_timeout"])
+def test_session_recovery_distinguishes_contact_loss_and_confirmed_timeout(
+        tmp_path, fake_launcher, monkeypatch, capsys, outcome):
+    cluster, _ = fake_launcher
+    cluster.installed = True
+    source = tmp_path / "reviewer's workspace.yaml"
+    source.write_text(yaml.safe_dump(workspace()))
+    argv = ["voxelqc", "--port", "0", str(source), "--root", "/project/new scans"]
+    relaunch = argv
+    if outcome == "timeout":
+        argv[0] = "/checkout/voxelqc/__main__.py"
+        relaunch = [sys.executable, "-m", "voxelqc", *argv[1:]]
+    monkeypatch.setattr("sys.argv", argv)
+
+    async def monitor(connection, layout, job, *args):
+        if outcome == "disconnected":
+            connection.close()
+        else:
+            cluster.queued = False
+            if outcome == "queue_timeout":
+                monkeypatch.setattr(remote, "queue_status", lambda *a: ("TIMEOUT", "nc123", "TimeLimit"))
+            else:
+                if outcome == "completing":
+                    monkeypatch.setattr(remote, "queue_status", lambda *a: ("COMPLETING", "nc123", "nc123"))
+                run = connection.run
+
+                def accounting(arguments, **kwargs):
+                    if arguments[0] == "sacct":
+                        if outcome == "accounting_failed":
+                            return connection.result(job + "|TIMEOUT|0:0\n", "Accounting unavailable", 1)
+                        rows = "999|TIMEOUT|1:0\n" + (job + "|TIMEOUT|0:0\n" if outcome != "accounting_missing" else "")
+                        return connection.result(rows)
+                    return run(arguments, **kwargs)
+
+                monkeypatch.setattr(connection, "run", accounting)
+        remote.check_session(connection, layout, job)
+
+    monkeypatch.setattr(remote, "serve_session", monitor)
+    with pytest.raises(SystemExit) as stopped:
+        cli.main()
+    assert stopped.value.code == 2 and cluster.connections[-1].closed
+    error = capsys.readouterr().err
+    if outcome in {"timeout", "queue_timeout", "completing"}:
+        assert "Slurm confirmed that job 12345 timed out (TIMEOUT)" in error
+        assert not any(command[0] == "run" and command[1][0] == "scancel" for command in cluster.commands)
+    else:
+        assert "Lost contact" in error and "has not confirmed" in error and "timed out" not in error
+    assert shlex.join(relaunch) in error
+    assert "/project/new scans" in error and "/scratch/reviewer/voxelqc" in error
+    assert "Copy pending notes" in error and "Only reviews that reached the server" in error
 
 
 def test_openssh_commands_keep_authentication_and_forwarding_local(tmp_path, monkeypatch):
@@ -295,7 +411,7 @@ def test_launcher_rejects_readiness_for_another_job_or_invalid_endpoint(tmp_path
             return subprocess.CompletedProcess([], 0, "VOXELQC_READY=" + json.dumps(data), "")
 
     layout = remote.RemoteLayout(PurePosixPath("/home/user"), "0.1.1", tmp_path / "workspace.yaml",
-                                 "/project/data", "yaml")
+                                 "/project/data", "yaml", work_dir="/scratch/user")
     with pytest.raises(remote.RemoteError, match="Unexpected readiness"):
         remote.ready_details(ReadyFile(), layout, "123", "nc123")
 
@@ -310,35 +426,70 @@ def test_busy_preferred_port_is_reported_before_connecting(tmp_path, monkeypatch
             remote.launch_remote(remote_settings(document["remote"]), document, path, port=occupied.getsockname()[1])
 
 
-def test_stage_scripts_create_private_and_stable_files_with_spaces(tmp_path):
-    class LocalShell:
-        def shell(self, script, **kwargs):
-            result = subprocess.run(["bash", "-c", script], input=kwargs.get("data"),
-                                    text=True, capture_output=True)
-            assert result.returncode == 0, result.stderr
-            return result
+class LocalShell:
+    def shell(self, script, **kwargs):
+        result = subprocess.run(["bash", "-c", script], input=kwargs.get("data"),
+                                text=True, capture_output=True)
+        assert result.returncode == 0, result.stderr
+        return result
 
-    home = tmp_path / "cluster home"
-    home.mkdir()
+
+@pytest.fixture
+def stage_credentials(tmp_path):
     credentials = tmp_path / "credentials"
     credentials.mkdir()
     for name in ("ca.pem", "server.pem", "server.key"):
         (credentials / name).write_text("test certificate")
+    return credentials
+
+
+def test_stage_scripts_create_private_and_stable_files_with_spaces(tmp_path, stage_credentials):
+    home = tmp_path / "cluster home"
+    home.mkdir()
     contents = yaml.safe_dump(remote_document(workspace()))
     settings = remote_settings(workspace()["remote"])
     source = tmp_path / "my workspace.yaml"
     ssh = LocalShell()
-    first = remote.RemoteLayout(home, settings.version, source, "/project/approved data", contents)
-    remote.stage(ssh, settings, first, contents, credentials)
-    stamp = first.config.stat().st_mtime_ns
-    assert first.config.read_text() == contents
-    assert first.config.stat().st_mode & 0o777 == 0o600
-    assert first.session.stat().st_mode & 0o777 == 0o700
-    assert not (first.session / "workspace.yaml").exists()
-    second = remote.RemoteLayout(home, settings.version, source, "/project/approved data", contents)
-    remote.stage(ssh, settings, second, contents, credentials)
-    assert first.config == second.config and second.config.stat().st_mtime_ns == stamp
-    assert (second.session / "server.key").stat().st_mode & 0o777 == 0o600
+    work_dir = tmp_path / "reviewer's workspace"
+    first = remote.RemoteLayout(home, settings.version, source, "/project/approved data", contents, work_dir=work_dir)
+    remote.stage(ssh, settings, first, contents, stage_credentials)
+    stamp = Path(first.config).stat().st_mtime_ns
+    assert Path(first.config).read_text() == contents
+    assert Path(first.config).stat().st_mode & 0o777 == 0o600
+    assert Path(first.session).stat().st_mode & 0o777 == 0o700
+    assert not Path(first.session, "workspace.yaml").exists()
+    ssh.shell(remote.work_dir_check(first, login=False))
+    assert not list(work_dir.rglob(".voxelqc-write-*"))
+    second = remote.RemoteLayout(home, settings.version, source, "/project/approved data", contents, work_dir=work_dir)
+    remote.stage(ssh, settings, second, contents, stage_credentials)
+    assert first.config == second.config and Path(second.config).stat().st_mtime_ns == stamp
+    assert Path(second.session, "server.key").stat().st_mode & 0o777 == 0o600
+
+
+def test_reviewers_relaunch_same_dataset_with_separate_review_state(data, tmp_path, stage_credentials):
+    document = workspace()
+    document["tasks"]["Review"]["images"]["t1"]["path"] = "{subject}/{session}/anat.nii.gz"
+    source = tmp_path / "workspace.yaml"
+    contents = yaml.safe_dump(remote_document(document, root=data))
+
+    def launch(user):
+        settings = remote_settings({**document["remote"], "work_dir":str(tmp_path / "scratch" / user)})
+        layout = remote.RemoteLayout(tmp_path / "home" / user, settings.version, source, str(data), contents,
+                                     work_dir=settings.work_dir)
+        remote.stage(LocalShell(), settings, layout, contents, stage_credentials)
+        return create_app(Path(layout.config), None, Path(layout.state), Path(layout.cache)).test_client()
+
+    first = launch("alice")
+    case = first.get("/api/workspace").json["tasks"][0]["cases"][0]["id"]
+    url = "/api/review/" + case
+    revision = first.get(url + "/context").json["revision"]
+    flagged = {"status":"Flagged", "reason":"Other", "notes":"Check the inferior slices."}
+    assert first.put(url, json={**flagged, "review_revision":revision}).json == flagged
+    other = launch("bob")
+    assert case not in other.get("/api/workspace").json["reviews"]
+    assert other.put(url, json={"status":"Passed", "review_revision":revision}).status_code == 200
+    assert launch("alice").get("/api/workspace").json["reviews"][case] == flagged
+    assert launch("bob").get("/api/workspace").json["reviews"][case]["status"] == "Passed"
 
 
 def test_authenticated_transport_serves_real_mri_and_saves_review(data, tmp_path):

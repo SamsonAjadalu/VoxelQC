@@ -115,3 +115,36 @@ test("resizing the Cases dock keeps keyboard focus in the search field", async (
   await page.keyboard.press("ArrowRight");
   await expect(page.locator("#identity")).toHaveText(identity);
 });
+
+test("an absent subject cannot carry a review across tasks and Next opens the first case", async ({page}) => {
+  await page.goto("/");
+  const task = page.locator("#task");
+  await task.selectOption("Motion QC");
+  await page.locator("#cases .case").last().click();
+  await expect(page.locator("#identity")).toHaveText("020 / 01");
+  await task.selectOption("Participants");
+  await expect(page.locator("#viewer")).toContainText("use Next to open the first available case");
+  await expect(page.locator("#cases .active")).toHaveCount(0);
+  await expect(page.locator("#pass-review")).toHaveCount(0);
+  await expect(page.locator("#next")).toBeEnabled();
+  await page.locator("#next").click();
+  await expect(page.locator("#identity")).toHaveText("001");
+  await expect(page.locator("#cases .active")).toHaveCount(1);
+  await expect(page.locator("#viewer img")).toBeVisible();
+  await expect(page.locator("#pass-review")).toBeEnabled();
+  await expect(page.locator("#previous")).toBeDisabled();
+});
+
+test("viewer column choices survive a tab restart and stay scoped to the task", async ({page, context}) => {
+  await page.goto("/");
+  await page.locator("#metadata details details summary").click();
+  await page.getByRole("checkbox", {name:"expert_rating"}).uncheck();
+  const url = page.url();
+  await page.close();
+  const restored = await context.newPage();
+  await restored.goto(url);
+  await expect(restored.locator("#metadata dt", {hasText:"site"})).toHaveCount(1);
+  await expect(restored.locator("#metadata dt", {hasText:"expert_rating"})).toHaveCount(0);
+  await restored.locator("#task").selectOption("Motion QC");
+  await expect(restored.locator("#metadata dt", {hasText:"expert_rating"})).toHaveCount(1);
+});

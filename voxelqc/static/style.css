@@ -298,6 +298,11 @@ footer { margin-top: .75rem; }
 [aria-invalid="true"] { outline: 2px solid #e9a78d; }
 #settings-error, .position-form [role="alert"] { color: #f2bfae; }
 #settings-error:empty, .position-form [role="alert"]:empty { display: none; }
+#review-pending { color: var(--accent); font-size: .9rem; }
+#review-pending p {
+  white-space: pre-wrap; overflow-wrap: anywhere; overflow: auto; max-height: 6rem;
+  margin: .25rem 0; color: #eff1f2; user-select: text;
+}
 #review-errors { color: #f2bfae; }
 .run-timeline { margin: .35rem .5rem; }
 .run-timeline p { margin: .35rem 0; overflow-wrap: anywhere; }

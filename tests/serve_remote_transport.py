@@ -13,7 +13,8 @@ from voxelqc.server import create_app
 from scripts.make_demo import generate
 
 root = Path(sys.argv[1])
-generate(root / "data")
+if not (root / "data").exists():
+    generate(root / "data")
 config = root / "workspace.yaml"
 config.write_text('''dataset:
   root: data

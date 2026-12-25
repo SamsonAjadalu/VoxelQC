@@ -228,9 +228,14 @@ test("out-of-order render cannot replace current case and warm navigation reuses
   release();
   await p.unrouteAll({ behavior: "wait" });
   await expect(view(p).locator("img")).toHaveAttribute("alt", "Carpet plot");
+  // The delayed request above may have been cancelled before it ever
+  // reached the server. Warm this exact case before checking a server hit.
+  await p.route("**/api/mosaic/**", route => route.continue());
   await task(p, "Anatomy");
+  await expect(view(p).locator("img")).toBeVisible();
+  const caseId = await p.locator("#cases .active").getAttribute("data-case-id");
   const reopen = p.waitForResponse(
-    (r) => r.url().includes("/api/mosaic/") && r.status() === 200,
+    (r) => r.url().includes(`/api/mosaic/${caseId}/`) && r.status() === 200,
   );
   await p.reload();
   expect((await reopen).headers()["x-voxelqc-cache"]).toBe("hit");

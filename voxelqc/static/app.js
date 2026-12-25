@@ -7,6 +7,7 @@ import { loadReviewQueue } from "./group-review-queue.js";
 import { addImageComparison } from "./image-comparison.js";
 import { createNavigationHistory } from "./navigation-history.js";
 import { migrateBrowserStorage } from "./browser-storage.js";
+import { columnLabels } from "./column-labels.js";
 import { ratingLabel, showRatings } from "./ratings.js";
 import {chooseBase, initialLayerChoices, namedPaneLayers, resolveNamedLayers} from "./named-layers.js";
 import {supportingFigureViewer} from "./supporting-figures.js";
@@ -136,6 +137,7 @@ const groupReturnURL = source === "/group" || source?.startsWith("/group?") ? so
 let reviewQueue, queuedCases, pipelineQueue = false;
 const columnChoices = new Map();
 const caseFields = new Map();
+const fieldLabels = new Map();
 const collapsedGroups = new Map();
 const taskSort = new Map();
 const taskLayers = new Map();
@@ -300,6 +302,7 @@ function updateCaseLink(c, rememberURL = true) {
     parent.searchParams.delete("row_unavailable");
     parent.searchParams.set("row_key", key);
     parent.searchParams.set("row", String(row));
+    parent.searchParams.set("queue_case", c.id);
     const returnURL = parent.pathname + parent.search;
     url.searchParams.set("from_group", returnURL);
     link.href = returnURL;
@@ -359,7 +362,7 @@ function switchTask(name, exactCase) {
   updateCaseLink(item, Boolean(previous));
   options(
     $("sort"),
-    [["", "Subject ID"], ...visibleCaseFields(task).map((s) => [s, s])],
+    [["", "Subject ID"], ...visibleCaseFields(task).map((s) => [s, fieldLabel(s)])],
     sort.column,
   );
   resetView();
@@ -370,6 +373,8 @@ function neighbors(rows) {
   if (!rows.length) return [];
   const idx = item ? rows.findIndex((c) => c.id === item.id) : -1;
   if (idx >= 0) return [rows[idx - 1], rows[idx + 1]];
+  // A subject absent from this task has no meaningful sort position in it.
+  if (!item && anchor && !task.cases.some(c => c.key[0] === anchor[0])) return [undefined, rows[0]];
   const ref = item || task.cases.find(c => anchor && same(c.key, anchor)) ||
     { key: anchor || [], meta: anchorMeta };
   const pos = rows.findIndex((c) => compare(c, ref, $("sort").value) > 0);
@@ -737,7 +742,17 @@ function setFlagDraft(c, draft) {
 function sameFlagDetails(a, b) {
   return a?.reason === (b?.reason ?? "") && a?.notes === (b?.notes ?? "");
 }
+function showPendingReview(c, record, taskName) {
+  const id = "pending-review-" + c.id;
+  const pending = $(id) || el("div", null, {id});
+  pending.replaceChildren(el("span", `Pending · ${record.status ?? "ratings"} · ${identity(c)} (${taskName})`));
+  if (record.reason) pending.append(el("span", " · " + record.reason));
+  if (record.notes) pending.append(el("p", record.notes));
+  if (!pending.isConnected) $("review-pending").append(pending);
+}
 function showReviewConflict(c, taskName, record, expected, current) {
+  // The conflict comparison below shows the full proposal alongside the saved record.
+  $("pending-review-" + c.id)?.remove();
   const reviewTask = model.tasks.find(entry => entry.name === taskName);
   const proposed = { ...current, ...record };
   for (const key of ["reason", "notes"])
@@ -817,21 +832,27 @@ async function persist(c, record, taskName, expected, contextPromise) {
       return;
     }
     const error = $(errorId) || el("div", null, {id:errorId, class:"toolbar"});
-    const message = deadline.aborted ? "The server did not confirm the review in time." : e.message;
     const missingContext = !context;
+    const unconfirmed = !missingContext && !e.status;
+    const message = deadline.aborted ? "The server did not confirm the review in time." :
+      unconfirmed ? "The viewer lost contact before it could confirm the save." : e.message;
     const staleFigure = e.status === 422 && e.message === "The displayed supporting figure changed or is unavailable";
     const staleTimeline = e.status === 422 && e.message === "The displayed timeline changed or is unavailable";
     const staleEvidence = staleFigure || staleTimeline;
     const staleInputs = e.status === 409 && /review inputs changed/i.test(e.message);
     if (staleInputs && item === c && task.name === taskName) scanChanged(reviewView, e.message);
     let timelineReloaded = false;
-    const feedback = el("span", `Could not save ${record.status ?? "ratings"} for ${identity(c)} (${taskName}). ${message}`);
+    const feedback = el("span", unconfirmed ? message :
+      `Could not save ${record.status ?? "ratings"} for ${identity(c)} (${taskName}). ${message}`);
     const guidance = el("span", staleInputs ? "The attempted review was not saved. Reopen the case and review the current scan." :
       staleTimeline ? "Reload the timeline, inspect it, then save the current view." :
       staleFigure ? "Reopen or close the supporting figure, then save the current view." :
-      missingContext ? "Reload the case, review the scan, then retry saving." : "",
+      missingContext ? "Reload the case, review the scan, then retry saving." :
+      unconfirmed ? "Retry save when the connection returns. Check the terminal for session status. " +
+        "If you need to relaunch, copy pending notes before closing this tab. " +
+        "Only reviews that reached the server can be restored." : "",
       {role:"status"});
-    guidance.hidden = !staleEvidence && !missingContext && !staleInputs;
+    guidance.hidden = !guidance.textContent;
     const retry = button(staleInputs ? "Review current scan" : staleEvidence ? "Save current view" : "Retry save", () => {
       if (reviewIntents.get(c.id) !== record) return;
       if (staleInputs) {
@@ -917,6 +938,7 @@ async function persist(c, record, taskName, expected, contextPromise) {
 }
 function clearReviewIntent(c) {
   reviewIntents.delete(c.id);
+  $("pending-review-" + c.id)?.remove();
   if (!reviewIntents.size) {
     window.removeEventListener("beforeunload", warnBeforeLeavingReview);
     $("group-navigation-status").textContent = "";
@@ -934,6 +956,7 @@ function save(c, record, taskName = task.name, expected, contextPromise = c.revi
     record = {...record, review_frame:(volumeFrames.get(c.reviewContext?.required_role) ?? 0) + 1};
   window.addEventListener("beforeunload", warnBeforeLeavingReview);
   reviewIntents.set(c.id, record);
+  showPendingReview(c, record, taskName);
   updateUnsavedCount();
   removeReviewError(c);
   saving = saving.then(() => persist(c, record, taskName, expected, contextPromise));
@@ -1392,6 +1415,25 @@ function visibleCaseFields(t) {
   const fields = caseFields.get(t.name);
   return t.generated_metric_revision ? fields : fields.filter(key => !t.generated_metric_columns?.includes(key));
 }
+function fieldLabel(key) {
+  return fieldLabels.get(task.name)?.get(key) ?? key;
+}
+function viewerChoices(t) {
+  const storageKey = "voxelqc.fields:" + JSON.stringify([model.workspace_key, t.name]);
+  const available = new Set([...caseFields.get(t.name), ...(t.generated_metric_columns ?? [])]);
+  let selected = new Set([...t.display_columns, ...(t.generated_metric_preferred ?? [])]);
+  try {
+    const saved = JSON.parse(localStorage.getItem(storageKey));
+    if (Array.isArray(saved) && saved.every(key => typeof key === "string")) {
+      const valid = saved.filter(key => available.has(key));
+      if (valid.length || !saved.length) selected = new Set(valid);
+    }
+  } catch { /* Browser storage may be disabled. */ }
+  return {selected, open:false, save() {
+    try { localStorage.setItem(storageKey, JSON.stringify([...selected])); }
+    catch { /* Keep changes in this tab. */ }
+  }};
+}
 function metricViewMismatch(c) {
   if (!c || c !== item || !geom) return false;
   const metric = c.generatedMetricStatus;
@@ -1431,8 +1473,6 @@ function applyGeneratedMetrics(t, fresh) {
   for (const column of columns) if (!fields.includes(column)) fields.push(column);
   const preferred = t.generated_metric_preferred.filter(column => !t.display_columns.includes(column));
   t.display_columns.push(...preferred);
-  const choices = columnChoices.get(t.name);
-  if (choices) for (const column of preferred) choices.selected.add(column);
 }
 
 let metricRefresh;
@@ -1463,7 +1503,7 @@ async function refreshCaseMetrics(c, t, signal) {
   if (t.generated_metric_revision !== previous) {
     const sort = $("sort").value;
     const fields = visibleCaseFields(t);
-    options($("sort"), [["", "Subject ID"], ...fields.map(column => [column, column])], fields.includes(sort) ? sort : "");
+    options($("sort"), [["", "Subject ID"], ...fields.map(column => [column, fieldLabel(column)])], fields.includes(sort) ? sort : "");
     render(false);
   } else showCaseMetricStatus();
 }
@@ -1513,7 +1553,7 @@ function metadata() {
     }
     return;
   }
-  const choices = columnChoices.get(task.name) || {selected:new Set(task.display_columns), open:false};
+  const choices = columnChoices.get(task.name) || viewerChoices(task);
   columnChoices.set(task.name, choices);
   const {selected} = choices;
   const table = el("dl", null, { class: "metadata" });
@@ -1525,7 +1565,10 @@ function metadata() {
     const visible = fields.filter((k) => selected.has(k));
     table.replaceChildren(...visible.map((k) => {
       const row = el("div");
-      row.append(el("dt", k), el("dd", own(item.meta, k) || "—"));
+      const detail = own(task.metadata_details, k);
+      const caption = el("dt", fieldLabel(k));
+      if (detail) caption.title = [detail.source, detail.description].filter(Boolean).join(" · ");
+      row.append(caption, el("dd", own(item.meta, k) || "—"));
       return row;
     }));
     chooser.querySelector("summary").textContent = "Choose columns · " + visible.length + " of " + fields.length;
@@ -1536,10 +1579,11 @@ function metadata() {
     check.onchange = () => {
       if (check.checked) selected.add(key);
       else selected.delete(key);
+      choices.save();
       drawTable();
     };
     const choice = el("label");
-    choice.append(check, el("span", key));
+    choice.append(check, el("span", fieldLabel(key)));
     controls.append(choice);
   });
   drawTable();
@@ -3080,7 +3124,9 @@ async function showView(prepared = new Map(), retryPosition = false, preserveSet
             ? "This case is hidden by the current filters."
             : "No image available for " +
               identity({ key: anchor }) +
-              " in this task."
+              (task.cases.some(c => c.key[0] === anchor[0])
+                ? " with this exact selection. Choose a case from Cases."
+                : " in this task. Choose a case from Cases or use Next to open the first available case.")
           : "No matching cases.",
     );
     return;
@@ -3476,11 +3522,19 @@ async function showView(prepared = new Map(), retryPosition = false, preserveSet
       if (!interactive && !named && r === "underlay" && item.assets.output && !geom?.headers.underlay)
         shownRoles.push("output");
       const volume = interactive ? volumes.find(v => v.role === r) : null;
+      let comparedRole;
       function isReviewRoleReady(role) {
         const index = shownRoles.indexOf(role);
         if (index < 0) return false;
         const active = volume?.comparison?.visibleLayer();
-        if (volume) return (!active || active === role) && volume.hasFiniteVoxels(index) && volume.layerEnabled(index);
+        if (volume) {
+          const valid = volume.hasFiniteVoxels(index) && volume.layerEnabled(index);
+          // Alternating frames are one inspection. Count the required image
+          // only after it was shown in this comparison, on this loaded pane.
+          if (!active || !valid) comparedRole = undefined;
+          else if (active === role) comparedRole = role;
+          return valid && (!active || comparedRole === role);
+        }
         const opacity = named ? own(layerSettings, role)?.opacity : undefined;
         const defaultOpacity = r === "combined" && index > 0 ? changes.overlay_alpha ?? task.settings.overlay_alpha ?? .5 : 1;
         return Number(opacity ?? defaultOpacity) > 0 && mosaicStatuses.get(r)?.[role] !== "no-finite";
@@ -3612,8 +3666,12 @@ async function start() {
     for (const c of t.cases) c.meta = Object.assign(Object.create(null), c.meta);
     labelCases(t.cases);
     caseFields.set(t.name, [
-      ...new Set(t.cases.flatMap((c) => Object.keys(c.meta))),
+      ...new Set([...Object.keys(t.metadata_details || {}), ...t.cases.flatMap((c) => Object.keys(c.meta))]),
     ]);
+    fieldLabels.set(t.name, columnLabels(caseFields.get(t.name).map(field => {
+      const detail = own(t.metadata_details, field);
+      return [field, field, detail?.unit ? `${detail.name} (${detail.unit})` : detail?.name];
+    }), ["Subject ID"]));
   }
   if (model.warnings.length) {
     $("warnings").hidden = false;

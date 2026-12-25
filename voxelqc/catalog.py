@@ -12,7 +12,9 @@ from functools import lru_cache
 from unicodedata import normalize
 
 from .config import IDS, TOKEN, read_workspace_options, relative
+from .metadata import MetadataTable
 from .reference_data import REFERENCE_FILES
+from .workspace_yaml import named_metadata
 
 
 # See the BIDS entity table. Restrict this check to placeholders in filenames
@@ -296,10 +298,23 @@ class WorkspaceCatalog:
 
 
 class Catalog(WorkspaceCatalog):
+    def manifest(self):
+        result = super().manifest()
+        # The builder presents these same counts in a structured preview.
+        result["warnings"] = list(self.warnings)
+        for name, summary in self.metadata_matches.items():
+            if summary["examples"]:
+                result["warnings"].append(
+                    f"{name} · Rows matched: {summary['matched']} · Unused: {summary['unused']} · "
+                    f"Conflicting: {summary['duplicates']} · Incomplete: {summary['incomplete']} · "
+                    f"Scans without a match: {summary['missing']}. " + " · ".join(summary["examples"]))
+        return result
+
     def __init__(self, config, root=None, *, progress=None):
         self.config = Path(config).resolve()
         self.source_stamps = {self.config:source_stamp(self.config)}
         dataset, self.tasks, specs = read_workspace_options(self.config)
+        named_specs = specs.pop("metadata") if named_metadata(specs.get("metadata")) else {}
         self.table_specs = specs
         directory = Path(root) if root is not None else self.config.parent / dataset.get("root", ".")
         self.root = directory.resolve()
@@ -309,6 +324,7 @@ class Catalog(WorkspaceCatalog):
         self.ambiguous_timelines = defaultdict(set)
         inventory = self.root / dataset["inventory"] if "inventory" in dataset else None
         sources = {self.root / spec["file"] for spec in specs.values()}
+        sources.update(self.root / spec["file"] for spec in named_specs.values())
         sources.update(self.root / task["options"]["flag_list"] for task in self.tasks.values()
                        if task["options"].get("flag_list"))
         if inventory is not None:
@@ -317,6 +333,13 @@ class Catalog(WorkspaceCatalog):
         self.inventory = FileInventory(inventory) if inventory is not None else None
         scan = lru_cache(maxsize=None)(lambda p, legacy: discover(self.root, p, legacy, self.inventory))
         tables = {k: Table(self.root, spec, self.warnings, k) for k, spec in specs.items()}
+        self.named_tables = {}
+        for name, spec in named_specs.items():
+            try:
+                header, rows = read_table(self.root / spec["file"])
+                self.named_tables[name] = MetadataTable(name, spec, header, rows, self.tasks)
+            except (OSError, UnicodeError, csv.Error, ValueError) as exc:
+                raise ValueError(f"metadata.{name} ({spec['file']}): {exc}") from exc
         self.shared_columns = tables["metadata"].fields if "metadata" in tables else []
         file_tasks = sum(bool(task["paths"]) for task in self.tasks.values())
         file_task = 0
@@ -423,6 +446,10 @@ class Catalog(WorkspaceCatalog):
                 warn_identifier_spelling(self.warnings, name, {item["key"] for item in items})
                 for table, _ in sources:
                     warn_identifier_spelling(self.warnings, name, {table.key(item["key"]) for item in items}, table)
+            for table in self.named_tables.values():
+                if name in table.tasks:
+                    table.attach(task, unique_columns(table.fields, reserved, table.name))
+        self.metadata_matches = {name: table.summary() for name, table in self.named_tables.items()}
         for task in self.tasks.values():
             if task["kind"] != "group":
                 continue

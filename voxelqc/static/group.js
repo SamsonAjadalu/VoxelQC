@@ -1,5 +1,8 @@
 import {fetchOk, workspaceOptions} from "./http.js";
 import {bindViewResize} from "./case-viewport.js";
+import {chartChoices, groupPreferences} from "./group-preferences.js";
+import {createDataTable} from "./group-table.js";
+import {linkMessage, showCaseLinks} from "./group-cases.js";
 import {createRowPicker} from "./group-row-picker.js";
 import {createGroupQueue} from "./group-queue-controls.js";
 import {columnLabels} from "./column-labels.js";
@@ -40,7 +43,7 @@ const taskQuery = () => task === null ? new URLSearchParams() : new URLSearchPar
 const modes = ["distribution", "scatter", "heatmap", "pca"];
 const palette = ["#8bd2db","#f1ad79","#bca6ed","#8fca97","#f2cd73","#ee9fb8","#86b4eb","#afca73"];
 const groupCollator = new Intl.Collator(undefined, {numeric:true});
-let data, numeric, metricLabels, metricHelp, rowPicker, rowNames, groupKeys, groups, positions = [], renderedRows = [];
+let data, dataTable, preferences, numeric, metricLabels, metricHelp, rowPicker, rowNames, groupKeys, groups, positions = [], renderedRows = [];
 let marker, pageForRow = new Map(), overlapRows = [], pcaResult, pcaError, pcaRequest, lastWidth;
 let heatRows, heatScale, missingGroupName, reviewQueue, missingCells, metricFields, identifierFields;
 let printLegend = () => [];
@@ -111,10 +114,11 @@ function chartQuery(name) {
     params.set("workspace_case",workspaceCase);
     params.set("workspace_key",workspaceKey);
   }
-  params.set("mode",state.mode);
+  if (name === task) params.set("mode", state.mode);
+  else if (!data.row_unit) params.set("from_mode", state.mode);
   return params;
 }
-function urlForGroup(focus) {
+function urlForGroup(focus, scan) {
   const params = chartQuery(task);
   params.set("x", state.x);
   params.set("y", state.y);
@@ -137,6 +141,7 @@ function urlForGroup(focus) {
   }
   if (state.page) params.set("page", String(state.page));
   if (focus) {
+    if (scan) params.set("scan", scan);
     params.set("focus",focus);
     params.set("scroll",String(Math.round(window.scrollY)));
     if (state.mode==="heatmap") {
@@ -149,13 +154,13 @@ function urlForGroup(focus) {
   }
   return `/group?${params}`;
 }
-function saveState(focus) {
-  const url = urlForGroup(focus);
+function saveState(focus, scan) {
+  const url = urlForGroup(focus, scan);
   groupHistory.replace(url, Boolean(focus));
   return url;
 }
-function caseURL(index, returnURL = urlForGroup(), queueToken) {
-  const params = new URLSearchParams({case:data.rows[index].case_id, from_group:returnURL});
+function caseURL(caseId, returnURL = urlForGroup(), queueToken) {
+  const params = new URLSearchParams({case:caseId, from_group:returnURL});
   if (data.workspace_key) params.set("workspace_key", data.workspace_key);
   if (data.workspace_instance) params.set("workspace_instance", data.workspace_instance);
   if (queueToken) {
@@ -278,12 +283,13 @@ function selectRow(index) {
     state.mode === "distribution" ? [state.x] : state.metrics;
   state.row = index;
   rowPicker.showRow(index);
+  dataTable.current(index);
   text("row-title", rowLabel(index));
   show("mobile-selection", true);
   text("mobile-row", rowLabel(index));
   const values = [...new Set([state.group,...fields].filter(Boolean))]
     .map(k => `${metricLabel(k)} = ${displayedValue(row.values[k], k)}`);
-  if (reviewQueue?.matches(index)) values.unshift("Matches review filter");
+  if (reviewQueue?.matches(index)) values.unshift(reviewQueue.isManual() ? "Selected for review" : "Matches review filter");
   if (score) values.unshift(`PC1 = ${fmt(score.x)}`, `PC2 = ${fmt(score.y)}`);
   else if (state.mode==="pca" && pcaResult) values.unshift("Excluded from this PCA");
   text("row-values", values.join(" · "));
@@ -300,8 +306,10 @@ function selectRow(index) {
   }
   show("preview", !!row.preview);
   show("open-case", !!row.case_id);
-  if (row.case_id) byId("open-case").href = caseURL(index);
-  text("link-status", row.case_id ? row.reviewable === false ? "Inspection only." : "" : "No linked case for this row.");
+  if (row.case_id) byId("open-case").href = caseURL(row.case_id);
+  else byId("open-case").removeAttribute("href");
+  text("link-status", linkMessage(row));
+  showCaseLinks(byId("case-links"), row, caseURL);
   if (byId("row-details").open) renderMetadata();
   updateMarker();
 }
@@ -312,23 +320,28 @@ function renderMetadata() {
   const row = data.rows[state.row];
   for (const {name} of data.fields) {
     const pair = el("div");
-    pair.append(el("dt", name), el("dd", displayedValue(row.values[name], name)));
+    const source = metricHelp.get(name)?.source;
+    pair.append(el("dt", source ? `${metricLabel(name)} · ${source}` : name), el("dd", displayedValue(row.values[name], name)));
     dl.append(pair);
   }
 }
 function activate(index) {
   selectRow(index);
   if (index < 0) return;
+  if (reviewQueue.picking()) {
+    reviewQueue.toggleRow(index);
+    return;
+  }
   if (data.rows[index].case_id) {
-    const url = caseURL(index, saveState("chart"));
-    if (data.generated) void openMeasuredCase(url);
+    const url = caseURL(data.rows[index].case_id, saveState("chart"));
+    if (data.generated?.state === "ready") void openMeasuredCase(url);
     else location.assign(url);
   }
   else {
     saveState();
     setRowInspector(true);
-    byId("row-details").open = true;
-    renderMetadata();
+    byId("row-details").open = !data.rows[index].cases?.length;
+    if (byId("row-details").open) renderMetadata();
     byId("row-title").focus();
   }
 }
@@ -814,15 +827,19 @@ function setControls() {
   const definitions = byId("metric-definitions");
   definitions.replaceChildren();
   for (const column of chartMetrics()) {
-    const description = metricHelp.get(column)?.description;
-    if (description) definitions.append(el("dt", metricLabel(column)), el("dd", description));
+    const {description, source} = metricHelp.get(column) || {};
+    if (source || description) {
+      const title = [metricLabel(column), source].filter(Boolean).join(" · ");
+      definitions.append(el("dt", title), el("dd", description || column));
+    }
   }
   show("metric-help", !!definitions.childElementCount);
 }
-function controlChange(pcaChanged = false, delay = 0) {
+function controlChange(field, delay = 0) {
+  preferences.save({[field]:state[field]});
   state.page = 0;
   setControls();
-  if (pcaChanged) loadPca(delay);
+  if (field === "mode" || field === "metrics") loadPca(delay);
   renderChart({followSelection:true});
   revealHeatRow();
   saveState();
@@ -889,7 +906,7 @@ let metricPoll;
 let metricCheck, metricNavigation;
 function checkGeneratedTable() {
   if (metricCheck) return metricCheck;
-  if (data.generated?.state !== "ready" || byId("explorer").hidden || byId("generate-metrics").disabled)
+  if (!data.generated || byId("explorer").hidden || byId("generate-metrics").disabled)
     return Promise.resolve(false);
   metricCheck = (async () => {
     try {
@@ -897,6 +914,10 @@ function checkGeneratedTable() {
       const response = await fetchOk("/api/metrics/status?" + params, workspaceOptions(data.workspace_key, undefined, data.workspace_instance));
       const status = await response.json();
       if (byId("explorer").hidden) return false;
+      if (status.state !== "ready" && data.generated.state !== "ready") {
+        if (metricJobStatus(status)) pollMetricJob();
+        return false;
+      }
       if (status.state === "ready" && status.revision === data.generated.revision) {
         metricJobStatus(status);
         return true;
@@ -921,13 +942,13 @@ function pollMetricJob() {
   clearTimeout(metricPoll);
   metricPoll = setTimeout(async () => {
     try {
-      const response = await fetchOk("/api/group/table?" + taskQuery(), workspaceOptions(data.workspace_key, undefined, data.workspace_instance));
-      const updated = await response.json();
-      if (updated.generated.state === "ready") {
+      const response = await fetchOk("/api/metrics/status?" + taskQuery(), workspaceOptions(data.workspace_key, undefined, data.workspace_instance));
+      const status = await response.json();
+      if (status.state === "ready") {
         location.reload();
-      } else if (metricJobStatus(updated.generated)) {
+      } else if (metricJobStatus(status)) {
         pollMetricJob();
-      }
+      } else if (data.match_summary && byId("explorer").hidden) location.reload();
     } catch (error) {
       text("generated-status", error.message);
       show("cancel-metrics", false);
@@ -950,7 +971,7 @@ async function changeMetricJob(action) {
     show("load-status", false);
     text("table-size", "");
     if (metricJobStatus(job)) pollMetricJob();
-    else if (job.state === "ready") location.reload();
+    else if (job.state === "ready" || data.match_summary) location.reload();
   } catch (error) {
     button.disabled = false;
     text("generated-status", error.message);
@@ -975,18 +996,8 @@ async function setup() {
     const name = aliases.get(field) || field;
     return [field, field, unit ? `${name} (${unit})` : name];
   }), ["Choose a column", "All rows"]);
-  const preferred = (defaults.metrics || []).filter(k=>numeric.includes(k));
-  const inferred = metrics.length ? metrics : data.fields.filter(f=>f.kind==="category" && numeric.includes(f.name)).map(f=>f.name);
-  const selected = query.has("empty_metrics") ? [] :
-    query.has("metric") ? query.getAll("metric") : preferred.length ? preferred : inferred.slice(0,8);
-  state.metrics = [...new Set(selected.filter(k=>numeric.includes(k)))];
-  const first = preferred.length ? preferred : inferred;
-  const xColumn = query.get("x"), yColumn = query.get("y");
-  state.x = xColumn === null ? first[0] || "" : numeric.includes(xColumn) ? xColumn : "";
-  state.y = yColumn === null ? first.find(k=>k!==state.x) || "" : numeric.includes(yColumn) ? yColumn : "";
-  const group = query.has("group") ? query.get("group") : defaults.group_by;
-  state.group = fields.includes(group) ? group : "";
-  state.mode = modes.includes(query.get("mode")) ? query.get("mode") : "distribution";
+  preferences = groupPreferences(data);
+  Object.assign(state, chartChoices(data, numeric, query, preferences.saved, modes));
   const oldPosition = /^\d+$/.test(query.get("row") ?? "") ? Number(query.get("row")) : -1;
   const differentTable = savedTableKey !== null && savedTableKey !== data.table_key;
   const row = differentTable || savedUnavailableRow ? -1 :
@@ -1015,7 +1026,24 @@ async function setup() {
   if (Number.isSafeInteger(page) && page>=0) state.page = page;
 
   setupTableHeader();
-  text("table-size",`${data.rows.length.toLocaleString()} rows · ${fields.length.toLocaleString()} columns`);
+  const count = (n, unit) => `${n.toLocaleString()} ${unit}${n === 1 ? "" : "s"}`;
+  const participantTable = data.row_unit === "participant";
+  const counts = [count(participantTable ? data.participant_count : data.rows.length, data.row_unit || "row")];
+  if (data.row_unit && !participantTable) counts.push(count(data.participant_count, "participant"));
+  counts.push(count(fields.length, "column"));
+  text("table-size", counts.join(" · "));
+  if (data.match_summary) {
+    const {total, matched, unused, missing, duplicates, incomplete, examples} = data.match_summary;
+    const summary = byId("match-summary");
+    summary.textContent = [`${matched} of ${count(total, "row")} matched`, `${unused} unused`,
+      `${duplicates} duplicate`, `${incomplete} incomplete`, `${count(missing, "scan")} without a unique CSV match`].join(" · ");
+    summary.hidden = false;
+    if (examples?.length) {
+      const list = el("ul");
+      list.append(...examples.map(item => el("li", item)));
+      byId("table-source").append(list);
+    }
+  }
   const x = byId("x-field"), y = byId("y-field"), g = byId("group-field");
   option(x,"","Choose a column"); option(y,"","Choose a column"); option(g,"","All rows");
   for (const field of numeric) {
@@ -1030,13 +1058,24 @@ async function setup() {
   x.value = state.x; y.value = state.y; g.value = state.group;
   rowPicker = createRowPicker(data, rowLabel, () => groupHistory.pending ?? currentPath(), state.row);
   reviewQueue = createGroupQueue(data, query, metricLabel, {
-    onLaunch(index, token) {
-      selectChartRow(index);
-      location.assign(caseURL(index, saveState("queue"), token));
+    onLaunch(entry, token) {
+      selectChartRow(entry.row);
+      location.assign(caseURL(entry.id, saveState("queue"), token));
     },
     onChange() {
       reviewQueue.highlight(plot, byId("heat-table"));
+      dataTable.highlight();
       selectRow(state.row);
+      saveState();
+    },
+  });
+  dataTable = createDataTable(data, preferences, reviewQueue, {
+    label:metricLabel, display:displayedValue,
+    inspect(index) {
+      resetOverlap();
+      selectChartRow(index);
+      setRowInspector(true);
+      if (narrowInspector.matches) byId("row-title").focus();
       saveState();
     },
   });
@@ -1047,8 +1086,8 @@ async function setup() {
     byId("table-messages").append(el("li", `Possible decimal commas in ${names}. Use a period for numeric values, for example 0.25.`));
     show("table-messages", true);
   }
-  if (rowPicker.linkedCount) byId("table-size").append(` · ${rowPicker.linkedCount.toLocaleString()} with linked cases`);
-  else if (data.workspace && data.rows.length) {
+  if (rowPicker.linkedCount && !data.row_unit) byId("table-size").append(` · ${rowPicker.linkedCount.toLocaleString()} with linked cases`);
+  else if (data.workspace && data.rows.length && !rowPicker.linkedCount) {
     byId("table-size").append(" · 0 linked cases");
     byId("table-messages").append(el("li", "Check that the identifiers in the CSV match the IDs in the configured scan paths."));
     show("table-messages", true);
@@ -1072,8 +1111,10 @@ async function setup() {
   if (query.has("top") && state.row === oldPosition) heat.scrollTop = Number(query.get("top"));
   if (state.row >= 0) revealHeatRow();
   if (!missingBookmark && query.get("focus")==="chart") focusChart();
-  if (query.get("focus")==="inspector" && !byId("open-case").hidden)
-    (rowInspector.hidden ? rowDetailsToggle : byId("open-case")).focus({preventScroll:true});
+  if (query.get("focus") === "inspector") {
+    const selected = [...byId("case-links").querySelectorAll("a")].find(link => link.dataset.case === query.get("scan"));
+    (rowInspector.hidden ? rowDetailsToggle : selected || byId("open-case")).focus({preventScroll:true});
+  }
   const scroll = Number(query.get("scroll"));
   if (query.has("scroll") && Number.isFinite(scroll)) window.scrollTo(0,scroll);
   lastWidth = Math.round(byId("chart-area").getBoundingClientRect().width);
@@ -1113,14 +1154,14 @@ byId("chart-modes").addEventListener("click",event=>{
   const mode = event.target.closest("button")?.dataset.mode;
   if (!mode || mode===state.mode) return;
   state.mode = mode;
-  controlChange(true);
+  controlChange("mode");
 });
-byId("x-field").addEventListener("change",event=>{state.x=event.target.value; controlChange();});
-byId("y-field").addEventListener("change",event=>{state.y=event.target.value; controlChange();});
-byId("group-field").addEventListener("change",event=>{state.group=event.target.value; updateGroups(); controlChange();});
+byId("x-field").addEventListener("change",event=>{state.x=event.target.value; controlChange("x");});
+byId("y-field").addEventListener("change",event=>{state.y=event.target.value; controlChange("y");});
+byId("group-field").addEventListener("change",event=>{state.group=event.target.value; updateGroups(); controlChange("group");});
 byId("metric-list").addEventListener("change",()=>{
   state.metrics = [...byId("metric-list").querySelectorAll("input:checked")].map(node=>node.value);
-  controlChange(true, 100);
+  controlChange("metrics", 100);
 });
 for (const [id,delta] of [["prev-page",-1],["next-page",1]]) {
   byId(id).addEventListener("click",()=>{
@@ -1153,12 +1194,13 @@ byId("overlap-select").addEventListener("change",event=>{
   saveState();
 });
 byId("open-overlap").addEventListener("click",()=>activate(Number(byId("overlap-select").value)));
-byId("open-case").addEventListener("click",event=>{
-  if (state.row<0) return;
-  event.currentTarget.href = caseURL(state.row,saveState("inspector"));
-  if (data.generated && event.button === 0 && !modified(event)) {
+rowInspector.addEventListener("click",event=>{
+  const link = event.target.closest("a");
+  if (!link || state.row < 0) return;
+  link.href = caseURL(link.dataset.case || data.rows[state.row].case_id, saveState("inspector", link.dataset.case));
+  if (data.generated?.state === "ready" && event.button === 0 && !modified(event)) {
     event.preventDefault();
-    void openMeasuredCase(event.currentTarget.href);
+    void openMeasuredCase(link.href);
   }
 });
 byId("preview-image").addEventListener("error",event=>{
@@ -1270,12 +1312,11 @@ try {
   const response = await fetchOk("/api/group/table?"+taskQuery(),
     workspaceOptions(workspaceKey, {headers:{"X-VoxelQC-Bootstrap":"1"}}));
   data = await response.json();
-  if (data.generated && data.generated.state !== "ready") {
+  if (data.generated && metricJobStatus(data.generated)) pollMetricJob();
+  if (!data.rows && data.generated) {
     setupTableHeader();
     show("load-status", false);
-    if (metricJobStatus(data.generated)) pollMetricJob();
   } else {
-    if (data.generated) metricJobStatus(data.generated);
     await setup();
     if (data.generated) window.addEventListener("focus", () => void checkGeneratedTable());
   }

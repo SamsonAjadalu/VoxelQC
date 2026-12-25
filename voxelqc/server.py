@@ -197,11 +197,23 @@ def create_catalog_app(catalog, state, cache_dir, *, task_names=None):
         raise ValueError(source_message)
     sources = workspace_tables(catalog)
     table_choices, table_aliases = group_table_choices(catalog, sources)
+    named_tables = getattr(catalog, "named_tables", {})
     metrics = MetricJobs(catalog, Path(cache_dir).resolve())
-    table_choices.extend(metrics.plans)
-    all_tables = [*sources, *metrics.plans]
+    # Put the scan-level measurements next to the original visit table.
+    choices = list(named_tables)
+    for task, name in metrics.by_task.items():
+        if name not in choices:
+            adjacent = [choices.index(t.name) for t in named_tables.values() if t.tasks == [task]]
+            if adjacent:
+                choices.insert(max(adjacent) + 1, name)
+    table_choices = list(dict.fromkeys([*choices, *table_choices, *metrics.plans]))
+    all_tables = list(dict.fromkeys([*named_tables, *sources, *metrics.plans]))
     for name, generated in metrics.by_task.items():
         table_aliases.setdefault(name, generated)
+    for table in sorted(named_tables.values(), key=lambda t: -len(t.dimensions)):
+        for task in table.tasks:
+            table_aliases.setdefault(task, table.name)
+    sources.update({name: table.spec for name, table in named_tables.items()})
     scope = workspace_key(catalog)
     table_paths = {name: catalog.root / spec["file"] for name, spec in sources.items()}
     if standalone:
@@ -211,7 +223,7 @@ def create_catalog_app(catalog, state, cache_dir, *, task_names=None):
     @lru_cache(maxsize=4)
     def explorer(name):
         assert_current_source()
-        result = GroupExplorer(catalog, name)
+        result = GroupExplorer(catalog, name, plan=metrics.plans.get(name))
         assert_current_source()
         return result
 
@@ -265,7 +277,8 @@ def create_catalog_app(catalog, state, cache_dir, *, task_names=None):
     def current_queue(task_name, revision):
         if task_name in metrics.plans:
             _, result = metrics.inspect(task_name)
-            return result is not None and revision == generated_explorer(task_name, result).table_revision
+            if result is not None:
+                return revision == generated_explorer(task_name, result).table_revision
         if (task_name not in table_stamps or source_stamp(table_paths[task_name]) != table_stamps[task_name]
                 or revision != explorer(task_name).table_revision):
             return False
@@ -444,7 +457,8 @@ def create_catalog_app(catalog, state, cache_dir, *, task_names=None):
         if not standalone and not request.args.get("task"):
             # A bookmark to /group opens the first explicitly configured cohort.
             # A workspace with case metadata alone can still explore that table.
-            name = next((n for n in sources if catalog.tasks[n]["kind"] == "group"), next(iter(all_tables), None))
+            name = next((n for n in sources if n not in named_tables and catalog.tasks[n]["kind"] == "group"),
+                        next(iter(all_tables), None))
             if name is None:
                 return redirect(url_for("index"))
             query = request.args.copy()
@@ -460,6 +474,8 @@ def create_catalog_app(catalog, state, cache_dir, *, task_names=None):
             assert_current_source()
             _, result = metrics.inspect(name)
             if result is None:
+                if name in named_tables:
+                    return explorer(name)
                 abort(409, "Compute the QC metrics and reload the table.")
             return generated_explorer(name, result)
         if name not in sources:
@@ -467,7 +483,8 @@ def create_catalog_app(catalog, state, cache_dir, *, task_names=None):
         return explorer(name)
 
     def generated_explorer(name, result):
-        return GroupExplorer(catalog, name, generated=result, source_path=metrics.plans[name].path)
+        plan = metrics.plans[name]
+        return GroupExplorer(catalog, name, generated=result, source_path=plan.path, plan=plan)
 
     @app.get("/api/group/table")
     def group_table():
@@ -478,14 +495,16 @@ def create_catalog_app(catalog, state, cache_dir, *, task_names=None):
             status, result = metrics.inspect(name)
             common = dict(table_choices=table_choices, active_table=name, generated=status, workspace_instance=instance)
             if result is None:
+                if name in named_tables:
+                    return jsonify(**explorer(name).payload, **common)
                 return jsonify(name=name, workspace=True, workspace_key=scope,
                                config_file=str(catalog.config), **common), 202
             return jsonify(**generated_explorer(name, result).payload, **common)
         table = selected_table().payload
         assert_current_source()
         assert_current_bindings()
-        return jsonify(**table, table_choices=table_choices,
-                       active_table=table_aliases.get(table["name"], table["name"]), workspace_instance=instance)
+        active = table["name"] if name in named_tables else table_aliases.get(table["name"], table["name"])
+        return jsonify(**table, table_choices=table_choices, active_table=active, workspace_instance=instance)
 
     @app.post("/api/metrics/job")
     def metric_job():
@@ -535,7 +554,11 @@ def create_catalog_app(catalog, state, cache_dir, *, task_names=None):
 
     @app.get("/api/metrics/export.csv")
     def metric_export():
-        return Response(metrics.export_csv(generated_result()), mimetype="text/csv",
+        result = generated_result()
+        name = request.args.get("task")
+        if name in named_tables:
+            result = generated_explorer(name, result).observations.export(result)
+        return Response(metrics.export_csv(result), mimetype="text/csv",
                         headers={"Content-Disposition":"attachment; filename=voxelqc_metrics.csv"})
 
     @app.get("/api/metrics/provenance.json")

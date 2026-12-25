@@ -11,6 +11,7 @@ function field(list, name, value) {
 }
 
 function describeFilter({filter, matched}, label) {
+  if (!filter) return `${matched.toLocaleString()} manually selected rows.`;
   const {column, match, value, min, max} = filter;
   const rule = match === "missing" ? "is missing" : match === "exact" ? `= ${value}`
     : [min && `≥ ${min}`, max && `≤ ${max}`].filter(Boolean).join(" and ");

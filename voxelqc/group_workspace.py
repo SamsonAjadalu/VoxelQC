@@ -7,6 +7,7 @@ from urllib.parse import quote
 from .catalog import WorkspaceCatalog, digest, source_stamp
 from .config import FIGURE_SUFFIXES, IDS, VOLUME_SUFFIXES
 from .group_table import MISSING_CELLS, GroupTable, is_identifier_column
+from .observation_table import ObservationTable, describe_case, provenance
 
 
 CASE_COLUMN_NAMES = (("subject", "subject_id", "participant_id", "participant", "id"),
@@ -298,10 +299,25 @@ def group_table_choices(catalog, sources):
 
 
 class GroupExplorer:
-    def __init__(self, catalog, name=None, *, generated=None, source_path=None):
+    def __init__(self, catalog, name=None, *, generated=None, source_path=None, plan=None):
         self.catalog = catalog
         self.defaults = {}
         self.generated_revision = None
+        self.observations = None
+        self.summary = {}
+        if source := getattr(catalog, "named_tables", {}).get(name):
+            self.name = name
+            observations = self.observations = ObservationTable(catalog, source, plan, generated)
+            self.table = observations.table
+            self.row_keys = observations.keys
+            self.links = [(cases[0] if len(cases) == 1 else None, None) for cases in observations.cases]
+            self.defaults = observations.defaults
+            self.summary = dict(row_unit=source.unit, match_summary=catalog.metadata_matches[name],
+                                participant_count=len({row[source.columns[0]] for row in self.table.rows
+                                                       if row[source.columns[0]].strip()}))
+            if generated:
+                self.generated_revision = generated["revision"]
+            return
         if generated is not None:
             self.name = name
             rows = generated["rows"]
@@ -309,6 +325,14 @@ class GroupExplorer:
             self.links = [(row["case_id"], None) for row in rows]
             self.row_keys = [digest(("generated-case", row["case_id"]))[:24] for row in rows]
             self.defaults = {"metrics":generated["preferred_fields"], "metric_help":generated["metric_help"]}
+            if plan:
+                self.summary = dict(row_unit="scan", participant_count=len(
+                    {item["key"][0] for item in plan.task["cases"] if item["key"][0]}))
+                details = {alias: plan.task.get("metadata_details", {}).get(field, {"source": "Metadata"})
+                           for field, alias in plan.metadata_columns.items()}
+                for field in plan.columns.values():
+                    details[field] = {**plan.help.get(field, {}), "source": "Generated"}
+                self.defaults.update(provenance(details))
             self.generated_revision = generated["revision"]
             # These columns have known semantics, even if an entire cohort has
             # an empty metric, a binary value or a constant measurement.
@@ -381,6 +405,8 @@ class GroupExplorer:
         # server's ordering cannot be applied to this browser's table.
         signature = (workspace_key(self.catalog), str(self.table.path), self.table.fields,
                      self.table.rows, self.links)
+        if self.observations is not None:
+            signature += (self.name, self.observations.cases, self.observations.status, self.row_keys)
         if self.generated_revision is not None:
             signature += (self.generated_revision,)
         return digest(signature)[:24]
@@ -392,6 +418,12 @@ class GroupExplorer:
             url = f"/api/assets/{preview}/{quote(self.catalog.assets[preview].name, safe='')}" if preview else None
             reviewable = bool(case_id and self.catalog.cases[case_id][0]["scope"] == "case")
             rows.append(dict(values=values, case_id=case_id, preview=url, row_key=key, reviewable=reviewable))
+            if self.observations is not None:
+                index = len(rows) - 1
+                rows[-1].update(cases=[describe_case(self.catalog, cid) for cid in self.observations.cases[index]],
+                                match_status=self.observations.status[index])
+            elif self.generated_revision:
+                rows[-1]["cases"] = [describe_case(self.catalog, case_id)]
         workspace = not isinstance(self.catalog, TableCatalog)
         scope = workspace_key(self.catalog)
         table_key = digest((scope, str(self.table.path.resolve()), self.name))[:24]
@@ -403,4 +435,4 @@ class GroupExplorer:
                     rows=rows, defaults=self.defaults, workspace=workspace,
                     workspace_key=scope, table_key=table_key, table_revision=self.table_revision,
                     source_file=str(self.table.path), config_file=str(self.catalog.config) if workspace else None,
-                    review_messages=self.catalog.warnings if not workspace else [])
+                    review_messages=self.catalog.warnings if not workspace else [], **self.summary)

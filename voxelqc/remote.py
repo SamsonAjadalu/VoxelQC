@@ -29,6 +29,10 @@ class RemoteError(RuntimeError):
     pass
 
 
+class JobEnded(RemoteError):
+    """The scheduler reported a terminal state for this specific allocation."""
+
+
 @contextmanager
 def stop_signals():
     """Treat a terminal or process shutdown like Ctrl+C during a remote launch."""
@@ -134,20 +138,20 @@ def sha(value):
 
 
 class RemoteLayout:
-    def __init__(self, home, version, source, dataset, contents, session_id=None, *, work_dir=None):
+    def __init__(self, home, version, source, dataset, contents, session_id=None, *, work_dir):
         self.session_id = session_id or uuid.uuid4().hex
         self.job_name = "voxelqc-" + self.session_id[:20]
         self.base = home / ".local/share/voxelqc/remote"
         self.environment = self.base / "environments" / version
         identity = sha(str(source.resolve()) + "\n" + dataset)[:24]
         # The staged YAML and its permanent copy must share a filesystem for atomic linking.
-        writable = PurePosixPath(work_dir) / ".voxelqc" if work_dir else self.base
-        workspace = writable / "workspaces" / identity
+        self.work_dir = PurePosixPath(work_dir)
+        self.private = self.work_dir / ".voxelqc"
+        workspace = self.private / "workspaces" / identity
         self.config = workspace / "configs" / (sha(contents) + ".yaml")
         self.state = workspace / "state"
-        cache = writable / "cache" if work_dir else home / ".cache/voxelqc/remote"
-        self.cache = cache / identity
-        self.session = writable / "sessions" / self.session_id
+        self.cache = self.private / "cache" / identity
+        self.session = self.private / "sessions" / self.session_id
         self.log = self.session / "server.log"
         self.job_file = self.session / "job-id"
         self.ready = self.session / "ready.json"
@@ -220,8 +224,38 @@ def ensure_environment(ssh, settings, layout, ask=input):
     return True
 
 
+def work_dir_check(layout, *, login):
+    """Exercise real file creation, writing and removal on each node before use."""
+    node = "login" if login else "compute"
+    private = q(layout.private)
+    directories = [layout.config.parent, layout.state, layout.cache, layout.session.parent]
+    script = f"""set -e
+umask 077
+work_dir_error() {{
+    printf 'Cannot use remote.work_dir %s on the {node} node (%s). Choose a private directory writable from both login and compute nodes.\\n' {q(layout.work_dir)} "$(hostname)" >&2
+    exit 1
+}}
+"""
+    if login:
+        script += f"mkdir -p -- {private} || work_dir_error\n"
+    script += f"[[ -O {private} && ! -L {private} ]] || work_dir_error\n"
+    if login:
+        script += f"mkdir -p -- {' '.join(map(q, directories))} || work_dir_error\n"
+        script += f"mkdir -- {q(layout.session)} || work_dir_error\n"
+    paths = [layout.work_dir, layout.state, layout.cache, layout.session]
+    return script + f"""for dir in {' '.join(map(q, paths))}; do
+    probe=$(mktemp "$dir/.voxelqc-write-XXXXXXXX") || work_dir_error
+    if ! printf 'test\\n' > "$probe"; then
+        rm -f -- "$probe" || true
+        work_dir_error
+    fi
+    rm -- "$probe" || work_dir_error
+done
+"""
+
+
 def batch_script(settings, layout):
-    return ("#!/bin/bash\nset -e\numask 077\n" + load_module(settings) +
+    return ("#!/bin/bash\n" + work_dir_check(layout, login=False) + load_module(settings) +
             'export PYTHONDONTWRITEBYTECODE=1\n'
             'export OMP_NUM_THREADS="$SLURM_CPUS_PER_TASK" OPENBLAS_NUM_THREADS="$SLURM_CPUS_PER_TASK"\n'
             'export MKL_NUM_THREADS="$SLURM_CPUS_PER_TASK"\n' +
@@ -230,9 +264,7 @@ def batch_script(settings, layout):
 
 
 def stage(ssh, settings, layout, contents, credentials):
-    directories = [layout.config.parent, layout.state, layout.cache, layout.session.parent]
-    ssh.shell("set -e; umask 077; mkdir -p -- " + " ".join(map(q, directories)) +
-              "; mkdir -- " + q(layout.session))
+    ssh.shell(work_dir_check(layout, login=True))
 
     def upload(path, data):
         ssh.shell(f"set -e; umask 077; set -o noclobber; cat > {q(layout.session / path)}", data=data, timeout=60)
@@ -288,11 +320,41 @@ def job_log(ssh, layout, lines=20):
 
 
 def job_failure(ssh, job, layout, state=None):
-    accounting = ssh.run(["sacct", "-n", "-X", "-P", "-j", job, "--format=JobIDRaw,State,ExitCode"], allow_failure=True)
-    records = [row for row in accounting.stdout.splitlines() if row.split("|", 1)[0] == job]
-    status = state or ("; ".join(records) if records else "no longer in the Slurm queue")
-    log = job_log(ssh, layout)
-    return RemoteError(f"Slurm job {job}: {status}.\nLog: {layout.log}" + (f"\n{log}" if log else ""))
+    # An empty queue is also possible while accounting is lagging or unavailable.
+    terminal = {"TIMEOUT", "CANCELLED", "FAILED", "COMPLETED", "OUT_OF_MEMORY", "BOOT_FAIL",
+                "DEADLINE", "NODE_FAIL", "PREEMPTED", "REVOKED"}
+    diagnostic = ""
+    if state not in terminal:
+        try:
+            result = ssh.run(["sacct", "-n", "-X", "-P", "-j", job, "--format=JobIDRaw,State,ExitCode"],
+                             allow_failure=True)
+            records = [row.split("|") for row in result.stdout.splitlines() if row.startswith(job + "|")]
+            if result.returncode:
+                diagnostic = f" Could not read Slurm accounting: {command_error(result)}"
+            elif len(records) == 1 and records[0][1].strip():
+                state = records[0][1].strip().split()[0]
+                if len(records[0]) >= 3 and records[0][2]:
+                    diagnostic = f" Exit code: {records[0][2]}."
+        except (OSError, RemoteError, subprocess.SubprocessError) as exc:
+            diagnostic = f" Could not read Slurm accounting: {exc}"
+    if state in terminal:
+        error = JobEnded
+        event = "timed out" if state == "TIMEOUT" else "ended"
+        message = f"Slurm confirmed that job {job} {event} ({state})."
+    else:
+        error = RemoteError
+        message = f"Lost contact with job {job}. Slurm has not confirmed that the job ended."
+        if state:
+            message += f" Last reported state: {state}."
+    try:
+        log = job_log(ssh, layout)
+    except (OSError, RemoteError, subprocess.SubprocessError) as exc:
+        log = f"Could not read the job log: {exc}"
+    if not log:
+        # Slurm itself opens the output file before the compute-side probe runs.
+        log = (f"No job log available. Check remote.work_dir {layout.work_dir} on the compute node. "
+               "Choose a private directory writable from both login and compute nodes.")
+    return error(f"{message}{diagnostic}\nLog: {layout.log}\n{log}")
 
 
 def ready_details(ssh, layout, job, node):
@@ -356,7 +418,7 @@ def cleanup(ssh, layout, user, job, attempted):
                 while (status := queue_status(ssh, job)) is not None and time.monotonic() < deadline:
                     time.sleep(2)
                 if status is None:
-                    print(f"Stopped Slurm job {job}.", flush=True)
+                    print(f"Slurm job {job} is no longer in the queue.", flush=True)
                 else:
                     print(f"Cancellation requested for Slurm job {job}; its last state was {status[0]}.", flush=True)
             else:
@@ -368,6 +430,17 @@ def cleanup(ssh, layout, user, job, attempted):
         ssh.run(["rm", "-f", "--", *(layout.session / name for name in ("server.key", "server.pem", "ca.pem"))])
     except (OSError, RemoteError) as exc:
         print(f"Could not remove the private session credentials at {layout.session}: {exc}", file=sys.stderr, flush=True)
+
+
+def check_session(ssh, layout, job):
+    try:
+        if not ssh.alive():
+            raise RemoteError("The SSH connection was lost.")
+        info = queue_status(ssh, job)
+    except (OSError, RemoteError, subprocess.SubprocessError) as exc:
+        raise RemoteError(f"Lost contact with job {job}. Slurm has not confirmed that the job ended. {exc}") from exc
+    if info is None or info[0] not in {"RUNNING", "SUSPENDED"}:
+        raise job_failure(ssh, job, layout, info[0] if info else None)
 
 
 async def serve_session(ssh, layout, job, details, listener, tunnel_port, context):
@@ -387,18 +460,20 @@ async def serve_session(ssh, layout, job, details, listener, tunnel_port, contex
             pass
         while True:
             await asyncio.sleep(15)
-            if not await asyncio.to_thread(ssh.alive):
-                raise RemoteError(f"The SSH connection for Slurm job {job} was lost.")
-            info = await asyncio.to_thread(queue_status, ssh, job)
-            if info is None or info[0] not in {"RUNNING", "SUSPENDED"}:
-                raise await asyncio.to_thread(job_failure, ssh, job, layout, info[0] if info else None)
+            await asyncio.to_thread(check_session, ssh, layout, job)
 
 
-def launch_remote(settings, document, source, *, root=None, port=None, ask=input):
+def launch_remote(settings, document, source, *, root=None, port=None, ask=input, command=None):
     backend = remote_document(document, root)
     contents = yaml.safe_dump(backend, sort_keys=False, allow_unicode=True)
     if not shutil.which("ssh") or not shutil.which("openssl"):
         raise RemoteError("Remote workspaces require the OpenSSH and OpenSSL command-line tools.")
+    if command is None:
+        command = ["voxelqc", str(source)]
+        if root is not None:
+            command.extend(["--root", str(root)])
+        if port is not None:
+            command.extend(["--port", str(port)])
     port = settings.local_port if port is None else port
     with stop_signals(), tempfile.TemporaryDirectory(prefix="vq-remote-", dir="/tmp") as folder, loopback_listener(port) as listener:
         local = Path(folder)
@@ -417,8 +492,7 @@ def launch_remote(settings, document, source, *, root=None, port=None, ask=input
             ssh.shell(f"test -d {q(dataset)} && test -r {q(dataset)} && test -x {q(dataset)} || "
                       f"{{ printf 'Dataset folder is unavailable: %s\\n' {q(dataset)} >&2; exit 1; }}")
             layout = RemoteLayout(home, settings.version, source, dataset, contents, work_dir=settings.work_dir)
-            if settings.work_dir:
-                print(f"Remote review state: {layout.state}", flush=True)
+            print(f"Remote review state: {layout.state}", flush=True)
             if not ensure_environment(ssh, settings, layout, ask):
                 return
             staged = True
@@ -431,6 +505,17 @@ def launch_remote(settings, document, source, *, root=None, port=None, ask=input
             asyncio.run(serve_session(ssh, layout, job, details, listener, tunnel_port, client_tls(credentials)))
         except KeyboardInterrupt:
             print("\nStopping remote workspace…", flush=True)
+        except (OSError, RemoteError, subprocess.SubprocessError) as exc:
+            if not job:
+                raise
+            if isinstance(exc, JobEnded):
+                attempted = False  # Remove credentials without trying to cancel a finished allocation.
+            raise RemoteError(
+                f"{exc}\nCopy pending notes before closing any open viewer tab.\n"
+                f"Reopen the same YAML with dataset root {dataset} and remote.work_dir {layout.work_dir}.\n"
+                f"From the same local directory, run\n  {shlex.join(command)}\n"
+                "Use the new browser link. Only reviews that reached the server can be restored."
+            ) from exc
         finally:
             try:
                 if staged:

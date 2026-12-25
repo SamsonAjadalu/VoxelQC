@@ -29,7 +29,9 @@ npm test
 
 The browser suite starts a loopback server with a temporary dataset and review database. Set `VOXELQC_TEST_PORT` if its port is occupied. Run `npm run build` after changing the NiiVue integration.
 
-The remote workflow tests use simulated SSH and Slurm commands and a local, mutually authenticated TLS relay with the actual viewer. They require the `openssl` command. The live Narval acceptance test uses a synthetic workspace on the cluster. Check first-launch installation and decline, reuse on a second launch, cancellation, and independent review records for two approved accounts.
+The remote tests use simulated SSH and Slurm commands, local shell write probes and a mutually authenticated TLS relay with the actual viewer. They require Bash and `openssl`. Run `.venv/bin/python -m pytest -q tests/test_remote.py` and `npx playwright test tests/remote-transport.spec.js` to check startup, an offline save, a lost reply after a committed save and recovery in a fresh viewer process.
+
+For live acceptance on Narval, use synthetic data and two approved accounts with separate private work directories. Check first-launch decline, installation and reuse, then verify that both reviewers can save different decisions for the same case. Let a short allocation expire and check the terminal reports the scheduler state. Relaunch with the printed command and confirm the original decision and notes return for that account. Use Ctrl+C to stop the new job and check cancellation.
 
 ## Check dependency compatibility
 

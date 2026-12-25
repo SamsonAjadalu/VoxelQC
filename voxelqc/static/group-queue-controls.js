@@ -1,6 +1,7 @@
+import {queueCandidates, showTasks, showPreview, exportQueue} from "./group-queue-preview.js";
 import {categoryValue, identifierText, parseNumber} from "./chart-values.js";
 import {fetchOk, workspaceOptions} from "./http.js";
-import {saveReviewQueue} from "./group-review-queue.js";
+import {saveReviewQueue, loadReviewQueue} from "./group-review-queue.js";
 
 const byId = id => document.getElementById(id);
 const fields = ["column", "match", "value", "min", "max"];
@@ -10,33 +11,6 @@ const unescaped = {"\\":"\\", r:"\r", n:"\n"};
 const displayValue = value => value.replace(/[\\\r\n]/g, char => escaped[char]);
 const exactValue = value => value.replace(/\\([\\rn])/g, (_, char) => unescaped[char]);
 
-function csvCell(raw) {
-  const value = String(raw ?? "");
-  // Preserve numeric values, and keep spreadsheet formula-like text inert.
-  const text = /^[\s\uFEFF]*[=+@＝＋＠－-]|^[\t\r\n]/.test(value) && parseNumber(value) === null ? "'" + value : value;
-  return `"${text.replaceAll('"', '""')}"`;
-}
-
-function exportRows(data, rows, reviews) {
-  const fields = data.fields.map(field => field.name);
-  const reviewFields = ["row", "case_id", "status", "reason", "notes"];
-  let prefix = "review_";
-  while (reviewFields.some(field => fields.includes(prefix + field))) prefix = "_" + prefix;
-  const lines = [[...reviewFields.map(field => prefix + field), ...fields]];
-  for (const index of rows) {
-    const {values, case_id: id, reviewable} = data.rows[index];
-    const review = reviewable !== false ? reviews[id] : undefined;
-    const activeFlag = review?.status === "Flagged";
-    lines.push([index + 1, id, id ? reviewable === false ? "Inspection only" : review?.status || "Unreviewed" : "No linked case",
-      activeFlag ? review.reason : "", activeFlag ? review.notes : "", ...fields.map(field => values[field])]);
-  }
-  const blob = new Blob([lines.map(row => row.map(csvCell).join(",")).join("\r\n") + "\r\n"], {type: "text/csv;charset=utf-8"});
-  const url = URL.createObjectURL(blob);
-  const link = Object.assign(document.createElement("a"), {href: url, download: "voxelqc_review_queue.csv"});
-  link.click();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
-
 export function createGroupQueue(data, query, label, {onLaunch, onChange}) {
   const details = byId("review-queue");
   const form = byId("queue-filter");
@@ -44,6 +18,9 @@ export function createGroupQueue(data, query, label, {onLaunch, onChange}) {
   const suggestions = byId("queue-values");
   const whitespaceHint = byId("queue-whitespace");
   const open = byId("queue-open"), download = byId("queue-export"), clear = byId("queue-clear");
+  const resume = byId("queue-resume"), choices = byId("queue-choices");
+  const pick = byId("queue-pick"), selection = byId("queue-selection");
+  const selectionKey = "voxelqc.group.selection." + data.table_key;
   const summary = byId("queue-summary"), message = byId("queue-message");
   const columns = new Set(data.fields.map(field => field.name));
   const metrics = new Set(data.fields.filter(field => field.kind === "metric").map(field => field.name));
@@ -54,7 +31,10 @@ export function createGroupQueue(data, query, label, {onLaunch, onChange}) {
   const cellText = (value, column) => identifiers.has(column) ? (value ?? "") : (value ?? "").trim();
   const hasInspectionOnly = data.rows.some(row => row.case_id && row.reviewable === false);
   let filter, matches, entries = [], dirty = false, checking = false, stale = "";
-  let filterVersion = 0;
+  let filterVersion = 0, candidates, reviews, pending, manualToken, resumeToken, resumeCase;
+  let tasks = new Set();
+  const needsChoice = () => candidates?.tasks.size > 1 && !tasks.size;
+  const isManual = () => Boolean(!filter && matches?.size);
   const setMessage = text => { message.textContent = stale || text; };
 
   controls.column.add(new Option("Choose a column", ""));
@@ -90,9 +70,13 @@ export function createGroupQueue(data, query, label, {onLaunch, onChange}) {
     }
   }
   function updateActions() {
-    open.disabled = dirty || checking || stale || !entries.length;
-    download.disabled = dirty || checking || stale || !matches?.size;
-    clear.disabled = !filter && !dirty;
+    open.disabled = dirty || checking || stale || !entries.length || !reviews;
+    resume.disabled = open.disabled;
+    resume.hidden = !resumeCase;
+    download.disabled = dirty || checking || stale || !matches?.size || needsChoice();
+    clear.disabled = !matches && !dirty;
+    selection.hidden = !isManual();
+    if (isManual()) selection.textContent = `Preview queue (${matches.size.toLocaleString()})`;
   }
   function apply(next) {
     const {column, match, value, min, max} = next;
@@ -105,30 +89,115 @@ export function createGroupQueue(data, query, label, {onLaunch, onChange}) {
     }
     filter = {...blank, column, match, ...(match === "range" ? {min, max} : match === "exact" ? {value} : {})};
     matches = new Set();
-    const byCase = new Map();
     for (const [index, row] of data.rows.entries()) {
       const cell = cellText(row.values[column], column);
       const measurement = match === "range" ? parseNumber(cell) : null;
       const included = match === "exact" ? cell === value : match === "missing" ? missing(cell, column) :
         measurement !== null && measurement >= lower && measurement <= upper;
-      if (!included) continue;
-      matches.add(index);
-      if (row.case_id && row.reviewable !== false && row.row_key && !byCase.has(row.case_id)) {
-        byCase.set(row.case_id, {id: row.case_id, key: row.row_key, row: index});
-      }
+      if (included) matches.add(index);
     }
-    entries = [...byCase.values()];
-    dirty = false;
-    summary.textContent = `${matches.size.toLocaleString()} matching rows · ${entries.length.toLocaleString()} ${hasInspectionOnly ? "reviewable" : "linked"} cases. Charts keep all rows for reference.`;
+  }
+  function preview() {
+    showPreview(data, entries, candidates?.unresolved || [], reviews, needsChoice());
+  }
+  function chooseTasks() {
+    entries = candidates.tasks.size < 2 ? candidates.entries : candidates.entries.filter(entry => tasks.has(entry.task));
+    preview();
     updateActions();
   }
-
-  if (query.has("queue_column")) {
+  function rebuild(restore = false) {
+    filterVersion++;
+    dirty = false;
+    resumeCase = resumeToken = undefined;
+    candidates = queueCandidates(data, matches);
+    tasks = new Set(restore ? query.getAll("queue_for").filter(task => candidates.tasks.has(task)) : []);
+    showTasks(candidates.tasks, tasks);
+    const count = candidates.entries.length.toLocaleString();
+    const selected = isManual() ? "selected" : "matching";
+    const rowLabel = data.row_unit && matches.size === 1 ? "row" : "rows";
+    const caseLabel = data.row_unit && candidates.entries.length === 1 ? "case" : "cases";
+    summary.textContent = `${matches.size.toLocaleString()} ${selected} ${rowLabel} · ${count} ${hasInspectionOnly ? "reviewable" : "linked"} ${caseLabel}. Charts keep all rows for reference.`;
+    chooseTasks();
+    if (restore && query.has("queue_resume")) {
+      const id = query.get("queue_case"), token = query.get("queue_resume");
+      const saved = loadReviewQueue(new URLSearchParams({case:id, review_queue:token,
+        workspace_key:data.workspace_key, queue_revision:data.table_revision}));
+      // Reject a stale order, even if a changed filter still has the same size.
+      const order = saved && [...saved.values()];
+      if (order?.length === entries.length && order.every(({id, key}, i) => entries[i].id === id && entries[i].key === key)) {
+        resumeCase = entries.find(entry => entry.id === id);
+        resumeToken = token;
+        updateActions();
+      }
+    }
+    if (filter || !reviews) checkDecisions();
+  }
+  function checkDecisions() {
+    if (!candidates?.entries.length || pending || stale) return;
+    reviews = undefined;
+    updateActions();
+    preview();
+    pending = checkQueue(true).then(result => {
+      reviews = result.reviews;
+      preview();
+    }).catch(error => {
+      if (error.status === 409) stale = error.message;
+      setMessage("Could not check saved decisions. " + error.message);
+      byId("queue-preview").hidden = true;
+      byId("queue-scans").hidden = true;
+    }).finally(() => {
+      pending = undefined;
+      updateActions();
+    });
+  }
+  window.addEventListener("focus", () => {
+    if (details.open && !checking) checkDecisions();
+  });
+  function resetForm() {
+    for (const field of fields) controls[field].value = blank[field];
+    updateControls();
+  }
+  function toggleRow(index) {
+    if (filter || dirty) resetForm();
+    filter = undefined;
+    matches ??= new Set();
+    if (matches.has(index)) matches.delete(index);
+    else matches.add(index);
+    if (!matches.size) {
+      resetSelection();
+      return;
+    }
+    setMessage("");
+    // Positions only have meaning in this exact table revision. Store them
+    // in the tab, keeping potentially large selections out of shared links.
+    try {
+      manualToken = crypto.randomUUID();
+      sessionStorage.setItem(selectionKey, JSON.stringify({token:manualToken,
+        revision:data.table_revision, rows:[...matches]}));
+    } catch {
+      manualToken = undefined;
+      setMessage("This browser cannot remember the selection after navigation.");
+    }
+    rebuild();
+    onChange();
+  }
+  if (query.has("queue_column") || query.has("queue_selection")) {
     details.open = true;
     try {
       if (query.get("queue_table") !== data.table_key) throw new Error("This filter belongs to another table.");
-      apply(Object.fromEntries(fields.map(field => [field, query.get("queue_" + field) ?? blank[field]])));
-      for (const field of fields) controls[field].value = field === "value" ? displayValue(filter[field]) : filter[field];
+      if (query.has("queue_selection")) {
+        const saved = JSON.parse(sessionStorage.getItem(selectionKey));
+        if (saved?.token !== query.get("queue_selection") || saved.revision !== data.table_revision ||
+            !Array.isArray(saved.rows) || !saved.rows.every(i => Number.isSafeInteger(i) && data.rows[i])) {
+          throw new Error("This selection is unavailable. Select rows again in the current table.");
+        }
+        manualToken = saved.token;
+        matches = new Set(saved.rows);
+      } else {
+        apply(Object.fromEntries(fields.map(field => [field, query.get("queue_" + field) ?? blank[field]])));
+        for (const field of fields) controls[field].value = field === "value" ? displayValue(filter[field]) : filter[field];
+      }
+      rebuild(true);
     } catch (error) {
       setMessage(error.message);
     }
@@ -147,27 +216,55 @@ export function createGroupQueue(data, query, label, {onLaunch, onChange}) {
     event.preventDefault();
     try {
       apply(readControls());
-      filterVersion++;
+      rebuild();
       setMessage("");
       onChange();
     } catch (error) {
       setMessage(error.message);
     }
   });
-  clear.addEventListener("click", () => {
+  function resetSelection() {
     filterVersion++;
-    filter = undefined;
-    matches = undefined;
+    filter = matches = candidates = resumeCase = resumeToken = manualToken = undefined;
     entries = [];
+    tasks.clear();
     dirty = false;
-    for (const field of fields) controls[field].value = blank[field];
-    updateControls();
+    resetForm();
+    showTasks(new Map(), tasks);
+    preview();
     updateActions();
     setMessage("");
     summary.textContent = "Choose a column to select runs for review.";
-    controls.column.focus();
     onChange();
+  }
+  clear.addEventListener("click", () => {
+    resetSelection();
+    controls.column.focus();
   });
+  pick.addEventListener("click", () => {
+    const active = pick.getAttribute("aria-pressed") !== "true";
+    pick.setAttribute("aria-pressed", String(active));
+    byId("pick-help").hidden = !active;
+    byId("open-overlap").textContent = active ? "Toggle selected row" : "Open selected row";
+  });
+  selection.addEventListener("click", () => {
+    details.open = true;
+    details.querySelector("summary").focus();
+    details.scrollIntoView({block:"start"});
+  });
+  function taskChange() {
+    filterVersion++;
+    resumeCase = resumeToken = undefined;
+    tasks = new Set([...choices.querySelectorAll("input:checked")].map(node => node.value));
+    chooseTasks();
+    onChange();
+  }
+  choices.addEventListener("change", taskChange);
+  byId("queue-all").addEventListener("click", () => {
+    for (const input of choices.querySelectorAll("input")) input.checked = true;
+    taskChange();
+  });
+  byId("queue-scans").addEventListener("toggle", preview);
   async function checkQueue(includeReviews) {
     const params = new URLSearchParams({table_key:data.table_key, table_revision:data.table_revision});
     const task = query.get("task");
@@ -176,15 +273,18 @@ export function createGroupQueue(data, query, label, {onLaunch, onChange}) {
     return (await fetchOk("/api/group/queue?" + params, workspaceOptions(data.workspace_key,
       {signal:AbortSignal.timeout(30_000)}, data.workspace_instance))).json();
   }
-  open.addEventListener("click", async () => {
+  async function launch(resuming) {
     const version = filterVersion;
     checking = true;
     updateActions();
     try {
       await checkQueue(false);
       if (version !== filterVersion) return;
-      const token = saveReviewQueue(data.workspace_key, entries);
-      onLaunch(entries[0].row, token);
+      if (!resuming) {
+        resumeToken = saveReviewQueue(data.workspace_key, entries, data.table_revision);
+        resumeCase = entries[0];
+      }
+      onLaunch(resumeCase, resumeToken);
     } catch (error) {
       if (error.status === 409) stale = error.message;
       setMessage("Could not start the queue. " + error.message);
@@ -192,16 +292,17 @@ export function createGroupQueue(data, query, label, {onLaunch, onChange}) {
       checking = false;
       updateActions();
     }
-  });
+  }
+  open.addEventListener("click", () => launch(false));
+  resume.addEventListener("click", () => launch(true));
   download.addEventListener("click", async () => {
-    const selected = [...matches];
     const version = filterVersion;
     checking = true;
     updateActions();
     try {
       const {reviews} = await checkQueue(true);
       if (version !== filterVersion) return;
-      exportRows(data, selected, reviews);
+      exportQueue(data, entries, candidates.unresolved, reviews);
       if (!dirty) setMessage("Queue CSV downloaded.");
     } catch (error) {
       if (error.status === 409) stale = error.message;
@@ -213,16 +314,27 @@ export function createGroupQueue(data, query, label, {onLaunch, onChange}) {
   });
 
   return {
+    toggleRow,
+    checkCurrent:() => checkQueue(false),
+    isManual,
+    picking:() => pick.getAttribute("aria-pressed") === "true",
     report() {
-      if (filter) return {filter, matched: matches.size};
+      if (matches) return {filter, matched: matches.size};
     },
     matches(index) {
       return matches?.has(index);
     },
     writeURL(params) {
-      if (!filter) return;
+      if (!matches) return;
       params.set("queue_table", data.table_key);
-      for (const field of fields) if (filter[field]) params.set("queue_" + field, filter[field]);
+      if (filter) {
+        for (const field of fields) if (filter[field]) params.set("queue_" + field, filter[field]);
+      } else if (manualToken) params.set("queue_selection", manualToken);
+      for (const name of tasks) params.append("queue_for", name);
+      if (resumeCase) {
+        params.set("queue_resume", resumeToken);
+        params.set("queue_case", resumeCase.id);
+      }
     },
     highlight(...charts) {
       for (const chart of charts) {

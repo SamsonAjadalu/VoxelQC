@@ -1,4 +1,5 @@
 const maxChoices = 1000;
+const linkedRow = row => Boolean(row.case_id || row.cases?.length);
 
 // Search changes the choices in the inspector. The charts still use the full table.
 export function createRowPicker(data, label, address, initialRow) {
@@ -9,7 +10,7 @@ export function createRowPicker(data, label, address, initialRow) {
   const feedback = document.getElementById("row-matches");
   const range = document.getElementById("row-picker-range");
   const categoryNames = data.fields.filter(f => f.kind === "category").map(f => f.name);
-  const linkedCount = data.rows.filter(row => row.case_id).length;
+  const linkedCount = data.rows.filter(linkedRow).length;
   document.getElementById("linked-filter").hidden = linkedCount === 0 || linkedCount === data.rows.length;
   let currentRow = -1;
   let searchIndex;
@@ -42,7 +43,7 @@ export function createRowPicker(data, label, address, initialRow) {
     extraChoice = undefined;
     const options = document.createDocumentFragment();
     for (const [index, row] of data.rows.entries()) {
-      if (linked.checked && !row.case_id) continue;
+      if (linked.checked && !linkedRow(row)) continue;
       if (rowNumber !== null && index + 1 !== rowNumber) continue;
       if (rowNumber === null && words.some(word => !searchIndex[index].includes(word))) continue;
       matches.add(index);
