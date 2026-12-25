@@ -13,8 +13,9 @@ class RemoteSettings:
     account: str | None = None
     time: str = "02:00:00"
     cpus: int = 2
-    memory: str = "4G"
+    memory: str | None = None
     python_module: str | None = "python/3.12"
+    work_dir: str | None = None
 
 
 def remote_settings(value):
@@ -22,7 +23,7 @@ def remote_settings(value):
         return None
     if not isinstance(value, dict):
         raise ValueError("remote requires a mapping or false")
-    unknown = value.keys() - {"enabled", "host", "version", "local_port", "account", "time", "cpus", "memory", "python_module"}
+    unknown = value.keys() - {"enabled", "host", "version", "local_port", "account", "time", "cpus", "memory", "python_module", "work_dir"}
     if unknown:
         raise ValueError(f"remote has unexpected keys: {sorted(unknown)}")
     enabled = value.get("enabled", True)
@@ -46,14 +47,17 @@ def remote_settings(value):
     walltime = matches("time", r"(?:\d+-)?\d+:[0-5]\d:[0-5]\d", "02:00:00")
     if not any(int(part) for part in re.split("[:-]", walltime)):
         raise ValueError("remote.time must be positive")
-    memory = matches("memory", r"[1-9]\d*[KMGT]", "4G")
+    memory = matches("memory", r"[1-9]\d*[KMGT]", optional=True)
     module = matches("python_module", r"[A-Za-z0-9][A-Za-z0-9_.+/-]*", "python/3.12", optional=True)
+    work_dir = matches("work_dir", r"/[^%\x00-\x1f]+", optional=True)
+    if work_dir and (".." in PurePosixPath(work_dir).parts or work_dir.startswith("//")):
+        raise ValueError("remote.work_dir must be an absolute cluster directory without '..'")
     port, cpus = value.get("local_port", 0), value.get("cpus", 2)
     if type(port) is not int or not 0 <= port <= 65535:
         raise ValueError("remote.local_port must be an integer from 0 to 65535")
     if type(cpus) is not int or cpus < 1:
         raise ValueError("remote.cpus must be a positive integer")
-    return RemoteSettings(host, version, port, account, walltime, cpus, memory, module)
+    return RemoteSettings(host, version, port, account, walltime, cpus, memory, module, work_dir)
 
 
 def remote_document(document, root=None):

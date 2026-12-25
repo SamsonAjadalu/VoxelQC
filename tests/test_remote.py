@@ -33,6 +33,7 @@ def workspace():
 @pytest.mark.parametrize("overrides", [
     {"host":"-oProxyCommand=bad"}, {"host":"user@host; bad"}, {"version":">=0.1.1"},
     {"local_port":True}, {"local_port":65536}, {"cpus":0}, {"memory":"4G; bad"},
+    {"work_dir":"relative"}, {"work_dir":"/data/../wrong"}, {"work_dir":"/scratch/%j"},
     {"time":"0:00:00"}, {"enabled":"yes"}, {"password":"secret"},
 ])
 def test_remote_configuration_rejects_invalid_settings(overrides):
@@ -176,6 +177,20 @@ def fake_launcher(monkeypatch):
     return cluster, served
 
 
+def test_compute_writable_directory_and_explicit_memory(tmp_path, fake_launcher):
+    cluster, served = fake_launcher
+    document = workspace()
+    document["remote"].update(work_dir="/scratch/reviewer", memory="8G")
+    settings = remote_settings(document["remote"])
+    remote.launch_remote(settings, document, tmp_path / "workspace.yaml", ask=lambda _: "yes")
+    layout, = served
+    for path in (layout.state, layout.session, layout.cache, layout.config, layout.log):
+        assert path.is_relative_to("/scratch/reviewer/.voxelqc")
+    assert layout.environment.is_relative_to("/home/reviewer")
+    submit = next(cmd for kind, cmd, *_ in cluster.commands if kind == "shell" and "sbatch --parsable" in cmd)
+    assert "--mem=8G" in submit and f"--output={layout.log}" in submit
+
+
 def test_decline_then_install_and_reuse_private_workspace(tmp_path, fake_launcher, capsys):
     cluster, served = fake_launcher
     document = workspace()
@@ -206,6 +221,7 @@ def test_decline_then_install_and_reuse_private_workspace(tmp_path, fake_launche
     assert "exec" in batch and "remote_worker" not in batch
     assert subprocess.run(["bash", "-n"], input=batch, text=True, capture_output=True).returncode == 0
     submit = next(command[1] for command in cluster.commands if command[0] == "shell" and "sbatch --parsable" in command[1])
+    assert "--mem=" not in submit
     assert "--account=def-lab" in submit and "--cpus-per-task=2" in submit
     assert ("forward", "10.20.0.2", 41321) in cluster.commands
     assert any(command[0] == "run" and command[1] == ["scancel", cluster.job] for command in cluster.commands)

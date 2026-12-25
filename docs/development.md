@@ -31,6 +31,26 @@ The browser suite starts a loopback server with a temporary dataset and review d
 
 The remote workflow tests use simulated SSH and Slurm commands and a local, mutually authenticated TLS relay with the actual viewer. They require the `openssl` command. The live Narval acceptance test uses a synthetic workspace on the cluster. Check first-launch installation and decline, reuse on a second launch, cancellation, and independent review records for two approved accounts.
 
+## Check dependency compatibility
+
+The development lock reproduces a known environment. The wheel uses the runtime ranges in `pyproject.toml`. Check both ends of those ranges in fresh environments. Use Python 3.12 for the oldest supported wheels. Newer Python versions can require newer dependencies.
+
+```sh
+work=$(mktemp -d)
+uv pip compile pyproject.toml --python 3.12 --resolution lowest-direct --no-deps --only-binary :all: -o "$work/minimum.txt"
+uv venv --python 3.12 "$work/minimum"
+uv pip install --python "$work/minimum/bin/python" --only-binary :all: -c "$work/minimum.txt" -r pyproject.toml pytest
+uv pip check --python "$work/minimum/bin/python"
+"$work/minimum/bin/python" -m pytest -q tests
+
+uv venv --python 3.14 "$work/current"
+uv pip install --python "$work/current/bin/python" --only-binary :all: -r pyproject.toml pytest
+uv pip check --python "$work/current/bin/python"
+"$work/current/bin/python" -m pytest -q tests
+```
+
+When changing a compiled dependency, also check mixed versions. For example, test the oldest supported Matplotlib and NiBabel with the newest supported NumPy. Verify the same wheel on the cluster with its normal package sources.
+
 ## Build and verify a wheel
 
 With uv, Node.js 24, and npm installed, build the wheel from the checkout.

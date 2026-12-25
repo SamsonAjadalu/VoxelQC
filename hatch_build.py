@@ -12,7 +12,7 @@ from hatchling.metadata.plugin.interface import MetadataHookInterface
 
 
 def __getattr__(name):
-    # Delegate the other PEP 517 and editable-install hooks to the pinned backend.
+    # Delegate the other PEP 517 and editable-install hooks to the build backend.
     if name in hatchling_backend.__all__:
         return getattr(hatchling_backend, name)
     raise AttributeError(name)

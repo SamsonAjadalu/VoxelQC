@@ -134,17 +134,20 @@ def sha(value):
 
 
 class RemoteLayout:
-    def __init__(self, home, version, source, dataset, contents, session_id=None):
+    def __init__(self, home, version, source, dataset, contents, session_id=None, *, work_dir=None):
         self.session_id = session_id or uuid.uuid4().hex
         self.job_name = "voxelqc-" + self.session_id[:20]
         self.base = home / ".local/share/voxelqc/remote"
         self.environment = self.base / "environments" / version
         identity = sha(str(source.resolve()) + "\n" + dataset)[:24]
-        workspace = self.base / "workspaces" / identity
+        # The staged YAML and its permanent copy must share a filesystem for atomic linking.
+        writable = PurePosixPath(work_dir) / ".voxelqc" if work_dir else self.base
+        workspace = writable / "workspaces" / identity
         self.config = workspace / "configs" / (sha(contents) + ".yaml")
         self.state = workspace / "state"
-        self.cache = home / ".cache/voxelqc/remote" / identity
-        self.session = self.base / "sessions" / self.session_id
+        cache = writable / "cache" if work_dir else home / ".cache/voxelqc/remote"
+        self.cache = cache / identity
+        self.session = writable / "sessions" / self.session_id
         self.log = self.session / "server.log"
         self.job_file = self.session / "job-id"
         self.ready = self.session / "ready.json"
@@ -255,8 +258,10 @@ def job_id_from(output, *, optional=False):
 
 def submit(ssh, settings, layout):
     args = ["sbatch", "--parsable", "--nodes=1", "--ntasks=1", f"--cpus-per-task={settings.cpus}",
-            f"--mem={settings.memory}", f"--time={settings.time}", f"--job-name={layout.job_name}",
+            f"--time={settings.time}", f"--job-name={layout.job_name}",
             "--no-requeue", f"--chdir={layout.session}", f"--output={layout.log}", f"--error={layout.log}"]
+    if settings.memory:
+        args.append(f"--mem={settings.memory}")
     if settings.account:
         args.append(f"--account={settings.account}")
     args.append(str(layout.session / "batch.sh"))
@@ -411,7 +416,9 @@ def launch_remote(settings, document, source, *, root=None, port=None, ask=input
             dataset = backend["dataset"]["root"]
             ssh.shell(f"test -d {q(dataset)} && test -r {q(dataset)} && test -x {q(dataset)} || "
                       f"{{ printf 'Dataset folder is unavailable: %s\\n' {q(dataset)} >&2; exit 1; }}")
-            layout = RemoteLayout(home, settings.version, source, dataset, contents)
+            layout = RemoteLayout(home, settings.version, source, dataset, contents, work_dir=settings.work_dir)
+            if settings.work_dir:
+                print(f"Remote review state: {layout.state}", flush=True)
             if not ensure_environment(ssh, settings, layout, ask):
                 return
             staged = True

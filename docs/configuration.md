@@ -46,12 +46,13 @@ The job uses Slurm on a compute node. After discovery finishes, VoxelQC opens th
 | `host`, `version` | SSH host or SSH config alias and an exact published VoxelQC version. |
 | `local_port` | Preferred browser port on the reviewer's computer. Omit it or set 0 for an available port. The CLI `--port` can override it. |
 | `account` | Slurm allocation, when your account requires an explicit selection. |
-| `time`, `cpus`, `memory` | Slurm wall time, CPU cores and memory. Defaults are 2 hours, 2 CPU cores and 4 GB. |
+| `time`, `cpus`, `memory` | Slurm wall time, CPU cores and memory. Defaults are 2 hours, 2 CPU cores and the scheduler’s memory allocation. Omit `memory` on clusters that reject explicit memory requests. |
+| `work_dir` | Optional absolute, private directory writable from both login and compute nodes. Use it when compute nodes have read-only home directories. |
 | `python_module` | Python environment module on the cluster, default `python/3.12`. Set it to the module your cluster provides, or null to use Python already available there. |
 
 Use an absolute dataset root on the cluster. A supplied `--root` also needs to be an absolute cluster path. Set `remote: false` or `remote.enabled: false` to use the normal local launch.
 
-Each reviewer has private review state and cache directories under their cluster account. Reopen the same local YAML path and dataset root to resume reviews. The launcher saves the staged configuration and Slurm log under `~/.local/share/voxelqc/remote` and caches generated assets under `~/.cache/voxelqc/remote`. The local `--state` and `--cache` options apply to local workspaces.
+Reopen the same local YAML path with the same dataset root and work directory to resume reviews. The launcher stores the Python environment in `~/.local/share/voxelqc/remote`. By default it also stores staged configurations, reviews and session logs there and caches images under `~/.cache/voxelqc/remote`. Setting `work_dir` puts staged configurations, reviews, sessions and caches under `<work_dir>/.voxelqc/`. Changing it starts a separate review history. Choose persistent storage when available. If only scratch is writable, export reviews before the cluster purges scratch. The local `--state` and `--cache` options apply to local workspaces.
 
 Slurm queue status appears in the terminal while waiting. The terminal also prints the job ID and log path. Keep the command running during review. Ctrl+C cancels the session's Slurm job, removes its session credentials and closes the SSH connection. If the connection drops before cancellation completes, the terminal reports the job ID so its status can be checked on the cluster.
 
