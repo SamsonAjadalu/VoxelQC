@@ -168,6 +168,45 @@ test("the no-config CLI discovers files, previews missing layers, and opens the 
   }
 });
 
+test("the editor cannot start a blank workspace while loading or after a failed draft", async ({page}) => {
+  const root = mkdtempSync(join(tmpdir(), "voxelqc-draft-test-"));
+  const {start, stop} = builderServer();
+  const arrived = Promise.withResolvers(), release = Promise.withResolvers();
+  const find = page.locator("#find-files");
+  const pattern = "**/api/builder/draft";
+  try {
+    const url = await start(["tests/serve_builder.py", root, "existing"]);
+    const config = join(root, "workspace.yaml");
+    const original = readFileSync(config, "utf8");
+    await page.route(pattern, async route => {
+      arrived.resolve();
+      await release.promise;
+      await route.abort();
+    });
+    await page.goto(url + "/workspace/edit", {waitUntil:"commit"});
+    await arrived.promise;
+    await expect(find).toBeDisabled({timeout:1000});
+    await find.evaluate(button => {button.click(); button.click();});
+    release.resolve();
+    await expect(page.locator("#edit-status")).toContainText("Reload");
+    await expect(find).toBeDisabled();
+    await expect(page.locator("#task-setup")).toBeHidden();
+    await expect(page.locator("#cancel-edit")).toBeEnabled();
+    await page.unroute(pattern);
+    await page.reload();
+    await expect(page.locator("#task-name")).toHaveValue("Anatomy QC");
+    await expect(find).toBeEnabled();
+    await page.locator("#preview-workspace").click();
+    await page.locator("#save-workspace").click();
+    await expect(page.locator("#task")).toHaveValue("Anatomy QC");
+    expect(readFileSync(config, "utf8")).toBe(original);
+  } finally {
+    release.resolve();
+    await stop();
+    rmSync(root, {recursive:true, force:true});
+  }
+});
+
 test("edit a running YAML workspace, cancel or save, retain reviews and reject stale tabs", async ({page}) => {
   test.setTimeout(90000);
   const root = mkdtempSync(join(tmpdir(), "voxelqc-editor-test-"));

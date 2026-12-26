@@ -20,7 +20,7 @@ from .config import mosaic
 from .group_table import spreadsheet_row
 from .group_workspace import GroupExplorer, TableCatalog, group_table_choices, workspace_key, workspace_tables
 from .imaging import (Cache, geometry, header, image_identity, image_values, named_geometry, series_frame, settings_for,
-                      validate_layer_settings, validate_payload, version, wide_integer)
+                      png_ok, validate_layer_settings, validate_payload, version, wide_integer)
 from .metric_jobs import MetricJobs
 from .pipeline_flags import workspace_flags
 from .ratings import rating_export_columns, rating_export_values
@@ -105,11 +105,15 @@ def check_review_image(stamp):
         try:
             if ElementTree.parse(path).getroot().tag.split("}")[-1] != "svg":
                 raise ValueError("Invalid SVG image")
-        except ElementTree.ParseError as exc:
+        except (ElementTree.ParseError, LookupError) as exc:
             raise ValueError("Invalid SVG image") from exc
     else:
-        with Image.open(path) as image:
-            image.verify()
+        if path.suffix.lower() == ".png":
+            if not png_ok(path):
+                raise ValueError("Incomplete or invalid PNG image")
+        else:
+            with Image.open(path) as image:
+                image.verify()
         with Image.open(path) as image:
             image.load()
 

@@ -159,6 +159,42 @@ def test_sparse_assets_use_bare_directories_identified_by_filename_entities(tmp_
     assert cases[0]["figures"] and not cases[1]["figures"]
 
 
+@pytest.mark.parametrize("folder, entity, report", [
+    ("01", "ses-01", "{session}"),
+    ("01", "run-01", "{run}"),
+    ("ses-A/01", "ses-A_run-01", "ses-{session}/{run}"),
+    ("Baseline/01", "ses-Baseline_run-01", "{session}/{run}"),
+])
+def test_discovery_avoids_sharing_sparse_reports_across_visits_or_runs(tmp_path, folder, entity, report):
+    # 003 has a report but no scan to identify the bare folder. A second,
+    # coarser suggestion would also match 001's report and show it on 02.
+    files = [f"sub-001/{folder}/sub-001_{entity}_T1w.nii.gz",
+             f"sub-001/{folder[:-2]}02/sub-001_{entity[:-2]}02_T1w.nii.gz",
+             f"sub-001/{folder}/report.png", f"sub-003/{folder}/report.png"]
+    for relative in files:
+        path = tmp_path / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    suggestions, _ = suggested_paths(files)
+    expected = f"sub-{{subject}}/{report}/report.png"
+    for rows in (suggestions, suggested_paths(reversed(files))[0]):
+        assert [(r["path"], r["count"]) for r in rows if r["kind"] == "figure"] == [(expected, 2)]
+    scan = next(row["path"] for row in suggestions if row["kind"] == "image")
+    builder = WorkspaceBuilder(tmp_path, tmp_path / "state", tmp_path / "cache")
+    client = Client(builder, Response)
+    headers = {"X-VoxelQC-Builder":builder.token}
+    task = {"name":"Anatomy", "underlay":"i", "files":[
+        {"key":"i", "kind":"image", "name":"MRI", "path":scan},
+        {"key":"f", "kind":"figure", "name":"Report", "path":expected}]}
+    preview = preview_edit(client, headers, {"root":str(tmp_path), "tasks":[task]})
+    assert preview["tasks"][0]["roles"][1]["matched"] == 1
+    config = tmp_path / "workspace.yaml"
+    save = client.post("/api/builder/save", headers=headers, json={"token":preview["token"], "path":str(config)})
+    assert save.status_code == 200
+    first, second = Catalog(config).tasks["Anatomy"]["cases"]
+    assert first["figures"] and not second["figures"]
+
+
 @pytest.mark.parametrize("reference", ["templates", "study-reference"])
 def test_fixed_reference_overlapping_subject_pattern_is_shown_and_excluded(tmp_path, reference):
     files = [f"{folder}/T1.nii.gz" for folder in ("001", "002", reference)]
@@ -189,6 +225,78 @@ def test_fixed_reference_overlapping_subject_pattern_is_shown_and_excluded(tmp_p
     headers, draft = open_editor(client)
     draft["tasks"][0]["files"].pop()
     assert preview_edit(client, headers, draft)["tasks"][0]["cases"] == 3
+
+
+@pytest.mark.parametrize("entity, field", [("ses", "session"), ("run", "run")])
+@pytest.mark.parametrize("scan, folder", [
+    ("02", "01"), ("02", "03"), ("02", "99"), ("01", "02"), ("V01", "V02"), ("M6", "M12"),
+])
+def test_orphan_report_does_not_attach_to_a_different_scan(tmp_path, entity, field, scan, folder):
+    # The only report is for a missing scan. The other scans' filenames
+    # identify the numbered folders even when this folder has no scan.
+    files = [f"sub-001/01/sub-001_{entity}-01_T1w.nii.gz",
+             f"sub-003/{scan}/sub-003_{entity}-{scan}_T1w.nii.gz", f"sub-003/{folder}/report.png"]
+    for relative in files:
+        path = tmp_path / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    suggestions, _ = suggested_paths(files)
+    paths = {row["kind"]:row["path"] for row in suggestions}
+    config = tmp_path / "workspace.yaml"
+    task = {"images":{"scan":{"name":"MRI", "path":paths["image"]}}, "figures":[{"path":paths["figure"]}]}
+    config.write_text(yaml.safe_dump({"tasks":{"QC":task}}))
+    cases = Catalog(config).tasks["QC"]["cases"]
+    assert len(cases) == 2
+    assert not any(case["figures"] for case in cases)
+    assert paths["figure"] == "sub-{subject}/{" + field + "}/report.png"
+
+
+def test_single_scan_can_identify_both_missing_numeric_folders_without_reclassifying_shared_reports():
+    files = ["sub-001/01/func/11/sub-001_ses-01_run-11_bold.nii.gz",
+             "sub-001/02/func/12/report.png", "sub-001/01/func/Reference/report.png",
+             "sub-001/Other/func/12/report.png"]
+    suggestions, _ = suggested_paths(files)
+    assert {row["path"] for row in suggestions if row["kind"] == "figure"} == {
+        "sub-{subject}/{session}/func/{run}/report.png",
+        "sub-{subject}/{session}/func/Reference/report.png",
+        "sub-{subject}/Other/func/12/report.png",
+    }
+
+
+def test_sparse_folder_inference_respects_shared_folders_and_conflicting_layouts():
+    files = ["sub-001/01/sub-001_ses-01_T1w.nii.gz", "sub-002/02/sub-002_ses-02_T1w.nii.gz",
+             "sub-003/Other/report.png", "sub-003/03/report.png", "sub-003/derivatives/03/report.png"]
+    suggestions, _ = suggested_paths(files)
+    paths = {row["path"] for row in suggestions if row["kind"] == "figure"}
+    assert paths == {"sub-{subject}/Other/report.png", "sub-{subject}/{session}/report.png",
+                     "sub-{subject}/derivatives/03/report.png"}
+    files.append("sub-004/04/sub-004_run-04_T1w.nii.gz")
+    suggestions, _ = suggested_paths(files)
+    report = next(row for row in suggestions if row["example"] == "sub-003/03/report.png")
+    assert report["path"] == "sub-{subject}/03/report.png"
+    assert "multiple possible identifiers" in report["note"]
+
+
+def test_numbered_folders_require_the_same_prefix_and_explicit_evidence():
+    shared = ["Other", "reports", "3D", "T1", "M12", "02", "v02"]
+    files = ["sub-001/V01/sub-001_ses-V01_T1w.nii.gz", "sub-001/V02/report.png",
+             *(f"sub-001/{folder}/report.png" for folder in shared)]
+    suggestions, _ = suggested_paths(files)
+    assert {row["path"] for row in suggestions if row["kind"] == "figure"} == {
+        "sub-{subject}/{session}/report.png", *("sub-{subject}/" + folder + "/report.png" for folder in shared)
+    }
+
+
+def test_sparse_folder_variants_keep_explicit_filename_ids_and_use_all_known_dimensions():
+    files = ["sub-001/01/sub-001_ses-01_T1w.nii.gz", "sub-002/01/sub-002_ses-02_T1w.nii.gz",
+             "sub-001/Baseline/01/sub-001_ses-Baseline_run-01_bold.nii.gz",
+             "sub-002/Baseline/01/sub-002_ses-Baseline_bold.nii.gz",
+             "sub-001/Baseline/01/report.png", "sub-002/Baseline/01/report.png", "sub-003/Baseline/01/report.png"]
+    suggestions, _ = suggested_paths(files)
+    paths = {row["path"]:row["count"] for row in suggestions}
+    assert paths["sub-{subject}/{session}/sub-{subject}_ses-{session}_T1w.nii.gz"] == 1
+    assert paths["sub-{subject}/01/sub-{subject}_ses-{session}_T1w.nii.gz"] == 1
+    assert paths["sub-{subject}/{session}/{run}/report.png"] == 3
 
 
 def test_builder_marks_unresolved_folder_roles_instead_of_guessing():

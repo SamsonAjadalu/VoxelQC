@@ -164,6 +164,18 @@ def test_streaming_rms_and_frame_average_can_survive_overflowing_intermediates(t
     assert result["max_dvars"] == result["mean_dvars"] == pytest.approx(1e308)
 
 
+def test_mean_dvars_remains_available_when_only_the_peak_overflows(tmp_path):
+    values = np.array([-1e308, 1e308, 1e308, 1e308]).reshape(1, 1, 1, 4)
+    path = tmp_path / "series.nii"
+    nib.save(nib.Nifti1Image(values, np.eye(4)), path)
+    result = measure("temporal", {"scan": path}, ["scan"])
+    # One frame difference exceeds float64. The other two differences are zero.
+    assert result["values"]["dvars_pairs"] == 3
+    assert result["values"]["mean_dvars"] == pytest.approx(2 * (1e308 / 3), rel=1e-12)
+    assert "max_dvars" not in result["values"]
+    assert result["notes"] == ["max_dvars is undefined"]
+
+
 def test_workspace_metric_groups_reference_configured_images(tmp_path):
     config = tmp_path / "workspace.yaml"
     config.write_text('''tasks:

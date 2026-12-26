@@ -129,6 +129,26 @@ test("grouped histogram bars preserve their count scale on the last page", async
   await expect(page.locator("#page-label")).toContainText("6–6");
   await expect(bars).toHaveCount(1);
   await expect(bars.first()).toHaveAttribute("height",firstHeight);
+
+  const handle = page.getByRole("separator", {name:"Resize chart", exact:true});
+  await handle.press("ArrowDown");
+  await expect(bars.first()).not.toHaveAttribute("height",firstHeight);
+  const resized = await bars.first().getAttribute("height");
+  await page.locator("#prev-page").click();
+  await expect(bars.first()).toHaveAttribute("height",resized);
+  await handle.press("End");
+  await expect(bars.first()).not.toHaveAttribute("height",resized);
+  const maximum = await bars.first().getAttribute("height");
+  await page.locator("#next-page").click();
+  await expect(bars.first()).toHaveAttribute("height",maximum);
+});
+
+test("a rare outlier keeps the dominant histogram bin below 100%", async ({page}) => {
+  const rows = Array.from({length:2501}, (_,i) => ({signal:i ? "0.5" : "1.5"}));
+  await chart(page, rows, {x:"signal"});
+  expect(await histogramLabels(page)).toEqual([
+    "2,500 rows (>99.9%) · [0.5, 0.52)", "1 row (<0.1%) · [1.48, 1.5]",
+  ]);
 });
 
 test("the square-root rule rounds 42 plotted rows up to seven bins", async ({page}) => {

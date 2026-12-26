@@ -1,6 +1,25 @@
 const { test, expect } = require("@playwright/test");
 const { coordinate, setCoordinates } = require("./viewer-controls.cjs");
 
+test("modified arrows on a loading canvas do not access a missing volume", async ({page}) => {
+  const errors = [];
+  page.on("pageerror", error => errors.push(error.message));
+  await page.goto("/");
+  await expect(page.locator("#viewer img")).toBeVisible();
+  let hold;
+  const pending = new Promise(resolve => { hold = resolve; });
+  await page.route("**/api/assets/*/anat.nii.gz", route => hold(route), {times:1});
+  await page.getByRole("button", {name:"Interactive", exact:true}).click();
+  const request = await pending;
+  const canvas = page.locator("#viewer canvas");
+  await canvas.press("Shift+ArrowRight");
+  await canvas.press("Shift+ArrowLeft");
+  await request.continue();
+  await expect(page.getByRole("button", {name:"Export image", exact:true})).toBeVisible();
+  await expect(canvas).toBeFocused();
+  expect(errors).toEqual([]);
+});
+
 async function openLinkedVolumes(page) {
   const button = name => page.getByRole("button", { name, exact: true });
   await page.goto("/");

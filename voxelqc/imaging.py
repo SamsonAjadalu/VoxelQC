@@ -41,9 +41,17 @@ def image_values(image, frame=None):
     proxy = image.dataobj
     # Validate wide integers before the proxy applies scaling, which can round
     # an out-of-range integer even when the resulting physical value is small.
-    if wide_integer(proxy.dtype) and proxy.dtype.itemsize == 8 and hasattr(proxy, "get_unscaled"):
+    # Use the trace and viewer's float64 range for all scaled integers. Letting
+    # the proxy choose float128 on some platforms can make an overflowed scan
+    # look finite to Mosaic, generated metrics and the Pass check.
+    if proxy.dtype.kind in "iu" and hasattr(proxy, "get_unscaled") and (
+            proxy.dtype.itemsize == 8 or (proxy.slope, proxy.inter) != (1, 0)):
         raw = proxy.get_unscaled() if frame is None else proxy._get_unscaled((..., frame))
-        return checked_integers(raw).astype(np.float64) * proxy.slope + proxy.inter
+        values = checked_integers(raw).astype(np.float64)
+        with np.errstate(over="ignore", invalid="ignore"):
+            values *= proxy.slope
+            values += proxy.inter
+        return values
     return checked_integers(np.asanyarray(proxy if frame is None else proxy[..., frame]))
 
 
@@ -319,7 +327,7 @@ def named_window(settings, overrides, overlay=False, stacked=False):
                    high=settings.get("vmax" if overlay else "underlay_vmax"),
                    opacity=settings["overlay_alpha"] if stacked else 1,
                    signed_threshold=settings["signed_threshold"], signed_max=settings["signed_max"]),
-            **overrides, "signed": overrides.get("signed", overlay and settings["signed_overlay"])}
+            **overrides, "signed": overlay and overrides.get("signed", settings["signed_overlay"])}
 
 
 @lru_cache(maxsize=4)
@@ -576,10 +584,14 @@ def draw_named(path, sources, underlay, overlays, names, settings, layer_setting
 @lru_cache(maxsize=256)
 def _png_ok(stamp):
     try:
-        with Image.open(stamp[0]) as image:
-            if image.format != "PNG":
+        with open(stamp[0], "rb") as stream:
+            # Pillow verifies earlier chunks but stops before checking IEND's CRC.
+            stream.seek(-12, os.SEEK_END)
+            if stream.read() != b"\0\0\0\0IEND\xaeB\x60\x82":
                 return False
-            image.verify()
+            stream.seek(0)
+            with Image.open(stream, formats=("PNG",)) as image:
+                image.verify()
         return version(Path(stamp[0])) == stamp
     except (OSError, SyntaxError, ValueError):
         return False
@@ -825,7 +837,7 @@ class Cache:
                 data *= img.dataobj.slope
                 data += img.dataobj.inter
             else:
-                data = np.asanyarray(img.dataobj).reshape(mosaic.spatial_shape(img))
+                data = image_values(img).reshape(mosaic.spatial_shape(img))
             if np.isfinite(data).any():
                 mosaic.validate_mask_coverage(data, m)
             out = np.where((m != 0) | ~np.isfinite(data), data, 0)

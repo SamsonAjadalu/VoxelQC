@@ -37,6 +37,26 @@ def export(client, name):
     return list(csv.DictReader(io.StringIO(response.text)))
 
 
+@pytest.mark.parametrize("csv_id", ["kelvin", "\u212aelvin", " Kelvin "])
+def test_named_metadata_reports_a_near_match_once_without_linking_it(tmp_path, csv_id):
+    for subject in ("Kelvin", "001"):
+        save(tmp_path / subject / "t1.nii.gz", np.ones((4, 4, 4)))
+    (tmp_path / "people.csv").write_text(f"subject,site\n{csv_id},East\n001,West\n")
+    task = {"images":{"t1":{"name":"Raw", "path":"{subject}/t1.nii.gz"}}}
+    config = tmp_path / "workspace.yaml"
+    config.write_text(yaml.safe_dump({
+        "tasks":{"Anatomy":task, "Comparison":task},
+        "metadata":{"Study":{"file":"people.csv", "subject_column":"subject"}},
+    }))
+    workspace = open_workspace(tmp_path, config).get("/api/workspace").json
+    warnings = [line for line in workspace["warnings"] if "Unicode spelling" in line]
+    assert len(warnings) == 1
+    assert all(label in warnings[0] for label in ("Study", "people.csv", csv_id, "Kelvin"))
+    for task in workspace["tasks"]:
+        values = {case["key"][0]:case["meta"] for case in task["cases"]}
+        assert not values["Kelvin"] and list(values["001"].values()) == ["West"]
+
+
 def test_unmatched_reference_alternative_does_not_create_a_scan_or_measurement(tmp_path):
     volume = np.ones((4, 4, 4))
     for subject, visit in (("001", "A"), ("001", "B"), ("010", "A")):

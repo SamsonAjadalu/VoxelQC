@@ -18,7 +18,7 @@
       <h1>{{ 'Edit workspace' if editing else 'New workspace' }}</h1>
       {% if editing %}
       <p class="muted">{{ destination }}</p>
-      <p id="edit-status" role="status" class="muted"></p>
+      <p id="edit-status" role="status" class="muted">Loading workspace…</p>
       {% endif %}
       <section class="panel builder-section" aria-labelledby="folder-heading">
         <h2 id="folder-heading">Dataset folder</h2>
@@ -33,7 +33,7 @@
         </div>
         <p id="folder-status" role="status" class="muted"></p>
         <div class="builder-actions">
-          <button id="find-files" type="button">Use this folder and find files</button>
+          <button id="find-files" type="button" {% if editing %}disabled{% endif %}>Use this folder and find files</button>
           <button id="cancel-scan" type="button" hidden>Cancel discovery</button>
           <span id="scan-status" role="status"></span>
         </div>

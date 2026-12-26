@@ -710,6 +710,46 @@ test("the review queue recognizes the table's missing-value markers", async ({pa
 });
 
 
+test("numeric missing markers survive mixed and binary imports without erasing text or IDs", async ({page}, testInfo) => {
+  const csv = testInfo.outputPath("quality.csv");
+  await writeFile(testInfo.outputPath("qc.png"), png);
+  await writeFile(csv, [
+    "participant_id,region,fd,excluded,snr,image",
+    "NA,NA,N/A,1,31,qc.png",
+    "1,EU,failed,0,32,qc.png",
+    "2,APAC,NaN,N/A,33,qc.png",
+    "3,7, +inf ,0,34,qc.png",
+    "4,NA,0.1,1,35,qc.png",
+    "5,EU,0.2,NA,36,qc.png",
+    "6,,0.3,0,37,qc.png",
+    "7,EU,,,38,qc.png",
+  ].join("\n"));
+  await serve(csv, async url => {
+    await page.goto(url + "/group?mode=scatter&x=snr&y=snr&group=fd&metric=fd");
+    await page.getByText("Build a review queue", {exact:true}).click();
+    for (const [field, indices] of [
+      ["fd", [0, 2, 3, 7]], ["excluded", [2, 5, 7]], ["region", [6]], ["participant_id", []],
+    ]) {
+      await page.locator("#group-field").selectOption(field);
+      await page.locator("#queue-column").selectOption(field);
+      await page.locator("#queue-match").selectOption("missing");
+      await page.getByRole("button", {name:"Apply filter", exact:true}).click();
+      const matches = page.locator("#plot .point[data-queue-match]");
+      expect(await matches.evaluateAll(nodes => nodes.map(n => Number(n.dataset.row)))).toEqual(indices);
+      if (indices.length) await expect(page.locator("#legend")).toContainText(`(Missing) (${indices.length})`);
+      if (field === "fd") await expect(page.locator("#legend")).toContainText("failed (1)");
+      if (field === "region" || field === "participant_id") await expect(page.locator("#legend")).toContainText("NA (");
+    }
+    await page.locator("#queue-column").selectOption("fd");
+    await page.locator("#queue-match").selectOption("exact");
+    await page.locator("#queue-value").fill("failed");
+    await page.getByRole("button", {name:"Apply filter", exact:true}).click();
+    await page.getByRole("button", {name:"Heatmap", exact:true}).click();
+    await expect(page.locator("#heat-table tr[data-queue-match] td").last()).toHaveAttribute("title", "Nonnumeric: failed");
+    await expect(page.locator('#heat-table tr[data-row="0"] td').last()).toHaveAttribute("title", "Missing: N/A");
+  });
+});
+
 test("a review queue keeps the original whitespace in a table column name", async ({page, csvURL}) => {
   const name = "  signal with spaces  ";
   await page.route("**/api/group/table*", async route => {

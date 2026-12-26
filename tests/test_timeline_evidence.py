@@ -160,7 +160,8 @@ def test_evidence_is_atomic_exported_and_preserved_with_flag_details(tmp_path):
     assert reopened.put(route, json={"status": "Flagged", "expected": retained}).json == flagged
 
 
-def test_interactive_evidence_validates_and_persists_camera(tmp_path):
+@pytest.mark.parametrize("clip", [None, {"plane": [-.25, 270, 0], "preset": 1}])
+def test_interactive_evidence_validates_and_persists_camera(tmp_path, clip):
     args = workspace(tmp_path)
     app = create_app(*args)
     case = app.extensions["catalog"].tasks["Functional review"]["cases"][0]["id"]
@@ -168,6 +169,8 @@ def test_interactive_evidence_validates_and_persists_camera(tmp_path):
     route = f"/api/review/{case}"
     revision = client.get(f"/api/geometry/{case}").json["headers"]["underlay"]["source_revision"]
     camera = dict(pan=[2.5, -4, 1], sliceType=4, azimuth=117, elevation=13)
+    if clip is not None:
+        camera["clip"] = clip
     view = dict(display="underlay", positions={"underlay": [1, 1, 1]}, frames={"underlay": 2},
                 sources={"underlay": revision}, mask=False, settings={}, zoom=1.75,
                 cameras={"underlay": camera})
@@ -180,6 +183,11 @@ def test_interactive_evidence_validates_and_persists_camera(tmp_path):
         {"cameras": {"underlay": {**camera, "pan": [1, None, 3]}}},
         {"cameras": {"underlay": {**camera, "sliceType": 5}}},
         {"cameras": {"underlay": {**camera, "azimuth": "117"}}},
+        {"cameras": {"underlay": {**camera, "clip": None}}},
+        {"cameras": {"underlay": {**camera, "clip": {"plane": [0, 90], "preset": 2}}}},
+        {"cameras": {"underlay": {**camera, "clip": {"plane": [2, 90, 0], "preset": 2}}}},
+        {"cameras": {"underlay": {**camera, "clip": {"plane": [0, 90, 0], "preset": 7}}}},
+        {"cameras": {"underlay": {**camera, "clip": {"plane": [0, 90, 0], "preset": True}}}},
     ):
         assert client.put(route, json={**flagged, "evidence": {**view, **change}}).status_code == 422
     reopened = create_app(*args).test_client()

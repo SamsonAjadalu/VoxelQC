@@ -5,8 +5,25 @@ import numpy as np
 import pytest
 from matplotlib.figure import Figure
 
-from voxelqc import mosaic
+from voxelqc import imaging, mosaic
 from voxelqc.server import create_app
+
+
+def test_scaled_series_uses_the_same_finite_range_in_frames_and_mosaic(tmp_path):
+    # NiBabel may promote the scaled proxy to float128 on Linux.
+    raw = np.zeros((2, 2, 2, 2), dtype=np.int16)
+    raw[1, :, :, 0] = 4
+    raw[..., 1] = 4
+    image = nib.Nifti2Image(raw, np.eye(4))
+    image.header.set_slope_inter(1e308, 0)
+    path = tmp_path / "scaled.nii"
+    nib.save(image, path)
+    with np.errstate(over="ignore"):
+        data = imaging.series_frame(path, 0, interactive=True).dataobj
+        assert data.dtype == np.float64
+        assert (data[0] == 0).all() and np.isposinf(data[1]).all()
+        with pytest.raises(ValueError, match="no finite voxels"):
+            imaging.pixels(path, frame_index=1)
 
 
 def test_nonfinite_voxels_in_signed_limits_and_automatic_slices():

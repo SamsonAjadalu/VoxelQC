@@ -72,7 +72,13 @@ def _profile(name, values):
     comma_decimal = comma_candidate and all(
         _NUMBER.fullmatch(value) or _COMMA_NUMBER.fullmatch(value) for value in observed)
     index_candidate = kind in {"metric", "category"} and is_identifier_column(name, numbers)
-    return kind, bool(numbers), comma_decimal, comma_candidate, index_candidate
+    column = {"name": name, "kind": kind}
+    # Binary flags and measures interspersed with failure messages are still
+    # numeric for missing-value markers. A stray numeric site code among text
+    # labels should not turn a region such as NA into a missing measurement.
+    if kind == "category" and len(numbers) * 2 > len(observed):
+        column["numeric_markers"] = True
+    return column, bool(numbers), comma_decimal, comma_candidate, index_candidate
 
 
 class GroupTable:
@@ -91,9 +97,8 @@ class GroupTable:
         self.comma_decimal_candidates = set()
         index_candidates = []
         for field in self.fields:
-            kind, numeric, comma_decimal, comma_candidate, index_candidate = _profile(
+            column, numeric, comma_decimal, comma_candidate, index_candidate = _profile(
                 field, (row[field] for row in self.rows))
-            column = {"name": field, "kind": kind}
             self.schema.append(column)
             if index_candidate:
                 index_candidates.append(column)

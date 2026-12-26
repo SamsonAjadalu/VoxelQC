@@ -1,4 +1,78 @@
 const {test, expect} = require("@playwright/test");
+const {setCoordinates} = require("./viewer-controls.cjs");
+
+for (const mode of ["Interactive", "Mosaic"]) {
+  test(mode + " uses signed preferences only while the image is an overlay", async ({page}) => {
+    const button = name => page.getByRole("button", {name, exact:true});
+    const image = page.locator(mode === "Interactive" ? "#scan-panes canvas" : "#scan-panes img");
+    const chooseUnderlay = async name => {
+      await page.getByLabel("Choose underlay", {exact:true}).click();
+      await page.getByRole("radio", {name, exact:true}).click();
+      await expect(button("Export image")).toBeVisible();
+    };
+    await page.goto("/");
+    await page.locator("#task").selectOption("Named role IDs");
+    if (mode === "Mosaic") await button(mode).click();
+    await button("Viewer").click();
+    await chooseUnderlay("Functional");
+    if (mode === "Interactive") {
+      await setCoordinates(page, [-10, -4, 6]);
+      await expect(page.locator("#scan-panes .location")).toContainText("Value 4");
+    }
+    const unsigned = await image.screenshot();
+
+    // With no underlay, the first checked overlay supplies the grid but keeps
+    // its overlay controls. Hide all its signal to distinguish the two roles.
+    await chooseUnderlay("None");
+    const signedRange = page.getByText("Signed range", {exact:true}).filter({visible:true});
+    await signedRange.click();
+    const signed = page.getByRole("checkbox", {name:"Signed overlay", exact:true});
+    const threshold = page.getByRole("spinbutton", {name:"Hide below magnitude", exact:true});
+    await signed.check();
+    await threshold.fill("100");
+    await button("Apply settings").click();
+    await expect(button("Apply settings")).toBeEnabled();
+    await expect(button("Export image")).toBeVisible();
+    const suppressed = await image.screenshot();
+    expect(suppressed.equals(unsigned)).toBe(false);
+
+    await chooseUnderlay("Functional");
+    expect((await image.screenshot()).equals(unsigned)).toBe(true);
+    await chooseUnderlay("None");
+    expect((await image.screenshot()).equals(suppressed)).toBe(true);
+    await signedRange.click();
+    await expect(signed).toBeChecked();
+    await expect(threshold).toHaveValue("100");
+  });
+}
+
+test("images named underlay and overlay have only their own display controls", async ({page}) => {
+  await page.goto("/");
+  const button = name => page.getByRole("button", {name, exact:true});
+  await page.locator("#task").selectOption("Named role IDs");
+  await button("Viewer").click();
+  const darkest = page.getByRole("spinbutton", {name:"Darkest", exact:true});
+  const palette = page.getByRole("combobox", {name:"Colormap", exact:true});
+  const opacity = page.getByRole("slider", {name:"Overlay opacity", exact:true});
+  await expect(darkest).toHaveCount(1);
+  await expect(palette).toHaveCount(1);
+  await expect(opacity).toHaveCount(1);
+  await expect(palette).toHaveAttribute("name", "image.overlay.layer_cmap");
+  await opacity.fill("0.75");
+  const applying = page.waitForRequest("**/api/settings/*");
+  await button("Apply settings").click();
+  expect((await applying).postDataJSON()).toEqual({settings:{}, layers:{overlay:{opacity:.75}}});
+  await expect(opacity).toHaveAttribute("data-initial", "0.75");
+  await page.getByLabel("Choose underlay", {exact:true}).click();
+  await page.getByRole("radio", {name:"Structural", exact:true}).click();
+  await expect(darkest).toHaveCount(1);
+  await expect(palette).toHaveCount(1);
+  await expect(palette).toHaveAttribute("name", "image.underlay.layer_cmap");
+  await button("Mosaic").click();
+  await expect(page.locator("#scan-panes img")).toBeVisible();
+  await expect(darkest).toHaveCount(1);
+  await expect(palette).toHaveCount(1);
+});
 
 test("named overlay choices survive unavailable layers and redraw when re-enabled", async ({page}) => {
   await page.goto("/");

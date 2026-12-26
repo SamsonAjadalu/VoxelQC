@@ -86,6 +86,10 @@ class SSHConnection:
                                     timeout=timeout, check=False)
         except subprocess.TimeoutExpired as exc:
             raise RemoteError(f"SSH command timed out: {arguments[0]}") from exc
+        except UnicodeError as exc:
+            # Never guess a path or job identifier from damaged output. Use
+            # the normal SSH failure path so cleanup and recovery still run.
+            raise RemoteError(f"Cannot decode SSH command output: {arguments[0]}") from exc
         if result.returncode and not allow_failure:
             raise RemoteError(f"Remote command failed ({arguments[0]}): {command_error(result)}")
         return result
@@ -96,7 +100,7 @@ class SSHConnection:
     def control(self, action, *arguments):
         return subprocess.run(["ssh", "-S", str(self.control_path), "-o", "ControlMaster=no",
                                "-o", "ExitOnForwardFailure=yes", "-O", action, *arguments, self.host],
-                              text=True, capture_output=True, timeout=30, check=False)
+                              text=True, errors="replace", capture_output=True, timeout=30, check=False)
 
     def forward(self, address, remote_port):
         for _ in range(3):
@@ -215,8 +219,9 @@ files = {name: (digest, size) for name, digest, size in reader(StringIO(dist.rea
 for name in ("server.py", "static/index.html", "static/app.js", "static/volume.bundle.js"):
     if "voxelqc/" + name not in files:
         sys.exit(1)
+assets = ("voxelqc/static/", "voxelqc/templates/", "voxelqc/references/")
 for name, (digest, size) in files.items():
-    if name.startswith("voxelqc/") and (name.startswith("voxelqc/static/") or name.endswith(".py")):
+    if name.startswith(assets) or (name.startswith("voxelqc/") and name.endswith(".py")):
         path = dist.locate_file(name)
         if not path.is_file() or not path.resolve().is_relative_to(root) or str(path.stat().st_size) != size:
             sys.exit(1)
@@ -356,11 +361,12 @@ done
 
 
 def batch_script(settings, layout):
+    # Match the isolated preflight even when Slurm inherits another checkout on PYTHONPATH.
     return ("#!/bin/bash\n" + work_dir_check(layout, login=False) + load_module(settings) +
             'export PYTHONDONTWRITEBYTECODE=1\n'
             'export OMP_NUM_THREADS="$SLURM_CPUS_PER_TASK" OPENBLAS_NUM_THREADS="$SLURM_CPUS_PER_TASK"\n'
             'export MKL_NUM_THREADS="$SLURM_CPUS_PER_TASK"\n' +
-            "exec " + shlex.join(map(str, [layout.environment / "bin/python", "-B", layout.session / "worker.py",
+            "exec " + shlex.join(map(str, [layout.environment / "bin/python", "-IB", layout.session / "worker.py",
                                           layout.config, layout.state, layout.cache, layout.session])) + "\n")
 
 
@@ -402,8 +408,9 @@ def submit(ssh, settings, layout):
     if settings.account:
         args.append(f"--account={settings.account}")
     args.append(str(layout.session / "batch.sh"))
-    response = ssh.shell(f"set -e; umask 077; {shlex.join(args)} > {q(layout.job_file)}; cat -- {q(layout.job_file)}")
-    return job_id_from(response.stdout)
+    response = ssh.shell(f"set -e; umask 077; {shlex.join(args)} > {q(layout.job_file)}; "
+                         f"printf '\\nVOXELQC_JOB='; cat -- {q(layout.job_file)}; printf '\\n'")
+    return job_id_from(marked_value(response.stdout, "VOXELQC_JOB"))
 
 
 def queue_status(ssh, job):
@@ -549,9 +556,8 @@ def wait_ready(ssh, layout, job):
 
 
 def recover_job(ssh, layout, user):
-    response = ssh.shell(f"if [ -f {q(layout.job_file)} ]; then cat -- {q(layout.job_file)}; fi")
-    if job := job_id_from(response.stdout, optional=True):
-        return job
+    # An interrupted submit may leave a partial job-id file. Confirm ownership
+    # and the unique session name with Slurm before requesting cancellation.
     response = ssh.run(["squeue", "--noheader", f"--user={user}", f"--name={layout.job_name}", "--format=%A|%j"])
     return job_id_from("\n".join(line.split("|", 1)[0] for line in response.stdout.splitlines()
                                  if line.endswith("|" + layout.job_name)), optional=True)

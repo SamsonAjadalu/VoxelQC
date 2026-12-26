@@ -45,10 +45,12 @@ const palette = ["#8bd2db","#f1ad79","#bca6ed","#8fca97","#f2cd73","#ee9fb8","#8
 const groupCollator = new Intl.Collator(undefined, {numeric:true});
 let data, dataTable, preferences, numeric, metricLabels, metricHelp, rowPicker, rowNames, groupKeys, groups, positions = [], renderedRows = [];
 let marker, pageForRow = new Map(), overlapRows = [], pcaResult, pcaError, pcaRequest, lastWidth;
-let heatRows, heatScale, missingGroupName, reviewQueue, missingCells, metricFields, exactFields;
+let heatRows, heatScale, missingGroupName, reviewQueue, missingCells, markerFields, exactFields;
 let printLegend = () => [];
 let heatColors = [], heatPaletteRequest;
 let chartHeightBounds = [150, 720], resizeFrame;
+const distributionMargin = 46;
+let distributionPageShare = 1;
 const chartHeights = new Map();
 const plot = byId("plot");
 const histogramTooltip = byId("histogram-tooltip");
@@ -173,12 +175,14 @@ function caseURL(caseId, returnURL = urlForGroup(), queueToken) {
   }
   return "/?" + params;
 }
+function categoryCell(value, field) {
+  return categoryValue(value, markerFields.has(field), missingCells, exactFields.has(field));
+}
 function updateGroups() {
   heatRows = undefined;
   const counts = new Map();
   groupKeys = data.rows.map(({values}) => {
-    const value = state.group ? categoryValue(values[state.group], metricFields.has(state.group), missingCells,
-      exactFields.has(state.group)) : null;
+    const value = state.group ? categoryCell(values[state.group], state.group) : null;
     counts.set(value, (counts.get(value) ?? 0) + 1);
     return value;
   });
@@ -534,16 +538,22 @@ function distribution({followSelection, keepLegend}) {
   text("chart-status", `${count} of ${data.rows.length} rows plotted · ${data.rows.length-count} missing or nonnumeric. Bars show row counts on a shared scale. Percentages use the plotted rows in each group. The box spans the middle 50% and the line marks the median.`);
   if (!keepLegend) renderLegend(new Map(usable.map(([key,items])=>[key,items.length])));
   if (!count) return;
+  const fullPage = Math.min(5, usable.length);
   for (const [n,[,items]] of usable.entries()) {
-    for (const item of items) pageForRow.set(item.row,Math.floor(n/5));
+    for (const item of items) pageForRow.set(item.row,Math.floor(n/fullPage));
   }
   if (followSelection) state.page = pageForRow.get(state.row) ?? state.page;
-  const start = pageControls(usable.length,5,"Groups");
-  const page = usable.slice(start,start+5);
+  const start = pageControls(usable.length,fullPage,"Groups");
+  const page = usable.slice(start,start+fullPage);
   const largestGroup = usable.reduce((size,[,items]) => Math.max(size,items.length),0);
+  // Resize in full-page units so the same count has the same height even
+  // on a short final page. Only the visible bands take up chart space.
   const naturalBand = 74+(usable.length === 1 ? 90 : 42);
-  const height = chartHeight(46+naturalBand*page.length, 46+104*page.length);
-  const band = (height-46)/page.length, histHeight = band-74;
+  const fullHeight = chartHeight(distributionMargin+naturalBand*fullPage, distributionMargin+104*fullPage);
+  const band = (fullHeight-distributionMargin)/fullPage, histHeight = band-74;
+  const height = distributionMargin+page.length*band;
+  distributionPageShare = page.length/fullPage;
+  chartHeightBounds = chartHeightBounds.map(h => distributionMargin+(h-distributionMargin)*distributionPageShare);
   const width = beginPlot(height), left = Math.max(48, 27+7*rowCountFormat.format(largestGroup).length);
   const right = width-32, bottom = height-27;
   const domain = extent(all);
@@ -589,7 +599,8 @@ function distribution({followSelection, keepLegend}) {
       const range = constant ? String(domain[0]) : `[${a}, ${b}${i === bins.length-1 ? "]" : ")"}`;
       const baseline = origin === null ? "" : ` relative to ${origin}`;
       const share = count/items.length;
-      const percentage = share < .001 ? `<${rowShareFormat.format(.001)}` : rowShareFormat.format(share);
+      const percentage = share < .001 ? `<${rowShareFormat.format(.001)}` :
+        share > .999 && share < 1 ? `>${rowShareFormat.format(.999)}` : rowShareFormat.format(share);
       const group = state.group ? ` · ${groupName(key)}` : "";
       const label = `${rowCountFormat.format(count)} ${count === 1 ? "row" : "rows"} (${percentage}) · ${range}${baseline}${group}`;
       const bar = svg("rect",{x,y:y-11-h,width:Math.max(1,width-1),height:h,fill:color,opacity:.45,
@@ -733,7 +744,12 @@ function heatmap({followSelection}) {
     if (state.group) row.insertCell().textContent = groupName(groupKeys[i]);
     state.metrics.forEach((key,j) => {
       const cell = row.insertCell(), raw = data.rows[i].values[key], value = number(raw);
-      if (value === null) { cell.textContent = "—"; cell.title = raw?.trim() ? `Nonnumeric: ${raw}` : "Missing"; return; }
+      if (value === null) {
+        cell.textContent = "—";
+        const missing = categoryCell(raw, key) === null;
+        cell.title = !raw?.trim() ? "Missing" : `${missing ? "Missing" : "Nonnumeric"}: ${raw}`;
+        return;
+      }
       const {unit,origin,avg,sd} = scales[j];
       const z = sd ? (value/unit-origin-avg)/sd : 0;
       cell.dataset.heatFraction = (Math.max(-3, Math.min(3, z)) + 3) / 6;
@@ -996,8 +1012,8 @@ async function setup() {
   const fields = data.fields.map(f=>f.name);
   numeric = data.numeric_fields || data.fields.filter(f=>f.kind==="metric").map(f=>f.name);
   buildRowNames();
-  const metrics = data.fields.filter(f=>f.kind==="metric").map(f=>f.name);
-  metricFields = new Set(metrics);
+  markerFields = new Set(data.fields.filter(f => f.kind === "metric" ||
+    (f.kind === "category" && f.numeric_markers)).map(f => f.name));
   // Whitespace can identify a different participant or a different file.
   exactFields = new Set(data.fields.filter(f => f.kind === "identifier" || f.kind === "path").map(f => f.name));
   missingCells = new Set(data.missing_cells);
@@ -1071,7 +1087,7 @@ async function setup() {
   x.value = state.x; y.value = state.y; g.value = state.group;
   rowPicker = createRowPicker(data, rowLabel, () => groupHistory.pending ?? currentPath(), state.row);
   reviewQueue = createGroupQueue(data, query, metricLabel, {
-    exactFields,
+    exactFields, categoryCell,
     onLaunch(entry, token) {
       selectChartRow(entry.row);
       location.assign(caseURL(entry.id, saveState("queue"), token));
@@ -1143,6 +1159,8 @@ async function setup() {
   });
   function setChartHeight(height) {
     if (height === undefined) chartHeights.delete(state.mode);
+    else if (state.mode === "distribution")
+      chartHeights.set(state.mode, distributionMargin+(height-distributionMargin)/distributionPageShare);
     else chartHeights.set(state.mode, height);
     if (state.mode === "heatmap") applyHeatmapHeight();
     else scheduleChartResize();

@@ -298,7 +298,8 @@ class ReviewVolume extends Niivue {
 
   keyDownListener(event) {
     if (!event.repeat) this.canvasKeys.delete(event.code);
-    if (event.metaKey || event.altKey) return;
+    // NiiVue's modified frame shortcuts assume the first volume already exists.
+    if (!this.volumes.length || event.metaKey || event.altKey) return;
     if (event.ctrlKey) {
       // NiiVue assigns Ctrl+U/D to axial steps. On Windows and Linux those
       // combinations are browser shortcuts for View Source and Bookmark.
@@ -473,7 +474,7 @@ export async function mountVolume(canvas, location, layers, settings, signal, ti
       low: custom.low ?? (overlay ? defaults.vmin : defaults.underlay_vmin),
       high: custom.high ?? (overlay ? defaults.vmax : defaults.underlay_vmax),
       opacity: custom.opacity ?? (index ? Number(defaults.overlay_alpha ?? .5) : 1),
-      signed: Boolean(custom.signed ?? (overlay && defaults.signed_overlay)),
+      signed: overlay && Boolean(custom.signed ?? defaults.signed_overlay),
       signed_threshold: custom.signed_threshold ?? defaults.signed_threshold,
       signed_max: custom.signed_max ?? defaults.signed_max,
     };
@@ -489,6 +490,10 @@ export async function mountVolume(canvas, location, layers, settings, signal, ti
     show3Dcrosshair: false,
     backColor: [0, 0, 0, 1],
   });
+  // NiiVue shallow-copies its default scene. Its C shortcut writes into
+  // the depth array before calling setClipPlane, so each pane needs its own.
+  nv.scene.clipPlaneDepthAziElevs = nv.scene.clipPlaneDepthAziElevs.map(plane => [...plane]);
+  nv.scene.clipPlanes = nv.scene.clipPlanes.map(plane => [...plane]);
   nv.setMouseEventConfig({leftButton: {primary: DRAG_MODE.crosshair, withShift: DRAG_MODE.pan}});
   nv.requestZoom = requestZoom;
   let linkedViewer;
@@ -772,11 +777,13 @@ export async function mountVolume(canvas, location, layers, settings, signal, ti
   }
   describe();
   function camera() {
+    const plane = nv.scene.clipPlaneDepthAziElevs[nv.uiData.activeClipPlaneIndex];
     return {
       pan: Array.from(nv.scene.pan2Dxyzmm).slice(0, 3),
       sliceType: nv.opts.sliceType,
       azimuth: nv.scene.renderAzimuth,
       elevation: nv.scene.renderElevation,
+      ...(plane[0] < 1.8 ? {clip:{plane:[...plane], preset:nv.currentClipPlaneIndex}} : {}),
     };
   }
   function syncPosition() {
@@ -949,8 +956,12 @@ export async function mountVolume(canvas, location, layers, settings, signal, ti
     restore(pose, factor) {
       if (pose.crosshair) nv.scene.crosshairPos = [...pose.crosshair];
       if (pose.camera) {
-        const {pan, sliceType, azimuth, elevation} = pose.camera;
+        const {pan, sliceType, azimuth, elevation, clip} = pose.camera;
         if (nv.opts.sliceType !== sliceType) nv.setSliceType(sliceType);
+        if (clip) {
+          nv.currentClipPlaneIndex = clip.preset;
+          nv.setClipPlane(clip.plane);
+        }
         if (nv.scene.renderAzimuth !== azimuth || nv.scene.renderElevation !== elevation)
           nv.setRenderAzimuthElevation(azimuth, elevation);
         nv.setPan2Dxyzmm([...pan, factor]);

@@ -120,8 +120,39 @@ def established_folders(groups, variants):
     return known
 
 
+def folder_role_key(parts, index, label):
+    """Group numbered siblings such as V01 and V02, keeping unrelated names literal."""
+    numbered = re.fullmatch(r"([A-Za-z]*)[0-9]+", label)
+    return (*parts[:index], numbered[1] if numbered else label, bool(numbered))
+
+
+def related_folder_pattern(pattern, roles):
+    """Reuse a bare folder's role only under the same parent pattern."""
+    if not roles or "{subject}" not in pattern:
+        return pattern
+    parts = pattern.split("/")
+    for field in ("session", "run"):
+        token = "{" + field + "}"
+        if token in pattern:
+            continue
+        # A run folder may itself be inside a visit folder identified above.
+        matches = []
+        for i in case_directories(parts, field):
+            possible = roles.get(folder_role_key(parts, i, parts[i]))
+            if possible and len(possible) > 1:
+                return None
+            if possible and token in possible:
+                matches.append(i)
+        if len(matches) > 1:
+            return None
+        if matches:
+            parts[matches[0]] = token
+    return "/".join(parts)
+
+
 def suggested_paths(files):
     """Suggest only explicit IDs or a repeated, unambiguous numeric/ID folder."""
+    inferred = "Identifiers inferred from the dataset's case folders. Verify the subject, session and run in Preview."
     explicit, prepared, variants = [], [], defaultdict(set)
     warnings = []
     known = {field:set() for field in IDS}
@@ -191,7 +222,7 @@ def suggested_paths(files):
             sessions = known_directory_patterns(pattern.split("/"), path.split("/"), "session", known["session"])
             if len(sessions) == 1:
                 pattern = sessions[0]
-                note = "Identifiers inferred from the dataset's case folders. Verify the subject, session and run in Preview."
+                note = inferred
             elif sessions:
                 note = "The session folder is ambiguous. Edit the path to specify the intended session."
         if "{subject}" in pattern and "{run}" not in pattern and not problem:
@@ -207,20 +238,38 @@ def suggested_paths(files):
         resolved.append((path, pattern, note, runs))
 
     known["run"].update(established_folders((row[3] for row in resolved), run_variants))
-    grouped = {}
+    patterns = []
+    folder_roles = defaultdict(set)
     for path, pattern, note, runs in resolved:
         supported_runs = ([variant for variant, directory in runs if directory in explicit_runs]
                           or [variant for variant, directory in runs if directory in known["run"]]
                           or [variant for variant, _ in runs if len(run_variants[variant]) >= 2])
         if len(supported_runs) == 1:
             pattern = supported_runs[0]
-            note = "Identifiers inferred from the dataset's case folders. Verify the subject, session and run in Preview."
+            note = inferred
         elif runs:
             note = "The run folder is ambiguous. Edit the path to specify the intended run."
+        # A file without a matching scan may still be specific to a visit
+        # or run. Remember the role of sub-{subject}/01 from an explicit
+        # filename even if no report exists for that particular scan.
+        if "{subject}" in pattern:
+            original = path.split("/")
+            parts = pattern.split("/")
+            for i, part in enumerate(parts[:-1]):
+                if part in {"{session}", "{run}"}:
+                    folder_roles[folder_role_key(parts, i, original[i])].add(part)
+        patterns.append((path, pattern, note))
+
+    grouped = {}
+    for path, pattern, note in patterns:
         original = path.split("/")
-        if any("/".join(original[:i + 1]) in uncertain and not TOKEN.search(part)
-               for i, part in enumerate(pattern.split("/")[:-1])):
+        ambiguous = any("/".join(original[:i + 1]) in uncertain and not TOKEN.search(part)
+                        for i, part in enumerate(pattern.split("/")[:-1]))
+        refined = None if ambiguous else related_folder_pattern(pattern, folder_roles)
+        if refined is None:
             note = "A folder matches multiple possible identifiers. Edit the path to specify the intended case IDs."
+        elif refined != pattern:
+            pattern, note = refined, inferred
         if pattern not in grouped:
             grouped[pattern] = {"path":pattern, "kind":asset_kind(path), "count":0, "example":path, "note":note}
         elif note and not grouped[pattern]["note"]:

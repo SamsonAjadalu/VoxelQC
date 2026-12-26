@@ -95,6 +95,41 @@ def test_truncated_volume_cannot_be_combined_or_served_as_an_intact_asset(tmp_pa
     assert "incomplete voxel payload" in response.json["error"]
 
 
+@pytest.mark.parametrize("damage", ["checksum", "short", "missing_tail", "unknown_encoding"])
+def test_damaged_figure_blocks_pass_but_allows_flag(tmp_path, damage):
+    if damage == "unknown_encoding":
+        figure = tmp_path / "report.svg"
+        original = b'<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"/>'
+        damaged = b'<?xml version="1.0" encoding="bad-encoding"?>' + original
+    else:
+        figure = tmp_path / "report.png"
+        Image.new("RGB", (12, 8), "blue").save(figure)
+        original = figure.read_bytes()
+        damaged = bytearray(original)
+        if damage == "checksum":
+            damaged[damaged.index(b"IDAT") + 6] ^= 1
+        else:
+            del damaged[-(6 if damage == "short" else 1):]
+    figure.write_bytes(damaged)
+    config = tmp_path / "review.csv"
+    config.write_text(f"subject,report\n001,{figure.name}\n")
+    client = create_app(config, None, tmp_path / "state", tmp_path / "cache").test_client()
+    case, = client.get("/api/workspace").json["tasks"][0]["cases"]
+    url = "/api/review/" + case["id"]
+
+    def save(status):
+        revision = client.get(url + "/context").json["revision"]
+        return client.put(url, json={"status": status, "review_revision": revision})
+
+    rejected = save("Passed")
+    assert rejected.status_code == 422
+    assert "required review image" in rejected.json["error"]
+    assert client.get(url + "/context").json["record"] is None
+    assert save("Flagged").status_code == 200
+    figure.write_bytes(original)
+    assert save("Passed").status_code == 200
+
+
 def test_prepared_mosaic_revalidation_uses_png_and_source_change_times(tmp_path):
     folder = tmp_path / "001"
     folder.mkdir()
@@ -127,6 +162,13 @@ def test_prepared_mosaic_revalidation_uses_png_and_source_change_times(tmp_path)
     assert second.headers["X-VoxelQC-Cache"] == "prepared"
     assert second.data != first.data
     assert second.headers["ETag"] != first.headers["ETag"]
+    complete = prepared.read_bytes()
+    prepared.write_bytes(complete[:-1])
+    os.utime(prepared, ns=(saved.st_atime_ns, saved.st_mtime_ns))
+    assert client.get(url).headers["X-VoxelQC-Cache"] == "generated"
+    prepared.write_bytes(complete)
+    os.utime(prepared, ns=(saved.st_atime_ns, saved.st_mtime_ns))
+    assert client.get(url).headers["X-VoxelQC-Cache"] == "prepared"
     data[2, 3, 4] = 999
     nib.save(nib.Nifti1Image(data, image.affine, image.header), path)
     os.utime(path, (old_time, old_time))

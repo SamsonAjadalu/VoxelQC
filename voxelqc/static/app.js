@@ -1926,7 +1926,7 @@ function closeSidebar() {
 function uncoverDrawerFocus({target}) {
   if (!narrowLayout.matches || !sidebarOpen || !(target instanceof HTMLElement)) return;
   const sidebar = $("case-sidebar");
-  if (sidebar.contains(target)) return;
+  if (sidebar.contains(target) || target.closest("dialog[open]")) return;
   const rect = target.getBoundingClientRect();
   const drawer = sidebar.getBoundingClientRect();
   if (!drawer.height || !rect.width || !rect.height || rect.bottom <= drawer.top ||
@@ -2296,7 +2296,7 @@ function editSettings(visibilityOnly = false) {
   if (mode === "mosaic") {
     const slices = section("Slice selection");
     const axes = ["sagittal", "coronal", "axial"];
-    sliceMode = el("select", null, { "aria-label": "Slice selection" });
+    sliceMode = el("select", null, { id:"slice-selection", "aria-label": "Slice selection" });
     options(sliceMode, [["auto", "Automatic"], ["manual", "Manual"]],
       axes.some((axis) => current[axis + "_mm"]?.length) ? "manual" : "auto");
     slices.append(sliceMode);
@@ -2436,13 +2436,15 @@ function editSettings(visibilityOnly = false) {
     }
   }
   refreshLayerFields();
-  const base = panels.get("underlay");
+  // A named image can itself be called "underlay" or "overlay". It already
+  // has per-image controls and must not also edit the legacy role defaults.
+  const base = !named && panels.get("underlay");
   if (base) {
     field(base, "underlay_cmap", "Colormap", "gray");
     field(base, "underlay_vmin", "Darkest", "", numeric);
     field(base, "underlay_vmax", "Brightest", "", numeric);
   }
-  const overlay = panels.get("overlay");
+  const overlay = !named && panels.get("overlay");
   const signed = Boolean(overlay) && String(current.signed_overlay) === "true";
   const unsignedFields = overlay ? [
     field(overlay, "overlay_cmap", "Colormap", "jet"),
@@ -2499,6 +2501,8 @@ function editSettings(visibilityOnly = false) {
   function redrawSettings(prepared, focus) {
     const active = document.activeElement;
     const restore = !node.hidden && (active === document.body || form.contains(active));
+    // The reviewer can tab to another field while a rendering request is in flight.
+    if (form.contains(active) && (active.name || active.id)) focus = active;
     const optionsOpen = advanced.open;
     rememberImageOffsets();
     void showView(prepared, true);
@@ -2506,12 +2510,17 @@ function editSettings(visibilityOnly = false) {
     if (layerOptions) layerOptions.open = true;
     if (restore && document.activeElement === document.body) {
       const field = focus?.name && node.querySelector(".settings-form")?.elements.namedItem(focus.name);
+      const options = field && field.closest("details");
+      if (options) options.open = true;
       (field || $(focus?.id || apply.id))?.focus({preventScroll:true});
     }
   }
   let validation;
   function busy(value) {
     apply.disabled = value;
+    // The old view is still mounted until the requested settings are ready.
+    const copy = $("copy-view-settings");
+    if (copy) copy.disabled = value;
     apply.textContent = value ? "Applying…" : "Apply settings";
     form.setAttribute("aria-busy", String(value));
   }
@@ -3692,38 +3701,41 @@ async function showView(prepared = new Map(), retryPosition = false, preserveSet
       if (isMRI) {
         const copyStatus = el("span", null, {role:"status", class:"feedback", "aria-label":"View settings status"});
         let pendingCopy;
-        $("exports").append(
-          button("Copy view settings", async () => {
-            pendingCopy?.abort();
-            pendingCopy = new AbortController();
-            const copySignal = AbortSignal.any([signal, pendingCopy.signal]);
-            const frames = interactive
-              ? Object.assign({}, ...volumes.map(volume => volume.frameSettings()))
-              : mosaicFrames(selected.flatMap(pane => paneLayers(pane)));
-            try {
-              const windows = interactive && !named ? legacyWindows() : {};
-              const settings = { ...await validatedSettings(display, changes, copySignal), ...windows };
-              copySignal.throwIfAborted();
-              if (!named) for (const key of inactiveLayerSettings(display, settings.signed_overlay)) delete settings[key];
-              const mask = maskOn && maskApplies(interactive);
-              const axes = ["sagittal_mm", "coronal_mm", "axial_mm"];
-              if (interactive || axes.some(key => settings[key]?.length)) {
-                for (const key of ["n_slices", "min_active_percent", "min_active_voxels"]) delete settings[key];
-              }
-              if (interactive) for (const key of [...axes, "dpi", "title"]) delete settings[key];
-              if (!mask) delete settings.min_active_voxels;
-              const snapshot = { task: task.name, mode: interactive ? "interactive" : "mosaic", display, mask,
-                ...(pagedInteractiveGrid() ? {grid_page:gridPage} : {}),
-                ...(Object.keys(frames).length ? {frames} : {}), ...settings,
-                ...(named ? {layers:namedSnapshot(interactive)} : {}) };
-              await navigator.clipboard.writeText(JSON.stringify(snapshot, null, 2));
-              if (!copySignal.aborted) copyStatus.textContent = "View settings copied.";
-            } catch (e) {
-              if (!copySignal.aborted) copyStatus.textContent = e.message;
+        const copy = button("Copy view settings", async () => {
+          pendingCopy?.abort();
+          pendingCopy = new AbortController();
+          const copySignal = AbortSignal.any([signal, pendingCopy.signal]);
+          const frames = interactive
+            ? Object.assign({}, ...volumes.map(volume => volume.frameSettings()))
+            : mosaicFrames(selected.flatMap(pane => paneLayers(pane)));
+          try {
+            // Playback can advance and the active layer can change while
+            // the server validates settings. Capture both with the frame.
+            const layers = named ? namedSnapshot(interactive) : undefined;
+            const windows = interactive && !named ? legacyWindows() : {};
+            const settings = { ...await validatedSettings(display, changes, copySignal), ...windows };
+            copySignal.throwIfAborted();
+            if (!named) for (const key of inactiveLayerSettings(display, settings.signed_overlay)) delete settings[key];
+            const mask = maskOn && maskApplies(interactive);
+            const axes = ["sagittal_mm", "coronal_mm", "axial_mm"];
+            if (interactive || axes.some(key => settings[key]?.length)) {
+              for (const key of ["n_slices", "min_active_percent", "min_active_voxels"]) delete settings[key];
             }
-          }),
-          copyStatus,
-        );
+            if (interactive) for (const key of [...axes, "dpi", "title"]) delete settings[key];
+            if (!mask) delete settings.min_active_voxels;
+            const snapshot = { task: task.name, mode: interactive ? "interactive" : "mosaic", display, mask,
+              ...(pagedInteractiveGrid() ? {grid_page:gridPage} : {}),
+              ...(Object.keys(frames).length ? {frames} : {}), ...settings,
+              ...(named ? {layers} : {}) };
+            await navigator.clipboard.writeText(JSON.stringify(snapshot, null, 2));
+            if (!copySignal.aborted) copyStatus.textContent = "View settings copied.";
+          } catch (e) {
+            if (!copySignal.aborted) copyStatus.textContent = e.message;
+          }
+        });
+        copy.id = "copy-view-settings";
+        copy.disabled = Boolean($("apply-settings")?.disabled);
+        $("exports").append(copy, copyStatus);
       }
     }
     await Promise.all(selected.map((_, index) => loadPane(index)));
@@ -3857,17 +3869,19 @@ async function start() {
   $("sidebar").onclick = () => toggleSidebar(false);
   document.addEventListener("focusin", uncoverDrawerFocus);
   document.addEventListener("click", focusCaseWorkspace);
+  // Let an open dialog or an in-progress frame edit handle Escape first.
   document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && sidebarOpen && $("case-sidebar").getBoundingClientRect().height &&
-        !e.target.closest("details.layer-dropdown[open]")) {
+    if (e.key === "Escape" && !e.defaultPrevented && sidebarOpen && $("case-sidebar").getBoundingClientRect().height &&
+        !e.target.closest("dialog[open], details.layer-dropdown[open]")) {
       const desktopControl = !e.target.matches("input, textarea, select") &&
         (e.target === document.body || e.target.closest("#case-sidebar, #sidebar-resizer, #settings, #sidebar, #reset-view"));
       if (narrowLayout.matches || desktopControl) {
         e.preventDefault();
         closeSidebar();
-        return;
       }
     }
+  });
+  document.addEventListener("keydown", (e) => {
     const direction = horizontalArrowStep(e);
     if (task.scope !== "case" || !direction || document.querySelector("dialog[open]") ||
         (e.target !== $("case-toolbar") && !e.target.closest("#previous, #next, #case-tools .case"))) return;

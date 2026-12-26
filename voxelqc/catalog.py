@@ -484,6 +484,9 @@ class Catalog(WorkspaceCatalog):
             for table in self.named_tables.values():
                 if name in table.tasks:
                     table.attach(task, unique_columns(table.fields, reserved, table.name))
+        # Check the projected keys once even when several tasks share a table.
+        for name, table in self.named_tables.items():
+            warn_identifier_spelling(self.warnings, name, table.links.keys(), table)
         self.metadata_matches = {name: table.summary() for name, table in self.named_tables.items()}
         for task in self.tasks.values():
             if task["kind"] != "group":

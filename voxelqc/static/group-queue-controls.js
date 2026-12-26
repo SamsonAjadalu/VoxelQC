@@ -1,5 +1,5 @@
 import {queueCandidates, showTasks, showPreview, exportQueue} from "./group-queue-preview.js";
-import {categoryValue, identifierText, parseNumber} from "./chart-values.js";
+import {identifierText, parseNumber} from "./chart-values.js";
 import {fetchOk, workspaceOptions} from "./http.js";
 import {saveReviewQueue, loadReviewQueue} from "./group-review-queue.js";
 
@@ -11,7 +11,7 @@ const unescaped = {"\\":"\\", r:"\r", n:"\n"};
 const displayValue = value => value.replace(/[\\\r\n]/g, char => escaped[char]);
 const exactValue = value => value.replace(/\\([\\rn])/g, (_, char) => unescaped[char]);
 
-export function createGroupQueue(data, query, label, {exactFields, onLaunch, onChange}) {
+export function createGroupQueue(data, query, label, {exactFields, categoryCell, onLaunch, onChange}) {
   const details = byId("review-queue");
   const form = byId("queue-filter");
   const controls = Object.fromEntries(fields.map(field => [field, byId("queue-" + field)]));
@@ -25,8 +25,7 @@ export function createGroupQueue(data, query, label, {exactFields, onLaunch, onC
   const columns = new Set(data.fields.map(field => field.name));
   const metrics = new Set(data.fields.filter(field => field.kind === "metric").map(field => field.name));
   const numeric = new Set(data.numeric_fields || metrics);
-  const missingCells = new Set(data.missing_cells);
-  const missing = (value, column) => categoryValue(value, metrics.has(column), missingCells, exactFields.has(column)) === null;
+  const missing = (value, column) => categoryCell(value, column) === null;
   const cellText = (value, column) => exactFields.has(column) ? (value ?? "") : (value ?? "").trim();
   const hasInspectionOnly = data.rows.some(row => row.case_id && row.reviewable === false);
   let filter, matches, entries = [], dirty = false, checking = false, stale = "";

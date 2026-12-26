@@ -95,6 +95,41 @@ test("a case selected in the narrow drawer remains keyboard navigable after the 
   await expect(identity(page)).toHaveText(motionCases[2]);
 });
 
+test("Escape cancels a frame edit before closing the narrow drawer", async ({page}) => {
+  await page.setViewportSize({width:400,height:700});
+  await page.goto("/");
+  await page.locator("#task").selectOption("Time series with missing voxels");
+  const frame = page.getByRole("spinbutton", {name:"Underlay frame", exact:true});
+  await expect(frame).toHaveValue("1");
+  await button(page, "Viewer").click();
+  await frame.fill("33");
+  await frame.press("Enter");
+  await expect(frame).toHaveAttribute("aria-invalid", "true");
+  await page.keyboard.press("Escape");
+  await expect(frame).toHaveValue("1");
+  await expect(frame).toBeFocused();
+  await expect(page.locator("#case-sidebar")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(page.locator("#case-sidebar")).toBeHidden();
+});
+
+test("Escape closes the image header before the drawer that opened it", async ({page}) => {
+  await page.setViewportSize({width:390,height:844});
+  await page.goto("/");
+  await expect(page.locator("#viewer img")).toBeVisible();
+  await button(page, "Cases").click();
+  await page.getByText("Source images", {exact:true}).click();
+  const trigger = button(page, "Show header for T1 anatomy");
+  await trigger.click();
+  const header = page.getByRole("dialog", {name:"Image header"});
+  await expect(header).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(header).toBeHidden();
+  await expect(trigger).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(page.locator("#case-sidebar")).toBeHidden();
+});
+
 test("frame transport and idle frame input own arrows at both boundaries without stealing edits", async ({page}) => {
   await page.goto("/");
   await page.getByRole("combobox", {name:"QC task"}).selectOption("Time series");

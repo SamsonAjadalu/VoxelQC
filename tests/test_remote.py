@@ -149,14 +149,13 @@ class FakeConnection:
             c.queue_reads = 0
             if c.fail_submit:
                 raise remote.RemoteError("SSH interrupted during submit")
-            return self.result(c.job + ";narval\n")
+            assert "VOXELQC_JOB=" in script
+            return self.result("VOXELQC_JOB=" + c.job + ";narval\n")
         if "VOXELQC_READY=" in script:
             return self.result("VOXELQC_READY=" + json.dumps(
                 {"job_id":c.job, "node":"nc123", "address":"10.20.0.2", "port":41321}))
         if "tail -n" in script:
             return self.result("Error opening workspace\n" if c.fail_job else "Finding workspace files…")
-        if "job-id" in script and "cat" in script and c.queued:
-            return self.result(c.job + "\n")
         return self.result()
 
     def run(self, arguments, **kwargs):
@@ -167,6 +166,10 @@ class FakeConnection:
             c.queue_reads += 1
             if not c.queued:
                 return self.result()
+            if "--format=%A|%j" in args:
+                assert "--user=reviewer" in args
+                name = next(arg.split("=", 1)[1] for arg in args if arg.startswith("--name="))
+                return self.result(f"{c.job}|{name}\n")
             if c.queue_replies:
                 reply = c.queue_replies.pop(0)
                 if isinstance(reply, Exception):
@@ -402,6 +405,26 @@ def test_remote_failure_cancels_only_its_own_slurm_job(tmp_path, fake_launcher, 
     assert cancelled == ([["scancel", cluster.job]] if lost_submission else [])
 
 
+def test_numeric_login_banner_cannot_choose_a_slurm_job(tmp_path):
+    layout = remote.RemoteLayout(tmp_path, "1.0", tmp_path / "w.yaml", "/data", "yaml",
+                                 work_dir=tmp_path / "reviewer's files")
+    Path(layout.session).mkdir(parents=True)
+
+    class Login:
+        def shell(self, script):
+            # Reproduce cluster output without invoking a real scheduler.
+            return subprocess.run(["bash", "-c", "echo 730; sbatch() { echo '555;cluster'; }; " + script],
+                                  text=True, capture_output=True, check=True)
+
+        def run(self, args):
+            assert args == ["squeue", "--noheader", "--user=reviewer", f"--name={layout.job_name}", "--format=%A|%j"]
+            return FakeConnection.result(f"730\n456|other\n555|{layout.job_name}\n")
+
+    ssh = Login()
+    assert remote.recover_job(ssh, layout, "reviewer") == "555"
+    assert remote.submit(ssh, remote_settings(workspace()["remote"]), layout) == "555"
+
+
 def test_startup_retries_queue_errors_without_resubmitting(tmp_path, fake_launcher, monkeypatch, capsys):
     cluster, served = fake_launcher
     cluster.installed = True
@@ -601,6 +624,28 @@ def test_session_recovery_distinguishes_contact_loss_and_confirmed_timeout(
     assert shlex.join(relaunch) in error
     assert "/project/new scans" in error and "/scratch/reviewer/voxelqc" in error
     assert "Copy pending notes" in error and "Only reviews that reached the server" in error
+
+
+def test_unreadable_remote_diagnostics_keep_terminal_status_and_cleanup(tmp_path, monkeypatch):
+    connection = remote.SSHConnection("test.invalid", tmp_path / "socket")
+    layout = remote.RemoteLayout(tmp_path, "1.0", tmp_path / "w.yaml", "/data", "yaml",
+                                 work_dir=tmp_path)
+    commands = []
+
+    def run(command, **kwargs):
+        arguments = shlex.split(command[-1])
+        commands.append(arguments)
+        if arguments[0] in {"scancel", "bash"}:
+            raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(remote.subprocess, "run", run)
+    failure = remote.job_failure(connection, "555", layout, "FAILED")
+    assert isinstance(failure, remote.JobEnded)
+    assert "FAILED" in str(failure) and "Could not read the job log" in str(failure)
+    remote.cleanup(connection, layout, "user", "555", attempted=True)
+    assert commands[-1][:3] == ["rm", "-f", "--"]
+    assert [Path(path).name for path in commands[-1][3:]] == ["server.key", "server.pem", "ca.pem"]
 
 
 def test_openssh_commands_keep_authentication_and_forwarding_local(tmp_path, monkeypatch):

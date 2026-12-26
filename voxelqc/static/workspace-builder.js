@@ -693,26 +693,38 @@ if (editing) {
       }
     }
   };
+}
+
+async function loadDraft() {
+  // Discovery creates a blank task when none exist. Never let it run against
+  // an incomplete editor, which would replace the existing YAML on save.
   try {
     const draft = await api("draft");
+    if (!draft.tasks?.length) throw new Error("No review tasks were loaded.");
     for (const name of draft.reserved_names) reservedNames.add(name);
     legacyMetadata = draft.legacy_metadata;
     metadata.push(...draft.metadata ?? []);
     tasks.push(...draft.tasks);
-    if (tasks.length) {
-      current = tasks.find(task => task.name === draft.selected_task) ?? tasks[0];
-      chooseRoot(draft.root);
-      renderTask();
-    }
+    current = tasks.find(task => task.name === draft.selected_task) ?? tasks[0];
+    chooseRoot(draft.root);
+    renderTask();
+    status("edit-status", "");
+    $("find-files").disabled = false;
+    return true;
   } catch (error) {
-    status("edit-status", error.message);
+    $("task-setup").hidden = true;
+    status("edit-status", `Could not load the workspace. Reload the editor or cancel. ${error.message}`);
+    return false;
   }
 }
-await browse($("folder-path").value);
-const initialScan = scanRevision;
-try {
-  const result = await api("discovery");
-  if (initialScan === scanRevision && displayScan(result)) pollScan(initialScan);
-} catch (error) {
-  if (initialScan === scanRevision) status("scan-status", error.message);
+
+if (!editing || await loadDraft()) {
+  await browse($("folder-path").value);
+  const initialScan = scanRevision;
+  try {
+    const result = await api("discovery");
+    if (initialScan === scanRevision && displayScan(result)) pollScan(initialScan);
+  } catch (error) {
+    if (initialScan === scanRevision) status("scan-status", error.message);
+  }
 }

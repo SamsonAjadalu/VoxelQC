@@ -47,6 +47,22 @@ test("applying settings with Enter keeps keyboard focus on the edited control", 
   await expect(button(page, "Reset settings")).toBeFocused();
 });
 
+test("a delayed Mosaic update preserves the next field the reviewer focused", async ({page}) => {
+  await openSettings(page);
+  const title = page.getByLabel("Mosaic title", {exact:true});
+  const count = page.getByLabel("Axial slice count", {exact:true});
+  await title.fill("Review slices");
+  let hold;
+  const pending = new Promise(resolve => { hold = resolve; });
+  await page.route("**/api/mosaic/**", route => hold(route), {times:1});
+  await title.press("Enter");
+  const request = await pending;
+  await count.focus();
+  await request.continue();
+  await expect(title).toHaveAttribute("data-initial", "Review slices");
+  await expect(count).toBeFocused();
+});
+
 test("Mosaic contrast reset keeps the rendered slice choices and unapplied settings", async ({page}) => {
   await openSettings(page);
   const image = page.locator("#viewer img");
@@ -118,6 +134,71 @@ test("a superseded Copy request cannot overwrite the latest copy feedback", asyn
   expect(await page.evaluate(() => window.copiedSettings.title)).toBe("Selected slices");
 });
 
+test("a delayed Copy keeps the named frame and its contrast together during playback", async ({page}) => {
+  await openSettings(page);
+  await page.locator("#task").selectOption("Flat opening frame");
+  await button(page, "Mosaic").click();
+  // A custom setting triggers the asynchronous settings check when copying.
+  const title = page.getByLabel("Mosaic title", {exact:true});
+  await title.fill("Signal");
+  await title.press("Enter");
+  await expect(title).toHaveAttribute("data-initial", "Signal");
+  await button(page, "Interactive").click();
+  const frame = page.getByRole("spinbutton", {name:"Signal frame", exact:true});
+  await expect(frame).toHaveValue("1");
+  const flat = await copiedSettings(page);
+  expect(flat.frames.signal).toBe(1);
+  const held = Promise.withResolvers();
+  await page.route("**/api/settings/*", route => held.resolve(route), {times:1});
+  const snapshot = copiedSettings(page);
+  const request = await held.promise;
+  try {
+    await button(page, "Play").click();
+    await expect(frame).toHaveValue("2");
+  } finally {
+    await request.continue();
+  }
+  expect(await snapshot).toEqual(flat);
+  const next = await copiedSettings(page);
+  expect(next.frames.signal).toBe(2);
+  expect(next.layers.settings).not.toEqual(flat.layers.settings);
+});
+
+test("Copy is disabled during Apply and resumes with the rendered Mosaic settings", async ({page}) => {
+  await openSettings(page);
+  const title = page.getByLabel("Mosaic title", {exact:true});
+  const copy = button(page, "Copy view settings");
+  await title.fill("Selected slices");
+  const request = await applyAndHold(page, "**/api/mosaic/**");
+  try {
+    await expect(button(page, "Applying…")).toBeDisabled();
+    await expect(copy).toBeDisabled();
+    await copy.evaluate(control => control.click());
+    expect(await page.evaluate(() => window.copiedSettings)).toBeUndefined();
+  } finally {
+    await request.continue();
+  }
+  await expect(copy).toBeEnabled();
+  expect((await copiedSettings(page)).title).toBe("Selected slices");
+
+  await title.fill("Invalid");
+  const rejected = await applyAndHold(page, "**/api/mosaic/**");
+  await expect(copy).toBeDisabled();
+  await rejected.fulfill({status:422, json:{error:"Invalid title"}});
+  await expect(copy).toBeEnabled();
+  expect((await copiedSettings(page)).title).toBe("Selected slices");
+
+  await title.fill("Superseded");
+  const editing = await applyAndHold(page, "**/api/mosaic/**");
+  await expect(copy).toBeDisabled();
+  const aborted = page.waitForEvent("requestfailed", {predicate:r => r === editing.request()});
+  await title.fill("Unapplied draft");
+  await editing.continue();
+  await aborted;
+  await expect(copy).toBeEnabled();
+  expect((await copiedSettings(page)).title).toBe("Selected slices");
+});
+
 test("collapsing settings preserves drafts and a submitted mosaic finishes while hidden", async ({page}) => {
   await openSettings(page);
   const title = page.getByLabel("Mosaic title", {exact: true});
@@ -187,16 +268,37 @@ test("moving a live volume slice preserves a pending change to its colormap", as
   const slice = coordinate(page, "Z");
   await expect(slice).toBeVisible();
   const colormap = page.locator('#controls [name="underlay_cmap"]');
+  const copy = button(page, "Copy view settings");
+  const original = await copy.elementHandle();
+  const jet = Promise.withResolvers(), hot = Promise.withResolvers();
+  await page.route("**/api/palette/*", async route => {
+    const name = route.request().url().split("/").pop();
+    if (name === "jet") await jet.promise;
+    if (name === "hot") await hot.promise;
+    await route.continue();
+  });
+  const earlier = page.waitForRequest("**/api/palette/jet");
+  await colormap.selectOption("jet");
+  await button(page, "Apply settings").click();
+  await earlier;
+  await expect(copy).toBeDisabled();
+  const latest = page.waitForRequest("**/api/palette/hot");
   await colormap.selectOption("hot");
-  const request = await applyAndHold(page, "**/api/settings/**");
+  await button(page, "Apply settings").click();
+  await latest;
+  const superseded = page.waitForResponse("**/api/palette/jet");
+  jet.resolve();
+  await (await superseded).finished();
   const originalPosition = await slice.inputValue();
   await button(page, "Move superior").click();
   const newPosition = await slice.inputValue();
   expect(newPosition).not.toBe(originalPosition);
   await expect(button(page, "Applying…")).toBeDisabled();
-  await request.continue();
-  await expect(button(page, "Copy view settings")).toBeVisible();
-  await expect.poll(async () => (await copiedSettings(page)).underlay_cmap).toBe("hot");
+  await expect(copy).toBeDisabled();
+  hot.resolve();
+  await expect(copy).toBeEnabled();
+  expect(await original.evaluate(element => element.isConnected)).toBe(true);
+  expect((await copiedSettings(page)).underlay_cmap).toBe("hot");
   await expect(slice).toHaveValue(newPosition);
 });
 
@@ -263,8 +365,9 @@ test("mask and slice controls copy only the settings used by the rendered mosaic
   await selection.selectOption("manual");
   await page.getByLabel("axial positions (mm)").fill("0");
   await button(page, "Apply settings").click();
-  await expect.poll(async () => (await copiedSettings(page)).axial_mm).toEqual([0]);
+  await expect(button(page, "Copy view settings")).toBeEnabled();
   const manual = await copiedSettings(page);
+  expect(manual.axial_mm).toEqual([0]);
   expect(manual.mask).toBe(true);
   for (const key of ["n_slices", "min_active_percent", "min_active_voxels"]) expect(manual).not.toHaveProperty(key);
 });

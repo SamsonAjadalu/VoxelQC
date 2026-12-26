@@ -220,8 +220,18 @@ def valid_triplet(point):
 
 
 def valid_camera(camera):
+    if not isinstance(camera, dict):
+        return False
+    if "clip" in camera:
+        # NiiVue has six active clipping presets. Its wheel adjusts depth
+        # independently of the preset, from -1.5 to 1.5.
+        clip = camera["clip"]
+        if not (isinstance(clip, dict) and set(clip) == {"plane", "preset"}
+                and valid_triplet(clip["plane"]) and -1.5 <= clip["plane"][0] <= 1.5
+                and type(clip["preset"]) is int and 1 <= clip["preset"] <= 6):
+            return False
     # NiiVue's supported slice layouts run from axial (0) to 3D render (4).
-    return (isinstance(camera, dict) and set(camera) == {"pan", "sliceType", "azimuth", "elevation"}
+    return (set(camera) - {"clip"} == {"pan", "sliceType", "azimuth", "elevation"}
             and valid_triplet(camera["pan"]) and type(camera["sliceType"]) is int and 0 <= camera["sliceType"] <= 4
             and all(type(value) in (int, float) and -1e9 < value < 1e9
                     for value in (camera["azimuth"], camera["elevation"])))

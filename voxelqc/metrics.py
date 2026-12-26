@@ -10,8 +10,8 @@ from .imaging import aligned, header, image_values, validate_payload, version
 from .mosaic import load_volume
 
 
-# Earlier versions could lose variance in nearly constant or extreme-valued data.
-METRIC_VERSION = 3
+# Earlier versions could lose a finite mean DVARS when its peak overflowed.
+METRIC_VERSION = 4
 # Each entry defines the exported column, its unit, and its interpretation.
 METRIC_FIELDS = {
     "image": {
@@ -256,7 +256,9 @@ def temporal_measurements(image, roi, check):
                 delta = values[common] * .5 - previous[common] * .5
             power = scale_samples(delta, delta.min(), delta.max()) + int(overflow)
             np.square(delta, out=delta)
-            dvars.append(float(np.ldexp(np.sqrt(delta.mean()), power)))
+            # Keep the scale separate until averaging. Even a single RMS
+            # above the float64 range can contribute to a finite mean.
+            dvars.append((math.sqrt(delta.mean()), power))
         # Work on differences from frame one. Track sample deviation directly
         # with the Welford recurrence to avoid overflowing or underflowing squares.
         delta = values * scale
@@ -276,10 +278,10 @@ def temporal_measurements(image, roi, check):
     else:
         notes.append("No complete varying voxel series")
     if dvars:
-        peak = max(dvars)
-        samples = np.asarray(dvars)
-        power = scale_samples(samples, 0., peak)
-        result.update(mean_dvars=float(np.ldexp(samples.mean(), power)), max_dvars=peak)
+        power = max((exponent for rms, exponent in dvars if rms), default=0)
+        samples = [math.ldexp(rms, exponent - power) for rms, exponent in dvars]
+        average = math.fsum(samples) / len(samples)
+        result.update(mean_dvars=float(np.ldexp(average, power)), max_dvars=float(np.ldexp(max(samples), power)))
     else:
         notes.append("No finite consecutive frame pairs")
     return result, notes

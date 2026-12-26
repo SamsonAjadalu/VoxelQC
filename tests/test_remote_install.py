@@ -23,6 +23,8 @@ def viewer_wheel(directory, *, incomplete=False):
     files = {
         "voxelqc/__init__.py": "",
         "voxelqc/server.py": "def create_app(): pass",
+        "voxelqc/templates/case-unavailable.html": "page",
+        "voxelqc/references/template.nii.gz": "atlas",
         f"{info}/WHEEL": "Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
         f"{info}/METADATA": "Metadata-Version: 2.1\nName: voxelqc\nVersion: 1.0\n",
     }
@@ -60,6 +62,26 @@ class LocalShell:
         return result
 
 
+def test_batch_worker_imports_the_verified_version_despite_cluster_pythonpath(tmp_path, monkeypatch):
+    shell = LocalShell(tmp_path)
+    viewer_wheel(shell.wheels)
+    settings = RemoteSettings("localhost", "1.0", str(tmp_path / "work"), python_module=None)
+    layout = remote.RemoteLayout(tmp_path, "1.0", tmp_path / "review.yaml", "/data", "",
+                                 work_dir=settings.work_dir)
+    remote.install_environment(shell, settings, layout)
+    # A different installation can be on the submitter's exported Python path.
+    previous = tmp_path / "previous" / "voxelqc"
+    previous.mkdir(parents=True)
+    (previous / "__init__.py").write_text("")
+    monkeypatch.setenv("PYTHONPATH", str(previous.parent))
+    monkeypatch.setenv("SLURM_CPUS_PER_TASK", "1")
+    assert remote.environment_ready(shell, settings, layout)
+    shell.shell(remote.work_dir_check(layout, login=True))
+    Path(layout.session / "worker.py").write_text("import voxelqc\nprint(voxelqc.__file__)\n")
+    loaded = shell.shell(remote.batch_script(settings, layout)).stdout.strip()
+    assert Path(loaded).resolve().is_relative_to(Path(layout.environment).resolve())
+
+
 def test_repair_missing_pip_and_missing_or_truncated_assets(tmp_path):
     shell = LocalShell(tmp_path)
     viewer_wheel(shell.wheels)
@@ -71,6 +93,15 @@ def test_repair_missing_pip_and_missing_or_truncated_assets(tmp_path):
     remote.install_environment(shell, settings, layout)
     assert remote.environment_ready(shell, settings, layout)
     app = next(env.glob("lib/python*/site-packages/voxelqc/static/app.js"))
+    for path in ("references/template.nii.gz", "templates/case-unavailable.html"):
+        asset = app.parents[1] / path
+        original = asset.read_bytes()
+        asset.write_bytes(b"?" * len(original))
+        assert not remote.environment_ready(shell, settings, layout)
+        asset.unlink()
+        assert not remote.environment_ready(shell, settings, layout)
+        asset.write_bytes(original)
+    assert remote.environment_ready(shell, settings, layout)
     # Some Python versions hide missing files in Distribution.files. The
     # installed RECORD must still catch losses outside the core asset list.
     other = app.with_name("group.js")

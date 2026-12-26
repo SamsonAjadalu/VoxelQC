@@ -18,6 +18,7 @@ class MetadataTable:
     def __init__(self, name, spec, header, rows, tasks):
         self.name = name
         self.spec = spec
+        self.filename = spec["file"]
         self.header = header
         self.dimensions = tuple(field for field in IDS if field + "_column" in spec)
         self.columns = [spec[field + "_column"] for field in self.dimensions]
