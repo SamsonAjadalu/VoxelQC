@@ -20,12 +20,13 @@ export function linkMessage(row) {
   if (row.match_status) return row.match_status;
   if (row.reviewable === false && row.case_id) return "Inspection only.";
   if (row.cases?.length > 1) return `${row.cases.length.toLocaleString()} matching scans`;
+  if (row.cases?.length === 1 && !row.case_id) return "Only a different task has a matching scan.";
   return row.case_id ? "" : "No linked case for this row.";
 }
 
 export function showCaseLinks(container, row, address) {
   container.replaceChildren();
-  if (!row.cases || row.cases.length < 2) return;
+  if (!row.cases?.length || row.case_id) return;
   const sections = new Map();
   for (const item of row.cases) {
     if (!sections.has(item.task)) {

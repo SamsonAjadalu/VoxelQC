@@ -276,6 +276,49 @@ test("edit a running YAML workspace, cancel or save, retain reviews and reject s
   }
 });
 
+test("rating names are distinct and a text rating called Unscored is separate from clearing", async ({page}) => {
+  const root = mkdtempSync(join(tmpdir(), "voxelqc-rating-labels-"));
+  const {start, stop} = builderServer();
+  const button = name => page.getByRole("button", {name, exact:true});
+  try {
+    const url = await start(["tests/serve_builder.py", root]);
+    await page.goto(url);
+    await button("Use this folder and find files").click();
+    await expect(page.locator("#scan-status")).toContainText("7 supported files");
+    await page.getByLabel("Path suggestions").selectOption(figure);
+    await button("Add to task").click();
+    await page.locator("#task-ratings summary").click();
+    for (let i = 0; i < 2; i++) {
+      await button("Add criterion").click();
+      const criterion = page.locator("#rating-criteria .builder-block").last();
+      await criterion.getByLabel("Criterion name").fill("Confidence");
+      await criterion.getByLabel("Label 1").fill("Unscored");
+      await criterion.getByLabel("Label 2").fill("High");
+    }
+    await button("Preview matches").click();
+    await expect(page.locator("#preview-status")).toContainText("Duplicate rating criterion name");
+    await page.getByLabel("Criterion name").last().fill("Quality");
+    await button("Preview matches").click();
+    await button("Save and open workspace").click();
+    await page.locator("#rating-settings summary").click();
+    const field = page.getByLabel("Confidence", {exact:true});
+    await expect(field.locator("option")).toHaveText(["Unscored (clear rating)", "Unscored", "High"]);
+    const choose = async label => {
+      const saved = page.waitForResponse(r => r.request().method() === "PUT" && r.url().includes("/api/review/"));
+      await field.selectOption({label});
+      return (await saved).json();
+    };
+    expect((await choose("Unscored")).ratings.confidence).toEqual({label:"Unscored"});
+    await page.reload();
+    await page.locator("#rating-settings summary").click();
+    await expect(field.locator("option:checked")).toHaveText("Unscored");
+    expect((await choose("Unscored (clear rating)")).ratings).toBeUndefined();
+  } finally {
+    await stop();
+    rmSync(root, {recursive:true, force:true});
+  }
+});
+
 test("build named metadata, ratings and MRI measurements, then edit without changing a saved rating", async ({page}) => {
   test.setTimeout(90000);
   page.setDefaultTimeout(10000);

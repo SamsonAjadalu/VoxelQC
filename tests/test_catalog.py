@@ -50,6 +50,23 @@ def test_invalid_render_settings(settings):
         render_settings(settings,"Bad")
 
 
+def test_figure_alternatives_keep_only_actually_independent_cases(tmp_path):
+    folder = tmp_path / "001" / "A"
+    folder.mkdir(parents=True)
+    (folder / "qc.png").touch()
+    (folder.parent / "reference.png").touch()
+    config = tmp_path / "workspace.yaml"
+    config.write_text("""tasks:
+  Reports:
+    figures:
+      - path: ["{subject}/qc.png", "{subject}/{session}/qc.png"]
+      - path: ["{subject}/reference.png", "{subject}/other.png"]
+""")
+    assert [c["key"] for c in Catalog(config).tasks["Reports"]["cases"]] == [("001", "A", "")]
+    (folder.parent / "qc.png").touch()
+    assert [c["key"] for c in Catalog(config).tasks["Reports"]["cases"]] == [("001", "", ""), ("001", "A", "")]
+
+
 def test_alternate_collision_and_missing_optional(data,tmp_path):
     p=tmp_path/"layout.ini"
     p.write_text("[MRI]\nunderlay={subject}/anat.nii.gz | {subject}/other.nii.gz\noverlay={subject}/missing.nii\n[MRI.metadata]\nfile=absent.tsv\nsubject_column=id")

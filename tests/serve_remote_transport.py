@@ -24,6 +24,7 @@ tasks:
       raw: {name: T1, path: "{subject}/{session}/anat.nii.gz"}
       mask: {name: Mask, path: "{subject}/{session}/mask.nii.gz"}
     default_underlay: raw
+    ratings: {coverage: {name: Coverage, choices: [Complete, Partial]}}
     default_overlays: [mask]
     default_mode: interactive
     n_slices: 4

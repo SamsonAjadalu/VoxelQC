@@ -197,9 +197,13 @@ def environment_check(settings, layout):
     python = q(layout.environment / "bin/python")
     # Check the installed wheel's own manifest. A module import and pip check
     # alone both succeed if a browser asset was lost during installation.
+    # Distribution.files can omit paths that no longer exist. Read RECORD
+    # directly so losing even a non-entrypoint module triggers repair.
     code = """from base64 import urlsafe_b64encode
+from csv import reader
 from hashlib import sha256
 from importlib.metadata import distribution
+from io import StringIO
 from pathlib import Path
 import sys
 
@@ -207,19 +211,18 @@ dist = distribution("voxelqc")
 root = Path(dist.locate_file("voxelqc")).resolve()
 if dist.version != sys.argv[1] or not root.is_relative_to(Path(sys.prefix).resolve()):
     sys.exit(1)
-files = {str(p): p for p in dist.files or ()}
+files = {name: (digest, size) for name, digest, size in reader(StringIO(dist.read_text("RECORD") or ""))}
 for name in ("server.py", "static/index.html", "static/app.js", "static/volume.bundle.js"):
     if "voxelqc/" + name not in files:
         sys.exit(1)
-for name, entry in files.items():
+for name, (digest, size) in files.items():
     if name.startswith("voxelqc/") and (name.startswith("voxelqc/static/") or name.endswith(".py")):
-        path = entry.locate()
-        if not path.is_file() or entry.size is None or path.stat().st_size != entry.size:
+        path = dist.locate_file(name)
+        if not path.is_file() or not path.resolve().is_relative_to(root) or str(path.stat().st_size) != size:
             sys.exit(1)
-        if entry.hash and entry.hash.mode == "sha256":
-            actual = urlsafe_b64encode(sha256(path.read_bytes()).digest()).decode().rstrip("=")
-            if actual != entry.hash.value:
-                sys.exit(1)
+        actual = urlsafe_b64encode(sha256(path.read_bytes()).digest()).decode().rstrip("=")
+        if digest != "sha256=" + actual:
+            sys.exit(1)
 """
     return (f"{python} -IB -c {q(code)} {q(settings.version)} >/dev/null 2>&1 && "
             f"{python} -IB -m pip --disable-pip-version-check check >/dev/null 2>&1")

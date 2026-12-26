@@ -11,10 +11,16 @@ test("Frame controls and the voxel graph choose each run's Mosaic frame", async 
   await page.goto("/");
   const button = name => page.getByRole("button", {name, exact:true});
   await page.getByRole("combobox", {name:"QC task"}).selectOption("Time series");
+  // Wait for the new task's two panes before clicking the narrow toolbar.
+  await expect(page.getByText("Frame 1 · switch to Interactive to browse frames", {exact:true})).toHaveCount(2);
+  await expect(button("Pass")).toBeEnabled();
   await button("Interactive").click();
+  await expect(button("Interactive")).toHaveAttribute("aria-pressed", "true");
   const raw = page.getByRole("group", {name:"Raw frames", exact:true});
   const processed = page.getByRole("group", {name:"Processed frames", exact:true});
   const rawFrame = raw.getByRole("spinbutton"), processedFrame = processed.getByRole("spinbutton");
+  await expect(rawFrame).toHaveValue("1");
+  await expect(processedFrame).toHaveValue("1");
   await expect(page.locator('.frame-controls input[type="range"]')).toHaveCount(0);
   const caseLabel = page.locator("#identity");
   const initialCase = await caseLabel.textContent();

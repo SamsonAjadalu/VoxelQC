@@ -159,6 +159,38 @@ def test_sparse_assets_use_bare_directories_identified_by_filename_entities(tmp_
     assert cases[0]["figures"] and not cases[1]["figures"]
 
 
+@pytest.mark.parametrize("reference", ["templates", "study-reference"])
+def test_fixed_reference_overlapping_subject_pattern_is_shown_and_excluded(tmp_path, reference):
+    files = [f"{folder}/T1.nii.gz" for folder in ("001", "002", reference)]
+    for file in files:
+        path = tmp_path / file
+        path.parent.mkdir()
+        nib.save(nib.Nifti1Image(np.ones((3, 3, 3)), np.eye(4)), path)
+    suggestions, _ = suggested_paths(files)
+    pattern = "{subject}/T1.nii.gz"
+    assert {s["path"]:s["count"] for s in suggestions} == {pattern:2, files[-1]:1}
+    builder = WorkspaceBuilder(tmp_path, tmp_path / "state", tmp_path / "cache")
+    client = Client(builder, Response)
+    headers = {"X-VoxelQC-Builder":builder.token}
+    task = {"name":"Anatomy", "underlay":"t1", "files":[
+        {"key":"t1", "kind":"image", "name":"T1", "path":pattern},
+        {"key":"ref", "kind":"image", "name":"Template", "path":files[-1]}]}
+    draft = {"root":str(tmp_path), "tasks":[task]}
+    preview = preview_edit(client, headers, draft)
+    assert any("fixed reference" in warning and files[-1] in warning for warning in preview["warnings"])
+    assert preview["tasks"][0]["cases"] == 2
+    config = tmp_path / "saved.yaml"
+    save = client.post("/api/builder/save", headers=headers, json={"token":preview["token"], "path":str(config)})
+    assert save.status_code == 200
+    cases = Catalog(config).tasks["Anatomy"]["cases"]
+    assert [case["key"][0] for case in cases] == ["001", "002"]
+    assert all(case["assets"]["t1"] != case["assets"]["template"] for case in cases)
+    # A folder name alone never makes a file a reference.
+    headers, draft = open_editor(client)
+    draft["tasks"][0]["files"].pop()
+    assert preview_edit(client, headers, draft)["tasks"][0]["cases"] == 3
+
+
 def test_builder_marks_unresolved_folder_roles_instead_of_guessing():
     files = ["001/01/sub-001_ses-01_run-01_T1w.nii.gz", "001/02/sub-001_ses-02_run-02_T1w.nii.gz",
              "001/01/report.png"]
@@ -641,6 +673,36 @@ def test_edit_reserves_reviewed_task_names_and_reuses_unreviewed_names(tmp_path)
     assert "Unused" in yaml.safe_load(config.read_text())["tasks"]
 
 
+@pytest.mark.parametrize("suffix,delimiter", [("csv", ","), ("tsv", "\t")])
+def test_table_quoting_preserves_multiline_values_and_stops_broken_records(tmp_path, suffix, delimiter):
+    create_dataset(tmp_path)
+    path = tmp_path / f"visits.{suffix}"
+    builder = WorkspaceBuilder(tmp_path, tmp_path / "state", tmp_path / "cache")
+    client = Client(builder, Response)
+    headers = {"X-VoxelQC-Builder":builder.token}
+    draft = definitions(tmp_path)
+    spec = {"file":path.name, "subject_column":"subject", "session_column":"session"}
+    draft["metadata"] = [{"name":"Visits", **spec}]
+    body = 'subject,session,site\n001,A,"North\n001,B,South\n010,A,West\n'
+    path.write_text(body.replace(",", delimiter))
+    invalid = client.post("/api/builder/preview", headers=headers, json=draft)
+    assert invalid.status_code == 422 and f"{path.name}, line 2" in invalid.json["error"]
+    assert builder.preview is None
+    legacy = {"dataset":{"root":str(tmp_path)}, "metadata":spec,
+              "tasks":{"Review":{"images":{"scan":{"name":"Scan", "path":RAW}}}}}
+    with pytest.raises(ValueError, match=f"{path.name}, line 2"):
+        preview_catalog(legacy)
+
+    path.write_text(body.replace("North", 'North\n""A"" wing"').replace(",", delimiter))
+    preview = preview_edit(client, headers, draft)
+    assert preview["metadata"]["Visits"]["matched"] == 3
+    config = tmp_path / "configured.yaml"
+    saved = client.post("/api/builder/save", headers=headers, json={"token":preview["token"], "path":str(config)})
+    assert saved.status_code == 200
+    rows = client.get("/api/group/table", query_string={"task":"Visits"}).json["rows"]
+    assert [r["values"]["site"] for r in rows] == ['North\n"A" wing', "South", "West"]
+
+
 def test_builder_read_headers_requires_session_and_only_suggests_unambiguous_keys(tmp_path):
     builder = WorkspaceBuilder(tmp_path, tmp_path / "state", tmp_path / "cache")
     client = Client(builder, Response)
@@ -796,6 +858,88 @@ def test_builder_accepts_all_metric_inputs_and_rating_forms_and_preserves_histor
     assert client.get(context).json["record"]["ratings"] == saved
 
 
+def test_separate_yaml_cannot_reinterpret_shared_scores_even_after_an_equivalent_open(tmp_path):
+    root, state, cache = tmp_path / "data", tmp_path / "state", tmp_path / "cache"
+    create_dataset(root)
+    original, other = tmp_path / "motion.yaml", tmp_path / "second.yaml"
+
+    def write(path, name, choices):
+        task = {"images":{"t1":{"name":"Raw", "path":RAW}}, "ratings":{"quality":{"name":name, "choices":choices}}}
+        path.write_text(yaml.safe_dump({"dataset":{"root":str(root)}, "tasks":{"Anatomy":task}}))
+
+    write(original, "Motion", [1, 2])
+    first = create_app(original, None, state, cache).test_client()
+    case = first.get("/api/workspace").json["tasks"][0]["cases"][0]["id"]
+    url = f"/api/review/{case}"
+    revision = first.get(url + "/context").json["revision"]
+    ratings = {"quality":{"score":1}}
+    assert first.put(url, json={"ratings":ratings, "review_revision":revision}).status_code == 200
+    write(other, "Quality", [1, 2])
+    with pytest.raises(ValueError, match="rating ID 'quality'.*different name or scale"):
+        create_app(other, None, state, cache)
+
+    write(other, "Motion", [2, 1.0])
+    shared = create_app(other, None, state, cache)
+    client = Client(WorkspaceBuilder(root, state, cache, active=shared), Response)
+    assert client.get(url + "/context").json["record"]["ratings"] == ratings
+    headers, draft = open_editor(client)
+    draft["tasks"][0]["ratings"][0]["name"] = "Quality"
+    rejected = client.post("/api/builder/preview", headers=headers, json=draft)
+    assert rejected.status_code == 422 and "criterion ID 'quality'" in rejected.json["error"]
+    write(other, "Motion", [0, 1])
+    with pytest.raises(ValueError, match="rating ID 'quality'"):
+        create_app(other, None, state, cache)
+    assert first.get(url + "/context").json["record"]["ratings"] == ratings
+    assert create_app(original, None, state, cache).test_client().get(url + "/context").json["record"]["ratings"] == ratings
+
+
+@pytest.mark.parametrize("switch_root", [False, True])
+@pytest.mark.parametrize(("target_name", "target_choices", "expected_id"), [
+    ("Motion", [1, 2], "quality_2"),
+    ("Quality", [0, 1], "quality_2"),
+    ("Quality", [1, 2], "quality"),
+])
+def test_builder_checks_scales_before_allocating_ids(tmp_path, switch_root, target_name, target_choices, expected_id):
+    state, cache = tmp_path / "state", tmp_path / "cache"
+    root, other = tmp_path / "first", tmp_path / "second"
+    create_dataset(root)
+    create_dataset(other)
+    images = {"raw":{"name":"Raw", "path":RAW}}
+
+    def workspace(path, dataset, **extra):
+        path.write_text(yaml.safe_dump({"dataset":{"root":str(dataset)},
+                                        "tasks":{"Anatomy":{"images":images, **extra}}}))
+        return create_app(path, None, state, cache)
+
+    config = tmp_path / "first.yaml"
+    builder = WorkspaceBuilder(root, state, cache, active=workspace(config, root if switch_root else other))
+    client = Client(builder, Response)
+    headers, draft = open_editor(client)
+    draft["root"] = str(other)
+    draft["tasks"][0]["ratings"].append({"name":"Quality", "type":"score", "choices":[{"score":"1"}, {"score":"2"}]})
+    initial = preview_edit(client, headers, draft)
+    # A separate YAML opens the target dataset after the first preview.
+    second = workspace(tmp_path / "second.yaml", other, ratings={"quality":{"name":target_name,
+                                                                         "choices":target_choices}}).test_client()
+    case = second.get("/api/workspace").json["tasks"][0]["cases"][0]["id"]
+    url = f"/api/review/{case}"
+    score = {"quality":{"score":1}}
+    revision = second.get(url + "/context").json["revision"]
+    assert second.put(url, json={"ratings":score, "review_revision":revision}).status_code == 200
+    if expected_id != "quality":
+        assert client.post("/api/builder/save", headers=headers, json={"token":initial["token"]}).status_code == 409
+    # Reopening the editor after a foreign score should still allow legitimate
+    # sharing without treating all foreign IDs as locally retired.
+    headers, _ = open_editor(client)
+    preview = preview_edit(client, headers, draft)
+    assert list(yaml.safe_load(preview["yaml"])["tasks"]["Anatomy"]["ratings"]) == [expected_id]
+    assert client.post("/api/builder/save", headers=headers, json={"token":preview["token"]}).status_code == 200
+    reopened = create_app(config, None, state, cache).test_client()
+    model = reopened.get("/api/workspace").json
+    assert model["tasks"][0]["options"]["ratings"][0]["id"] == expected_id
+    assert model["reviews"][case]["ratings"] == score
+
+
 @pytest.mark.parametrize("upgrade", [False, True])
 def test_retired_rating_ids_follow_task_across_roots_and_renames(editable_workspace, tmp_path, upgrade):
     root, config, document, builder, client = editable_workspace
@@ -936,6 +1080,9 @@ def test_edit_legacy_task_table_alongside_named_tables_retains_columns(tmp_path)
     ("metrics", {"name":"Repeated input", "type":"correlation", "image":"1", "second":"1"}),
     ("metrics", {"name":"Unsupported mask", "type":"mask", "image":"1", "mask":"2"}),
     ("ratings", {"name":"Invalid score", "type":"score", "choices":[{"score":"nan"}]}),
+    ("ratings", {"name":"Underflow", "type":"score", "choices":[{"score":"1e-400"}]}),
+    ("ratings", {"name":"Not JSON safe", "type":"score", "choices":[{"score":"1152921504606846976"}]}),
+    ("ratings", {"name":"Ambiguous", "type":"text", "choices":[{"label":"Poor"}, {"label":" Poor "}]}),
     ("ratings", {"name":"Invalid scale", "type":"score", "choices":[{"score":"1"}, {"score":"1.0"}]}),
     ("ratings", {"name":"Invalid label", "type":"pair", "choices":[{"score":"0"}]}),
     ("ratings", {"name":"Reused ID", "id":"stolen", "type":"text", "choices":[{"label":"New"}]}),

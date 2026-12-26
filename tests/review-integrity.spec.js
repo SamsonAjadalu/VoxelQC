@@ -1,0 +1,305 @@
+const {test, expect} = require("@playwright/test");
+const {readFileSync, writeFileSync} = require("node:fs");
+const {join} = require("node:path");
+
+const button = (page, name) => page.getByRole("button", {name, exact:true});
+const status = page => page.locator("#reviewbar strong");
+const blank = {status:"Unreviewed", reason:"", notes:"", evidence:null};
+
+const reviewTest = test.extend({
+  scan:async ({page, request}, use) => {
+    const model = await (await request.get("/api/workspace")).json();
+    const first = model.tasks.find(task => task.name === "Manual ratings").cases.find(c => c.key[1] === "visit-B");
+    const url = "/api/review/" + first.id;
+    const context = async () => (await request.get(url + "/context")).json();
+    const update = async fields => {
+      const {revision} = await context();
+      const result = await request.put(url, {data:{...fields, review_revision:revision}});
+      expect(result.ok(), await result.text()).toBeTruthy();
+    };
+    const ratings = {coverage:null, motion:null, confidence:null};
+    await update({...blank, ratings});
+    const image = join(model.dataset_root, ...first.key.filter(Boolean), "anat.nii.gz");
+    let previous;
+    const replace = () => {
+      previous = readFileSync(image);
+      writeFileSync(image, readFileSync(join(model.dataset_root, "001/visit-A/shifted.nii.gz")));
+    };
+    const open = async () => {
+      await page.goto("/?case=" + first.id);
+      await expect(button(page, "Pass")).toBeEnabled();
+    };
+    const write = () => page.waitForResponse(r => r.url().endsWith(url) && r.request().method() === "PUT");
+    const rate = async label => {
+      const field = page.getByLabel("Coverage", {exact:true});
+      if (!await field.isVisible()) await page.locator("#rating-settings summary").click();
+      const saved = write();
+      await field.selectOption({label});
+      const response = await saved;
+      expect(response.status()).toBe(200);
+      await page.locator("#rating-settings summary").click();
+      return response.request().postDataJSON();
+    };
+    try {
+      await use({url, open, update, context, replace, write, rate});
+    } finally {
+      if (previous) writeFileSync(image, previous);
+      const original = model.reviews[first.id];
+      await update({...blank, ...original, ratings:{...ratings, ...original?.ratings}});
+    }
+  },
+});
+
+reviewTest("reloading a replaced scan retires the rejected Pass and keeps the old draft readable", async ({page, scan}) => {
+  await scan.update({status:"Flagged", notes:"Saved"});
+  await scan.open();
+  await page.getByText("Flag details (optional)", {exact:true}).click();
+  await page.getByLabel("Optional notes").fill("Check prior scan");
+  const old = await scan.context();
+  scan.replace();
+  const rejected = scan.write();
+  await button(page, "Pass").click();
+  expect((await rejected).status()).toBe(409);
+  await button(page, "Reload case").click();
+  await expect(button(page, "Pass")).toBeEnabled();
+  await expect(status(page)).toHaveText("Unreviewed");
+  const payload = await scan.rate("Partial");
+  expect(payload.review_revision).not.toBe(old.revision);
+  expect(payload).not.toHaveProperty("status");
+  expect((await scan.context()).record).toMatchObject({status:"Unreviewed", ratings:{coverage:{label:"Partial"}}});
+  await expect(page.locator("#review-errors")).toBeEmpty();
+  await page.reload();
+  await page.getByText("Unsaved draft from a previous scan").click();
+  await expect(page.getByText("Check prior scan")).toBeVisible();
+  await button(page, "Flag").click();
+  await page.getByText("Flag details (optional)", {exact:true}).click();
+  await expect(page.getByLabel("Optional notes")).toHaveValue("");
+});
+
+reviewTest("a delayed success applies only to the original input revision", async ({page, scan}) => {
+  await scan.open();
+  const committed = Promise.withResolvers(), release = Promise.withResolvers();
+  await page.route("**" + scan.url, async route => {
+    const response = await route.fetch();
+    committed.resolve(response.status());
+    await release.promise;
+    await route.fulfill({response});
+  }, {times:1});
+  try {
+    const reply = scan.write();
+    await button(page, "Pass").click();
+    expect(await committed.promise).toBe(200);
+    await button(page, "Next case").click();
+    await expect(button(page, "Pass")).toBeEnabled();
+    scan.replace();
+    await button(page, "Previous case").click();
+    await expect(button(page, "Pass")).toBeEnabled();
+    expect((await scan.context()).record).toBeNull();
+    release.resolve();
+    await reply;
+    // A subsequent save waits for the delayed callback to finish.
+    const payload = await scan.rate("Partial");
+    expect(payload.expected.status).toBe("Unreviewed");
+    await expect(status(page)).toHaveText("Unreviewed");
+    expect((await scan.context()).record.status).toBe("Unreviewed");
+  } finally {
+    release.resolve();
+  }
+});
+
+reviewTest("a lost Pass reply cannot restore a decision another session has cleared", async ({page, scan}) => {
+  await scan.open();
+  await page.route("**" + scan.url, async route => {
+    expect((await route.fetch()).status()).toBe(200);
+    await route.abort("connectionreset");
+  }, {times:1});
+  await button(page, "Pass").click();
+  await expect(button(page, "Retry save")).toBeVisible();
+  expect((await scan.context()).record.status).toBe("Passed");
+  await scan.update(blank);
+  const retried = scan.write();
+  await button(page, "Retry save").click();
+  expect((await (await retried).json()).status).toBe("Unreviewed");
+  await expect(page.locator("#review-pending")).toBeEmpty();
+  await expect(status(page)).toHaveText("Unreviewed");
+  expect((await scan.context()).record).toBeNull();
+});
+
+reviewTest("a score cannot resubmit a failed decision and replacement does not retain a pending retry", async ({page, scan}) => {
+  await scan.open();
+  await page.route("**" + scan.url, route => route.fulfill({status:503, json:{error:"Interrupted"}}), {times:1});
+  await button(page, "Pass").click();
+  await expect(button(page, "Retry save")).toBeVisible();
+  expect(await scan.rate("Complete")).not.toHaveProperty("status");
+  await expect(button(page, "Retry save")).toBeVisible();
+  await button(page, "Next case").click();
+  scan.replace();
+  await button(page, "Previous case").click();
+  await expect(button(page, "Pass")).toBeEnabled();
+  await expect(button(page, "Retry save")).toHaveCount(0);
+  expect(await scan.rate("Partial")).not.toHaveProperty("status");
+  expect((await scan.context()).record.status).toBe("Unreviewed");
+});
+
+reviewTest("rating refreshes untouched notes and a simultaneous edit to the same note conflicts", async ({page, scan}) => {
+  await scan.update({status:"Flagged", reason:"Other", notes:"Initial"});
+  await scan.open();
+  await page.getByText("Flag details (optional)", {exact:true}).click();
+  const notes = page.getByLabel("Optional notes");
+  await expect(notes).toHaveValue("Initial");
+  await scan.update({status:"Flagged", notes:"Dropout"});
+  await scan.rate("Partial");
+  await expect(notes).toHaveValue("Dropout");
+  await page.getByLabel("Flag reason").selectOption("");
+  const changed = scan.write();
+  await button(page, "Save details").click();
+  const saved = await changed;
+  expect(saved.request().postDataJSON()).not.toHaveProperty("notes");
+  expect(await saved.json()).toMatchObject({reason:"", notes:"Dropout"});
+  await notes.fill("Local draft");
+  await scan.update({status:"Flagged", notes:"Another correction"});
+  await scan.rate("Complete");
+  await expect(notes).toHaveValue("Local draft");
+  const conflict = scan.write();
+  await button(page, "Save details").click();
+  expect((await conflict).status()).toBe(409);
+  await expect(page.locator("#review-errors")).toContainText("Another correction");
+  expect((await scan.context()).record.notes).toBe("Another correction");
+});
+
+for (const editReason of [true, false]) {
+  const local = editReason ? "reason" : "notes";
+  const external = editReason ? "notes" : "reason";
+  reviewTest(`a rating keeps the draft ${local} and refreshes another tab's ${external}`, async ({page, scan}) => {
+    await scan.update({status:"Flagged", reason:"Other", notes:"Initial"});
+    await scan.open();
+    await page.getByText("Flag details (optional)", {exact:true}).click();
+    const notes = page.getByLabel("Optional notes");
+    const reason = page.getByLabel("Flag reason");
+    const latest = {notes:"Corrected note", reason:""};
+    if (editReason) await reason.selectOption(latest.reason);
+    else await notes.fill(latest.notes);
+    await scan.update({status:"Flagged", [external]:latest[external]});
+    await scan.rate("Partial");
+    await expect(notes).toHaveValue(latest.notes);
+    await expect(reason).toHaveValue(latest.reason);
+    await expect(page.getByText("Unsaved draft", {exact:true})).toBeVisible();
+    const changed = scan.write();
+    await button(page, "Save details").click();
+    const response = await changed;
+    expect(response.status()).toBe(200);
+    expect(response.request().postDataJSON()).not.toHaveProperty(external);
+    expect((await scan.context()).record).toMatchObject(latest);
+    await expect(page.getByText("Unsaved draft", {exact:true})).toBeHidden();
+  });
+}
+
+reviewTest("a decision queued behind a rating compares against the review visible at click time", async ({page, scan}) => {
+  await scan.open();
+  await scan.update({status:"Flagged", notes:"New flag in another tab"});
+  const held = Promise.withResolvers();
+  await page.route("**" + scan.url, route => held.resolve(route), {times:1});
+  await page.locator("#rating-settings summary").click();
+  await page.getByLabel("Coverage", {exact:true}).selectOption({label:"Complete"});
+  const rating = await held.promise;
+  await expect(status(page)).toHaveText("Unreviewed");
+  await button(page, "Pass").click();
+  await rating.continue();
+  await expect(page.locator("#review-errors")).toContainText("New flag in another tab");
+  expect((await scan.context()).record).toMatchObject({status:"Flagged", ratings:{coverage:{label:"Complete"}}});
+});
+
+for (const change of ["decision", "score"]) {
+  reviewTest(`two rapid changes to a ${change} behind a pending rating cannot clear an unseen edit`, async ({page, scan}) => {
+    await scan.open();
+    const decision = change === "decision";
+    const external = decision ? {status:"Flagged"} : {ratings:{confidence:{score:10}}};
+    await scan.update(external);
+
+    // Delay another control's response, which will include the unseen edit.
+    const held = Promise.withResolvers();
+    await page.route("**" + scan.url, route => held.resolve(route), {times:1});
+    await page.locator("#rating-settings summary").click();
+    await page.getByLabel("Coverage", {exact:true}).selectOption({label:"Partial"});
+    const rating = await held.promise;
+    if (decision) {
+      await button(page, "Pass").click();
+      await button(page, "Pass").click();
+    } else {
+      const confidence = page.getByLabel("Confidence", {exact:true});
+      await confidence.selectOption({label:"5"});
+      await confidence.selectOption("");
+    }
+    const queued = page.waitForResponse(response => {
+      if (!response.url().endsWith(scan.url) || response.request().method() !== "PUT") return false;
+      return !response.request().postDataJSON().ratings?.coverage;
+    });
+    await rating.continue();
+    expect((await queued).status()).toBe(409);
+    await button(page, "Use saved review").click();
+    expect((await scan.context()).record).toMatchObject({
+      ...external, ratings:{...external.ratings, coverage:{label:"Partial"}},
+    });
+  });
+}
+
+reviewTest("a pending score change cannot silently accept another tab's correction returned by a retry", async ({page, scan}) => {
+  await scan.open();
+  await page.route("**" + scan.url, async route => {
+    expect((await route.fetch()).status()).toBe(200);
+    await route.abort("connectionreset");
+  }, {times:1});
+  const coverage = page.getByLabel("Coverage", {exact:true});
+  await page.locator("#rating-settings summary").click();
+  await coverage.selectOption({label:"Partial"});
+  await expect(button(page, "Retry save")).toBeVisible();
+  await scan.update({ratings:{coverage:{label:"Complete"}}});
+
+  const held = Promise.withResolvers();
+  await page.route("**" + scan.url, route => held.resolve(route), {times:1});
+  await button(page, "Retry save").click();
+  const retry = await held.promise;
+  if (!await coverage.isVisible()) await page.locator("#rating-settings summary").click();
+  await coverage.selectOption("");
+  await retry.continue();
+  await expect(page.locator("#review-errors")).toContainText("Coverage · Complete");
+  await button(page, "Use saved review").click();
+  expect((await scan.context()).record.ratings.coverage).toEqual({label:"Complete"});
+});
+
+reviewTest("a stalled review context leaves a bounded, recoverable flag", async ({page, scan}) => {
+  await page.addInitScript(() => {
+    const timeout = AbortSignal.timeout.bind(AbortSignal);
+    AbortSignal.timeout = ms => timeout(ms === 20_000 ? 1200 : ms);
+  });
+  const waiting = Promise.withResolvers();
+  await page.route("**" + scan.url + "/context", route => waiting.resolve(route), {times:1});
+  await page.goto("/?case=" + scan.url.split("/").at(-1));
+  const request = await waiting.promise;
+  await button(page, "Flag").click();
+  await expect(button(page, "Retry save")).toBeVisible({timeout:5000});
+  await expect(button(page, "Reload case")).toBeVisible();
+  await request.abort();
+  await button(page, "Reload case").click();
+  await expect(button(page, "Pass")).toBeEnabled();
+  await button(page, "Retry save").click();
+  await expect(status(page)).toHaveText("Flagged");
+});
+
+test("reload restores a cohort figure or a task without the selected visit", async ({page, request}) => {
+  const workspace = await (await request.get("/api/workspace")).json();
+  const source = workspace.tasks.find(task => task.name === "Motion QC").cases.find(c => c.key[1] === "visit-B");
+  const task = page.locator("#task");
+  await page.goto("/?case=" + source.id);
+  for (const name of ["Group figure", "Saved mosaics"]) {
+    await task.selectOption(name);
+    await expect(page).toHaveURL(url => !url.searchParams.has("case") && url.searchParams.get("review_task") === name);
+    await page.reload();
+    await expect(task).toHaveValue(name);
+    await expect(button(page, "Pass")).toHaveCount(0);
+    if (name === "Group figure") await expect(page.locator("#viewer img")).toHaveCount(1);
+    else await expect(page.locator("#viewer")).toContainText("No image available");
+    await task.selectOption("Motion QC");
+    await expect(page).toHaveURL(url => url.searchParams.get("case") === source.id);
+  }
+});

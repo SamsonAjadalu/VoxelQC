@@ -20,7 +20,7 @@ from flask import Flask, abort, jsonify, render_template, request
 from werkzeug.exceptions import HTTPException
 
 from .builder_options import (metadata_draft, metric_definitions, rating_definitions, recorded_criteria,
-                              suggest_identifiers, table_draft, table_headers, task_options_draft,
+                              suggest_identifiers, table_draft, table_headers, target_scales, task_options_draft,
                               update_legacy_table, update_metadata)
 from .catalog import Catalog, digest, source_stamp
 from .config import FIGURE_SUFFIXES, IDS, TOKEN, VOLUME_SUFFIXES
@@ -340,7 +340,7 @@ def draft_name(value, old, field):
     return value if value == old else value.strip()
 
 
-def task_document(definition, name, original, previous):
+def task_document(definition, name, original, previous, scales):
     task = deepcopy(original)
     old_rows = {}
     if previous:
@@ -416,7 +416,8 @@ def task_document(definition, name, original, previous):
         task.pop("figures", None)
     if "ratings" in definition:
         ratings = rating_definitions(definition["ratings"], original.get("ratings", {}),
-                                     previous.get("recorded_criteria", []) if previous else [])
+                                     previous.get("recorded_criteria", []) if previous else [],
+                                     scales)
         if ratings:
             task["ratings"] = ratings
         else:
@@ -430,10 +431,15 @@ def task_document(definition, name, original, previous):
     return task
 
 
-def workspace_document(data, edit=None):
+def workspace_document(data, edit=None, *, state=None):
     data = mapping(data, "Workspace")
     root = directory(data.get("root"))
     root_changed = edit is not None and root != edit.catalog.root
+    scales = {}
+    if state and (state / "reviews.sqlite").is_file() and any(
+            isinstance(task, dict) and task.get("ratings") for task in sequence(data.get("tasks"), "Tasks")):
+        with closing(sqlite3.connect((state / "reviews.sqlite").resolve().as_uri() + "?mode=ro", uri=True)) as con:
+            scales = target_scales(con, digest(str(root)), str(edit.catalog.config) if edit else None)
     document = deepcopy(edit.document) if edit else {}
     original_tasks = document.get("tasks", {})
     prior = {task["key"]:task for task in edit.draft["tasks"]} if edit else {}
@@ -456,7 +462,7 @@ def workspace_document(data, edit=None):
                 raise ValueError(f"Task name {name!r} already belongs to another task in this workspace. Choose a different name.")
             bindings[name] = identity
         original = original_tasks[previous["name"]] if previous else {}
-        tasks[name] = task_document(definition, name, original, previous)
+        tasks[name] = task_document(definition, name, original, previous, scales.get(name, {}))
         update_legacy_table(tasks[name], definition, root, root_changed=root_changed)
         if previous:
             renamed[previous["name"]] = name
@@ -908,7 +914,7 @@ class WorkspaceBuilder:
                 edit = self.edit
                 self.preview = None
             root = directory(data.get("root"))
-            document, names = workspace_document(data, edit)
+            document, names = workspace_document(data, edit, state=self.state)
             catalog = preview_catalog(document, root)
             if edit:
                 with closing(sqlite3.connect(self.state / "reviews.sqlite")) as con:
@@ -917,7 +923,7 @@ class WorkspaceBuilder:
             summaries = preview_summary(catalog)
             with self.lock:
                 self.require_session()
-                self.preview = (token, document, catalog, preview_signature(catalog), names)
+                self.preview = (token, document, catalog, preview_signature(catalog), names, data)
                 blocked = self.blocked_tasks(document, catalog)
             return jsonify(token=token, tasks=summaries, metadata=catalog.metadata_matches,
                            warnings=[*catalog.warnings, *preview_scope_warnings(catalog)], yaml=yaml_text(document),
@@ -949,9 +955,14 @@ class WorkspaceBuilder:
                 self.require_session()
                 if self.preview is None or self.preview[0] != data.get("token"):
                     abort(409, "Preview the task definitions again before saving.")
-                _, document, prior, signature, names = self.preview
+                _, document, prior, signature, names, draft = self.preview
                 if self.blocked_tasks(document, prior):
                     abort(422, "Every task needs at least one matched case or fixed image. Correct the paths and preview again.")
+                if any(task.get("ratings") for task in draft["tasks"]):
+                    # Another workspace may have registered a scale since Preview.
+                    current, _ = workspace_document(draft, self.edit, state=self.state)
+                    if current != document:
+                        abort(409, "The dataset's rating scales changed. Preview the workspace again before saving.")
                 if (any(source_stamp(path) != stamp for path, stamp in prior.source_stamps.items() if path != prior.config)
                         or preview_signature(preview_catalog(document, prior.root)) != signature):
                     abort(409, "The matched files or metadata changed. Preview the workspace again before saving.")

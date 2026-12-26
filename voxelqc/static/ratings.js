@@ -1,3 +1,6 @@
+import {columnLabels} from "./column-labels.js";
+import {identifierText} from "./chart-values.js";
+
 export function ratingLabel(choice) {
   if (choice == null) return "Unscored";
   if (choice.score == null) return choice.label;
@@ -24,15 +27,19 @@ export function showRatings(container, caseId, criteria, values, onChange) {
     summary.textContent = "Ratings";
     const fields = document.createElement("div");
     fields.className = "layer-dropdown-panel rating-fields";
-    for (const [index, { name, choices }] of criteria.entries()) {
+    const names = columnLabels(criteria.map(({id, name}) => [id, id, name.trim().replace(/\s+/g, " ")]));
+    for (const [index, { id, choices }] of criteria.entries()) {
       const field = document.createElement("div");
       const title = document.createElement("label");
-      title.textContent = name;
+      title.textContent = names.get(id);
       const select = document.createElement("select");
       select.id = `rating-field-${index}`;
       title.htmlFor = select.id;
-      select.append(new Option("Unscored", ""));
-      for (const choice of choices) select.add(new Option(ratingLabel(choice), choiceKey(choice)));
+      const labels = choices.map(choice => identifierText(ratingLabel(choice)));
+      let clear = "Unscored";
+      while (labels.includes(clear)) clear += " (clear rating)";
+      select.append(new Option(clear, ""));
+      choices.forEach((choice, i) => select.add(new Option(labels[i], choiceKey(choice))));
       field.append(title, select);
       fields.append(field);
     }

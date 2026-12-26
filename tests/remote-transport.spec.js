@@ -1,6 +1,6 @@
 const {test, expect} = require("@playwright/test");
 const {spawn} = require("node:child_process");
-const {mkdtempSync, rmSync} = require("node:fs");
+const {copyFileSync, mkdtempSync, rmSync} = require("node:fs");
 const {tmpdir} = require("node:os");
 const {join} = require("node:path");
 const {once} = require("node:events");
@@ -32,12 +32,46 @@ const transport = test.extend({
       });
     }
     try {
-      await use({launch, stop});
+      await use({launch, stop, root});
     } finally {
       await stop();
       rmSync(root, {recursive:true, force:true});
     }
   },
+});
+
+transport("an offline Pass stays with the original scan when a replacement gets a rating", async ({page, context, viewer}) => {
+  const url = await viewer.launch();
+  const model = await (await page.request.get(url + "/api/workspace")).json();
+  const [first] = model.tasks[0].cases;
+  const review = url + "/api/review/" + first.id;
+  const read = async () => (await page.request.get(review + "/context")).json();
+  const original = await read();
+  const button = name => page.getByRole("button", {name, exact:true});
+  await page.goto(url + "/?case=" + first.id);
+  await expect(button("Pass")).toBeEnabled();
+  await context.setOffline(true);
+  await button("Pass").click();
+  await expect(button("Retry save")).toBeVisible();
+  await context.setOffline(false);
+  const visit = join(viewer.root, "data", "001", "visit-A");
+  copyFileSync(join(visit, "mask.nii.gz"), join(visit, "anat.nii.gz"));
+  await button("Next case").click();
+  await expect(page.locator("#identity")).toContainText("visit-B");
+  await button("Previous case").click();
+  await expect(page.locator("#identity")).toContainText("visit-A");
+  await expect(button("Pass")).toBeEnabled();
+  expect((await read()).revision).not.toBe(original.revision);
+  await page.locator("#rating-settings summary").click();
+  const saved = page.waitForResponse(r => r.url() === review && r.request().method() === "PUT");
+  await page.getByLabel("Coverage", {exact:true}).selectOption({label:"Partial"});
+  expect((await saved).status()).toBe(200);
+  expect((await read()).record).toMatchObject({status:"Unreviewed", ratings:{coverage:{label:"Partial"}}});
+  const fresh = await context.newPage();
+  await fresh.goto(await viewer.launch());
+  await expect(fresh.locator("#reviewbar strong")).toHaveText("Unreviewed");
+  await fresh.locator("#rating-settings summary").click();
+  await expect(fresh.getByLabel("Coverage", {exact:true}).locator("option:checked")).toHaveText("Partial");
 });
 
 transport("the remote transport carries viewer assets, navigation and persistent reviews", async ({page, viewer}) => {

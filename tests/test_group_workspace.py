@@ -34,6 +34,132 @@ def test_standalone_rejects_ambiguous_identity_headers(tmp_path, headers):
         client_for(config)
 
 
+@pytest.mark.parametrize("column", ["MRN", "scan_index", "image_index", "anonymous", "participant_id", "subject"])
+def test_standalone_review_follows_the_displayed_identifier_not_the_score(tmp_path, column):
+    Image.new("L", (2, 2)).save(tmp_path / "shared.png")
+    path = tmp_path / "observations.csv"
+
+    def open_table(identifier, score):
+        write_rows(path, [[column, "image", "score", "thermal_index"], [identifier, "shared.png", score, score]])
+        client = client_for(path)
+        table = client.get("/api/group/table").json
+        return client, table["rows"][0]
+
+    first, row = open_table("001", "3.2")
+    original = row["case_id"]
+    assert put_current_review(first, "/api/review/" + original, json={"status": "Passed"}).status_code == 200
+    unchanged, rescored = open_table("001", "5.0")
+    assert (rescored["case_id"], rescored["row_key"]) == (original, row["row_key"])
+    assert unchanged.get("/api/workspace").json["reviews"][original]["status"] == "Passed"
+    fresh, changed = open_table("002", "5.0")
+    assert changed["case_id"] != original and changed["row_key"] != row["row_key"]
+    assert fresh.get("/?case=" + original).status_code == 404
+    assert fresh.get("/api/workspace").json["reviews"] == {}
+    table = fresh.get("/api/group/table").json
+    assert table["review_history_available"]
+    query = {key: table[key] for key in ("table_key", "table_revision")}
+    assert fresh.get("/api/group/queue", query_string={**query, "reviews":"1"}).json["reviews"] == {}
+    record, = csv.DictReader(io.StringIO(fresh.get("/api/export.csv").text))
+    assert (record["subject"], record["status"]) == ("002", "Unreviewed")
+    old, = csv.DictReader(io.StringIO(fresh.get("/api/review-history.csv").text))
+    assert (old["case_id"], old["subject"], old["status"]) == (original, "001", "Passed")
+
+
+def test_legacy_review_missing_the_original_mrn_is_archived_without_guessing(tmp_path):
+    Image.new("L", (2, 2)).save(tmp_path / "shared.png")
+    path = tmp_path / "observations.csv"
+    write_rows(path, [["MRN", "image", "score"], ["002", "shared.png", "4.3"]])
+    client = client_for(path)
+    row, = client.get("/api/group/table").json["rows"]
+    review = client.get("/api/review/" + row["case_id"] + "/context").json
+    namespace = digest((str(path), str(tmp_path)))
+    # The older hash identified the image alone, omitting the displayed MRN.
+    previous = digest(("observation", {}, {"image":"shared.png"}))[:24]
+    old = digest(("Review images", previous))[:24]
+    with sqlite3.connect(tmp_path / "state/reviews.sqlite") as con:
+        con.execute("INSERT INTO review_versions VALUES(?,?,?,?)", (namespace, old, review["revision"],
+                    json.dumps(dict(status="Passed", reason="", notes="Prior review"))))
+    reopened = client_for(path)
+    assert reopened.get("/api/workspace").json["reviews"] == {}
+    assert reopened.get("/?case=" + old).status_code == 404
+    assert reopened.get("/api/group/table").json["review_history_available"]
+    history, = csv.DictReader(io.StringIO(reopened.get("/api/review-history.csv").text))
+    assert (history["case_id"], history["subject"], history["notes"]) == (old, "", "Prior review")
+
+
+@pytest.mark.parametrize("with_subject", [False, True])
+def test_standalone_scan_identity_survives_integer_motion_index(tmp_path, with_subject):
+    Image.new("L", (2, 2)).save(tmp_path / "scan.png")
+    path = tmp_path / "observations.csv"
+    ids = {"subject": "P", "session": "A"} if with_subject else {}
+
+    def current(scan, motion):
+        write_rows(path, [[*ids, "motion_index", "scan_index", "image"],
+                          [*ids.values(), motion, scan, "scan.png"]])
+        client = client_for(path)
+        return client, client.get("/api/group/table").json["rows"][0]
+
+    client, row = current("001", "3.2")
+    url = "/api/review/" + row["case_id"]
+    assert put_current_review(client, url, json={"status": "Passed"}).status_code == 200
+    for score in ("5.0", "6"):
+        rescored, same = current("001", score)
+        assert (same["case_id"], same["row_key"]) == (row["case_id"], row["row_key"])
+        assert rescored.get("/api/workspace").json["reviews"][row["case_id"]]["status"] == "Passed"
+    replaced, other = current("002", "6")
+    assert other["case_id"] != row["case_id"] and other["row_key"] != row["row_key"]
+    assert replaced.get("/api/workspace").json["reviews"] == {}
+
+
+def test_inferred_padded_ids_outrank_integer_index_measurements(tmp_path):
+    Image.new("L", (2, 2)).save(tmp_path / "scan.png")
+    path = tmp_path / "observations.csv"
+
+    def current(score, *ids):
+        write_rows(path, [["motion_index", "anonymous", "image"],
+                          *[[score, identity, "scan.png"] for identity in ids]])
+        client = client_for(path)
+        table = client.get("/api/group/table").json
+        assert table["fields"][0]["kind"] == "metric"
+        return client, [row["case_id"] for row in table["rows"]]
+
+    first, (one, two) = current("3.2", "001", "002")
+    assert put_current_review(first, "/api/review/" + one, json={"status": "Passed"}).status_code == 200
+    reopened, cases = current("5.0", "002", "001")
+    assert cases == [two, one]
+    rows = csv.DictReader(io.StringIO(reopened.get("/api/export.csv").text))
+    assert {r["subject"]: r["status"] for r in rows} == {"001": "Passed", "002": "Unreviewed"}
+    replaced, cases = current("5.0", "002", "003")
+    assert cases[0] == two and cases[1] != one
+    assert replaced.get("/api/workspace").json["reviews"] == {}
+
+
+@pytest.mark.parametrize(("columns", "expected"), [
+    ({"local_index": "24"}, "24"),
+    ({"local_index": "24", "anonymous": "007", "patient_id": "58"}, "58"),
+])
+def test_standalone_named_id_and_sole_integer_index(tmp_path, columns, expected):
+    Image.new("L", (2, 2)).save(tmp_path / "scan.png")
+    path = tmp_path / "observations.csv"
+    write_rows(path, [[*columns, "score", "image"], [*columns.values(), "3.2", "scan.png"]])
+    record, = csv.DictReader(io.StringIO(client_for(path).get("/api/export.csv").text))
+    assert record["subject"] == expected
+
+
+def test_explicit_observation_cannot_hide_a_changed_scan_index(tmp_path):
+    Image.new("L", (2, 2)).save(tmp_path / "scan.png")
+    table = tmp_path / "observations.csv"
+
+    def current(index, score):
+        write_rows(table, [["observation_id", "subject", "scan_index", "score", "image"],
+                           ["obs", "001", index, score, "scan.png"]])
+        return client_for(table).get("/api/group/table").json["rows"][0]["case_id"]
+
+    original = current("01", "007")
+    assert current("01", "3.3") == original
+    assert current("02", "3.3") != original
+
+
 def test_review_queue_rejects_a_changed_table_after_restart(tmp_path):
     Image.new("RGB", (3, 3)).save(tmp_path / "scan.png")
     config = tmp_path / "scores.csv"
@@ -176,6 +302,56 @@ tasks:
     assert set(workspace["pipeline_flags"]) == {cases[keys[-1]]["id"]}
     table = client.get("/api/group/table?task=Review").json
     assert [row["case_id"] for row in table["rows"]] == [cases[key]["id"] for key in keys]
+
+
+def test_legacy_shared_table_preserves_each_task_and_respects_single_task_presets(tmp_path):
+    for path in ("raw/001.png", "raw/002.png", "mask/001.png", "other/002.png"):
+        image = tmp_path / path
+        image.parent.mkdir(exist_ok=True)
+        Image.new("L", (2, 2)).save(image)
+    write_rows(tmp_path / "scores.csv", [["sid", "different", "score"], ["001", "002", "2.2"],
+                                        ["002", "001", "3.7"], ["003", "003", "4.1"]])
+    config = tmp_path / "review.yaml"
+    config.write_text('''tasks:
+  Raw MRI:
+    figures: [{path: "raw/{subject}.png"}]
+    metadata: {file: scores.csv, subject_column: sid}
+  Brain Mask:
+    figures: [{path: "mask/{subject}.png"}]
+    metadata: {file: scores.csv, subject_column: sid}
+  Other:
+    figures: [{path: "other/{subject}.png"}]
+    metadata: {file: scores.csv, subject_column: different}
+''')
+    client = client_for(config)
+    model = client.get("/api/workspace").json
+    assert model["group_table_for_task"] == {name:name for name in ("Raw MRI", "Brain Mask", "Other")}
+    masks = client.get("/api/group/table?task=Brain+Mask").json
+    assert masks["active_table"] == "Brain Mask" and masks["table_choices"] == ["Raw MRI", "Brain Mask", "Other"]
+    both, raw, missing = masks["rows"]
+    assert [c["task"] for c in both["cases"]] == ["Raw MRI", "Brain Mask"]
+    assert both["case_id"] is None and raw["case_id"] is None
+    assert [c["task"] for c in raw["cases"]] == ["Raw MRI"] and not missing["cases"]
+    raw_table = client.get("/api/group/table?task=Raw+MRI").json
+    assert raw_table["rows"][1]["case_id"] == raw["cases"][0]["id"]
+    queue = {"queue_task":"Brain Mask", "queue_revision":masks["table_revision"]}
+    for case in both["cases"]:
+        assert client.get("/api/review/" + case["id"] + "/context", query_string=queue).status_code == 200
+    other = client.get("/api/group/table?task=Other").json["rows"][0]["case_id"]
+    assert client.get("/api/review/" + other + "/context", query_string=queue).status_code == 409
+    Image.new("L", (3, 3)).save(tmp_path / "mask/001.png")
+    assert client.get("/api/review/" + both["cases"][1]["id"] + "/context", query_string=queue).status_code == 409
+    assert client.get("/api/group/table?task=Brain+Mask").json["table_revision"] != masks["table_revision"]
+
+    with config.open("a") as out:
+        out.write("group_qc:\n  Raw measurements: {case_task: Raw MRI}\n")
+    client = client_for(config)
+    mapping = client.get("/api/workspace").json["group_table_for_task"]
+    assert mapping["Raw MRI"] == "Raw measurements" and mapping["Brain Mask"] == "Brain Mask"
+    scoped = client.get("/api/group/table?task=Raw+measurements").json
+    assert scoped["rows"][0]["case_id"] == both["cases"][0]["id"]
+    assert "cases" not in scoped["rows"][0]
+    assert client.get("/api/group/table?task=Raw+MRI").json["rows"] == scoped["rows"]
 
 
 def test_named_group_tables_inherit_or_override_scan_metadata(tmp_path):

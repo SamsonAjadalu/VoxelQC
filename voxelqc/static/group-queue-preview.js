@@ -69,7 +69,8 @@ export function showPreview(data, entries, unresolved, reviews, needsChoice) {
 export function exportQueue(data, entries, unresolved, reviews) {
   const fields = data.fields.map(field => field.name);
   const reviewFields = ["row", "case_id", "status", "reason", "notes"];
-  if (data.row_unit) reviewFields.push("task", "subject", "session", "run", "match");
+  const includeCase = data.row_unit || data.shared_tasks;
+  if (includeCase) reviewFields.push("task", "subject", "session", "run", "match");
   let prefix = "review_";
   while (reviewFields.some(field => fields.includes(prefix + field))) prefix = "_" + prefix;
   const lines = [[...reviewFields.map(field => prefix + field), ...fields]];
@@ -79,7 +80,7 @@ export function exportQueue(data, entries, unresolved, reviews) {
     const status = scan ? review?.status || "Unreviewed" : row.case_id ? "Inspection only" : "No linked case";
     const activeFlag = status === "Flagged";
     const line = [index + 1, scan?.id || row.case_id, status, activeFlag ? review.reason : "", activeFlag ? review.notes : ""];
-    if (data.row_unit) line.push(scan?.task, scan?.subject, scan?.session, scan?.run, row.match_status);
+    if (includeCase) line.push(scan?.task, scan?.subject, scan?.session, scan?.run, row.match_status);
     lines.push([...line, ...fields.map(field => row.values[field])]);
   }
   for (const entry of entries) add(entry.row, entry);

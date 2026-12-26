@@ -10,7 +10,7 @@ from .group_table import MISSING_CELLS, GroupTable, is_identifier_column
 from .observation_table import ObservationTable, describe_case, provenance
 
 
-CASE_COLUMN_NAMES = (("subject", "subject_id", "participant_id", "participant", "id"),
+CASE_COLUMN_NAMES = (("subject", "subject_id", "participant_id", "participant", "id", "mrn"),
                      ("session", "session_id"), ("run", "run_id"))
 
 
@@ -51,9 +51,9 @@ def observation_keys(table, declared=(), root=None, previous=False, legacy_white
     dimensions = {"pipeline", "pipeline_name", "processing", "variant"}
     names = {f["name"]: f["kind"] for f in table.schema}
     explicit = identity_column(table.fields, "observation_id")
-    identity = set(declared)
+    identity = set(declared) - {explicit}
     identity.update(c for c in table.fields if c != explicit and (
-        c.strip().casefold() in dimensions or is_identifier_column(c)
+        c.strip().casefold() in dimensions or (names[c] != "metric" and is_identifier_column(c))
     ))
     identity = sorted(identity)
     paths = [c for c in table.fields if names[c] == "path"]
@@ -97,24 +97,31 @@ class TableCatalog(WorkspaceCatalog):
         recognized = {name:identity_column(self.table.fields, name)
                       for names in CASE_COLUMN_NAMES for name in names}
         explicit_id = identity_column(self.table.fields, "observation_id")
-        anchors, claims = observation_keys(self.table, root=self.root)
+        keys = [next((recognized[k] for k in names if recognized[k] is not None), None) for names in CASE_COLUMN_NAMES]
+        if not keys[0]:
+            identifiers = [f["name"] for f in self.table.schema
+                           if f["kind"] == "identifier" and f["name"] not in keys[1:]]
+            # A padded score can look like an identifier. Prefer a named ID or
+            # integer index before falling back to the first inferred identifier.
+            keys[0] = next((f for f in identifiers if is_identifier_column(f)), identifiers[0] if identifiers else None)
+        # Bind the displayed identity to reviews and bookmarks. Recomputing
+        # legacy aliases with the same fields prevents redirects from older
+        # hashes that omitted an inferred participant.
+        declared = [c for c in keys if c]
+        anchors, claims = observation_keys(self.table, declared, root=self.root)
         self.observation_anchors = anchors
         claim_counts = Counter(claims)
         anchor_counts = Counter(anchors)
         self.colliding_anchors = {anchor for anchor, n in anchor_counts.items() if n > 1}
-        prior_anchors, _ = observation_keys(self.table, previous=True, legacy_whitespace=True)
+        prior_anchors, _ = observation_keys(self.table, declared, previous=True, legacy_whitespace=True)
         prior_counts = Counter(prior_anchors)
-        trimmed_anchors, _ = observation_keys(self.table, root=self.root, legacy_whitespace=True)
+        trimmed_anchors, _ = observation_keys(self.table, declared, root=self.root, legacy_whitespace=True)
         self.row_keys = bookmark_keys(anchors, self.table.rows)
         self.namespace = digest((str(self.config), str(self.root)))
         self.assets, self.tasks, self.cases = {}, {}, {}
         self.path_bindings = defaultdict(set)
         self.shared_columns, self.warnings = self.table.fields, []
-        identifiers = [f["name"] for f in self.table.schema if f["kind"] == "identifier"]
         path_fields = [f["name"] for f in self.table.schema if f["kind"] == "path"]
-        keys = [next((recognized[k] for k in names if recognized[k] is not None), None) for names in CASE_COLUMN_NAMES]
-        if not keys[0]:
-            keys[0] = next((f for f in identifiers if f not in keys[1:]), None)
         get_path = lru_cache(maxsize=None)(lambda value: image_path(self.root, value))
         # Retain the former IDs as aliases where a saved review can be attributed
         # to one observation. The original key/path hash alone cannot distinguish
@@ -281,21 +288,31 @@ def workspace_tables(catalog):
     return sources
 
 
+def legacy_table_key(spec):
+    return Path(spec["file"]), tuple(spec.get(field + "_column") for field in IDS)
+
+
 def group_table_choices(catalog, sources):
-    """Keep every named preset and one entry for each otherwise unrepresented table."""
+    """A preset can represent its own case task, never a different task."""
     def priority(name):
         task = catalog.tasks[name]
         return task["kind"] != "group", not task["cases"]
 
-    representatives = {}
+    presets, represented = {}, set()
+    choices = []
     aliases = {}
     for name in sorted(sources, key=priority):
-        spec = sources[name]
-        key = (Path(spec["file"]),
-               tuple(spec.get(field + "_column") for field in IDS))
-        representative = representatives.setdefault(key, name)
-        aliases[name] = name if catalog.tasks[name]["kind"] == "group" else representative
-    return list(dict.fromkeys(aliases.values())), aliases
+        task = catalog.tasks[name]
+        key = legacy_table_key(sources[name])
+        if task["kind"] == "group":
+            presets.setdefault((key, task["options"]["case_task"]), name)
+        aliases[name] = presets.get((key, name), name)
+        # Expose declared task tables individually. One workspace-wide
+        # inherited CSV can serve dozens of tasks without filling the menu.
+        if aliases[name] == name and (name + ".metadata" in catalog.table_specs or key not in represented):
+            choices.append(name)
+            represented.add(key)
+    return choices, aliases
 
 
 class GroupExplorer:
@@ -304,6 +321,7 @@ class GroupExplorer:
         self.defaults = {}
         self.generated_revision = None
         self.observations = None
+        self.linked_cases = None
         self.summary = {}
         self._queue_inputs = ()
         if source := getattr(catalog, "named_tables", {}).get(name):
@@ -311,6 +329,7 @@ class GroupExplorer:
             observations = self.observations = ObservationTable(catalog, source, plan, generated)
             self.table = observations.table
             self.row_keys = observations.keys
+            self.linked_cases = observations.cases
             self.links = [(cases[0] if len(cases) == 1 else None, None) for cases in observations.cases]
             self.defaults = observations.defaults
             self.summary = dict(row_unit=source.unit, match_summary=catalog.metadata_matches[name],
@@ -351,11 +370,21 @@ class GroupExplorer:
             self.links = catalog.links
             self.row_keys = catalog.row_keys
             return
-        spec = workspace_tables(catalog)[name]
+        sources = workspace_tables(catalog)
+        spec = sources[name]
         self.table = GroupTable(catalog.root / spec["file"])
         self.name = name
-        task = catalog.tasks[name]
-        target = catalog.tasks[task["options"].get("case_task", name)]
+        # A direct request for a task represented by a preset must have the
+        # same defaults and links as the menu entry it displays.
+        _, aliases = group_table_choices(catalog, sources)
+        task = catalog.tasks[aliases[name]]
+        if task["kind"] == "group":
+            # An explicit case_task restricts the preset to that task.
+            target_names = [task["options"]["case_task"]]
+        else:
+            table_key = legacy_table_key(spec)
+            target_names = [other for other, source in sources.items()
+                            if catalog.tasks[other]["scope"] == "case" and legacy_table_key(source) == table_key]
         columns = [(i, spec[key + "_column"]) for i, key in enumerate(IDS) if key + "_column" in spec]
         if any(c not in self.table.fields for _, c in columns):
             raise ValueError("Configured identifier column missing from the table")
@@ -387,12 +416,20 @@ class GroupExplorer:
         row_keys = [tuple(row[c] for _, c in columns) for row in self.table.rows]
         frequency = Counter(row_keys)
         targets = defaultdict(list)
-        for item in target["cases"]:
-            targets[tuple(item["key"][i] for i, _ in columns)].append(item)
+        for target_name in target_names:
+            for item in catalog.tasks[target_name]["cases"]:
+                targets[tuple(item["key"][i] for i, _ in columns)].append(item)
+        if len(target_names) > 1:
+            self.linked_cases = []
+            self.summary["shared_tasks"] = target_names
         self.links = []
         for key in row_keys:
-            hits = targets.get(key, ())
-            if all(key) and frequency[key] == 1 and len(hits) == 1:
+            hits = targets.get(key, ()) if all(key) and frequency[key] == 1 else ()
+            if self.linked_cases is not None:
+                self.linked_cases.append([item["id"] for item in hits])
+            # A unique match in a different task still requires a deliberate
+            # choice. Clicking a missing mask must not silently open raw MRI.
+            if len(hits) == 1 and (self.linked_cases is None or catalog.cases[hits[0]["id"]][0] is task):
                 item = hits[0]
                 preview = next((a for a in item["assets"].values()
                                 if str(catalog.assets[a]).lower().endswith(FIGURE_SUFFIXES)), None)
@@ -402,8 +439,8 @@ class GroupExplorer:
 
     @cached_property
     def case_assets(self):
-        if self.observations is not None:
-            ids = (cid for cases in self.observations.cases for cid in cases)
+        if self.linked_cases is not None:
+            ids = (cid for cases in self.linked_cases for cid in cases)
         else:
             ids = (cid for cid, _ in self.links if cid)
         return {cid: self.catalog.cases[cid][1]["assets"] for cid in ids}
@@ -414,8 +451,10 @@ class GroupExplorer:
         # server's ordering cannot be applied to this browser's table.
         signature = (workspace_key(self.catalog), str(self.table.path), self.table.fields,
                      self.table.rows, self.links, self.case_assets)
+        if self.linked_cases is not None:
+            signature += (self.name, self.linked_cases, self.row_keys)
         if self.observations is not None:
-            signature += (self.name, self.observations.cases, self.observations.status, self.row_keys)
+            signature += (self.observations.status,)
         if self.generated_revision is not None:
             signature += (self.generated_revision,)
         return digest(signature)
@@ -454,10 +493,11 @@ class GroupExplorer:
             url = f"/api/assets/{preview}/{quote(self.catalog.assets[preview].name, safe='')}" if preview else None
             reviewable = bool(case_id and self.catalog.cases[case_id][0]["scope"] == "case")
             rows.append(dict(values=values, case_id=case_id, preview=url, row_key=key, reviewable=reviewable))
-            if self.observations is not None:
+            if self.linked_cases is not None:
                 index = len(rows) - 1
-                rows[-1].update(cases=[describe_case(self.catalog, cid) for cid in self.observations.cases[index]],
-                                match_status=self.observations.status[index])
+                rows[-1]["cases"] = [describe_case(self.catalog, cid) for cid in self.linked_cases[index]]
+                if self.observations is not None:
+                    rows[-1]["match_status"] = self.observations.status[index]
             elif self.generated_revision:
                 rows[-1]["cases"] = [describe_case(self.catalog, case_id)]
         workspace = not isinstance(self.catalog, TableCatalog)

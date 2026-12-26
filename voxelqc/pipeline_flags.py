@@ -1,7 +1,8 @@
 """Read pipeline alerts independently of the review database."""
 
-import csv
 from collections import defaultdict
+
+from .catalog import table_reader
 
 
 FIELDS = ("subject", "session", "run", "reason", "note")
@@ -9,8 +10,7 @@ FIELDS = ("subject", "session", "run", "reason", "note")
 
 def read_flags(path):
     by_subject = defaultdict(list)
-    with path.open(encoding="utf-8-sig", newline="") as source:
-        rows = csv.DictReader(source, delimiter="\t" if path.suffix.lower() == ".tsv" else ",")
+    with table_reader(path) as rows:
         names = rows.fieldnames or []
         if "subject" not in names or len(set(names)) != len(names):
             raise ValueError(f"{path.name} needs a subject column and unique column names")

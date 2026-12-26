@@ -1,15 +1,42 @@
 const { test: base, expect } = require("@playwright/test");
 const { spawn } = require("node:child_process");
 const { once } = require("node:events");
-const { mkdtemp, writeFile, rm } = require("node:fs/promises");
+const { mkdtemp, writeFile, readFile, rm } = require("node:fs/promises");
 const { tmpdir } = require("node:os");
 const path = require("node:path");
 
-// Launch the public CLI with a CSV, just as a reviewer would after installation.
+const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAAAAACMmsGiAAAAEElEQVR4nGMsZWBgYGJAIQAJEwB9CmTLIgAAAABJRU5ErkJggg==", "base64");
+
+// Launch the public CLI, reusing the same state when a table is reopened.
+async function serve(config, use) {
+  const directory = path.dirname(config);
+  const server = spawn(".venv/bin/python", ["-m", "voxelqc", config, "--port", "0",
+    "--state", path.join(directory, "state"), "--cache", path.join(directory, "cache")],
+    { cwd: path.resolve(__dirname, ".."), stdio: ["ignore", "ignore", "pipe"] });
+  try {
+    const url = await new Promise((resolve, reject) => {
+      let log = "";
+      server.once("error", reject);
+      server.once("exit", code => reject(new Error("Server exited (" + code + "): " + log)));
+      server.stderr.on("data", chunk => {
+        log = (log + chunk.toString()).slice(-4096);
+        const match = log.match(/Running on (http:\/\/127\.0\.0\.1:\d+)/);
+        if (match) resolve(match[1]);
+      });
+    });
+    await use(url);
+  } finally {
+    if (server.pid && server.exitCode == null && server.signalCode == null) {
+      const closed = once(server, "exit");
+      server.kill();
+      await closed;
+    }
+  }
+}
+
 const test = base.extend({
   csvURL: [async ({}, use) => {
     const directory = await mkdtemp(path.join(tmpdir(), "voxelqc-table-"));
-    let server;
     try {
       const csv = path.join(directory, "measurements.csv");
       await writeFile(csv, [
@@ -21,31 +48,86 @@ const test = base.extend({
         "004,alpha,10,7.3,2.3,7,",
         "005,beta,20,8.1,4.5,7,",
       ].join("\n") + "\n");
-      const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAAAAACMmsGiAAAAEElEQVR4nGMsZWBgYGJAIQAJEwB9CmTLIgAAAABJRU5ErkJggg==", "base64");
       for (const name of ["alpha.png", "beta.png"]) await writeFile(path.join(directory, name), png);
-      server = spawn(".venv/bin/python", ["-m", "voxelqc", csv, "--port", "0",
-        "--state", path.join(directory, "state"), "--cache", path.join(directory, "cache")],
-      { cwd: path.resolve(__dirname, ".."), stdio: ["ignore", "ignore", "pipe"] });
-      const url = await new Promise((resolve, reject) => {
-        let log = "";
-        server.once("error", reject);
-        server.once("exit", code => reject(new Error("CSV server exited (" + code + "): " + log)));
-        server.stderr.on("data", chunk => {
-          log = (log + chunk.toString()).slice(-4096);
-          const match = log.match(/Running on (http:\/\/127\.0\.0\.1:\d+)/);
-          if (match) resolve(match[1]);
-        });
-      });
-      await use(url);
+      await serve(csv, use);
     } finally {
-      if (server && server.pid && server.exitCode == null && server.signalCode == null) {
-        const closed = once(server, "exit");
-        server.kill();
-        await closed;
-      }
       await rm(directory, {recursive:true, force:true});
     }
   }, {scope:"worker"}],
+});
+
+test("a replacement MRN cannot inherit an old review or bookmark and history stays downloadable", async ({page}, testInfo) => {
+  const csv = testInfo.outputPath("table.csv");
+  await writeFile(testInfo.outputPath("shared.png"), png);
+  await writeFile(csv, "MRN,image,score\n001,shared.png,3.2\n");
+  let bookmark;
+  await serve(csv, async url => {
+    await page.goto(url);
+    await expect(page.locator("#review-history")).toBeHidden();
+    await page.locator("#open-case").click();
+    await expect(page.locator("#identity")).toHaveText("001");
+    bookmark = new URL(page.url()).search;
+    await page.getByRole("button", {name:"Pass", exact:true}).click();
+    await expect(page.locator("#reviewbar strong")).toHaveText("Passed");
+  });
+  await writeFile(csv, "MRN,image,score\n002,shared.png,3.2\n");
+  await serve(csv, async url => {
+    expect((await page.request.get(url + "/" + bookmark)).status()).toBe(404);
+    await page.goto(url);
+    const download = page.waitForEvent("download");
+    await page.getByRole("link", {name:"Review history"}).click();
+    const history = await readFile(await (await download).path(), "utf8");
+    expect(history).toContain(",Review images,001,,,");
+    expect(history).toContain(",Passed,");
+    await page.locator("#open-case").click();
+    await expect(page.locator("#identity")).toHaveText("002");
+    await expect(page.locator("#reviewbar strong")).toHaveText("Unreviewed");
+  });
+});
+
+test("legacy metadata shared by two tasks offers matching scans and never substitutes the other task", async ({page}, testInfo) => {
+  for (const image of ["001-raw.png", "002-raw.png", "001-mask.png"]) await writeFile(testInfo.outputPath(image), png);
+  await writeFile(testInfo.outputPath("scores.csv"), "sid,quality\n001,1.3\n002,2.2\n");
+  const yaml = testInfo.outputPath("workspace.yaml");
+  await writeFile(yaml, `tasks:
+  Raw MRI:
+    figures: [{path: "{subject}-raw.png"}]
+    metadata: {file: scores.csv, subject_column: sid}
+  Brain Mask:
+    figures: [{path: "{subject}-mask.png"}]
+    metadata: {file: scores.csv, subject_column: sid}
+`);
+  await serve(yaml, async url => {
+    await page.goto(url);
+    await page.locator("#task").selectOption("Brain Mask");
+    await page.locator("#group-link").click();
+    await expect(page.locator("#table-select")).toHaveValue("Brain Mask");
+    await expect(page.locator("#case-links h3")).toHaveText(["Raw MRI", "Brain Mask"]);
+    await page.getByRole("link", {name:"Brain Mask · 001"}).click();
+    await expect(page.locator("#task")).toHaveValue("Brain Mask");
+    await page.locator("#group-link").click();
+    await page.locator("#row-select").selectOption("1");
+    await expect(page.locator("#open-case")).toBeHidden();
+    await expect(page.locator("#case-links h3")).toHaveText(["Raw MRI"]);
+    await page.locator("#review-queue > summary").click();
+    await page.locator("#queue-column").selectOption("sid");
+    await page.locator("#queue-value").fill("002");
+    await page.getByRole("button", {name:"Apply filter"}).click();
+    await expect(page.locator("#queue-open")).toBeDisabled();
+    await expect(page.locator("#queue-choices input")).not.toBeChecked();
+    await page.locator("#queue-value").fill("001");
+    await page.getByRole("button", {name:"Apply filter"}).click();
+    await page.locator("#queue-choices input[value='Brain Mask']").check();
+    const download = page.waitForEvent("download");
+    await page.locator("#queue-export").click();
+    const exported = await readFile(await (await download).path(), "utf8");
+    expect(exported).toContain('"review_task"');
+    expect(exported).toContain('"Brain Mask"');
+    expect(exported).not.toContain('"Raw MRI"');
+    await page.locator("#queue-open").click();
+    await expect(page.locator("#task")).toHaveValue("Brain Mask");
+    await expect(page.locator("#position")).toHaveText("1 of 1 in review queue");
+  });
 });
 
 async function fitsViewport(page) {

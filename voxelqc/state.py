@@ -7,6 +7,10 @@ from tempfile import TemporaryDirectory
 
 
 def create_review_versions(con):
+    # Keep receipts even when a later clear removes the entire review.
+    con.execute("""CREATE TABLE IF NOT EXISTS review_operations
+                (dataset TEXT NOT NULL, operation TEXT NOT NULL, fingerprint TEXT NOT NULL,
+                 PRIMARY KEY(dataset,operation)) WITHOUT ROWID""")
     con.execute("""CREATE TABLE IF NOT EXISTS review_versions
                 (dataset TEXT NOT NULL, id TEXT NOT NULL, revision TEXT NOT NULL, record TEXT NOT NULL,
                  PRIMARY KEY(dataset,id,revision))""")
@@ -23,7 +27,7 @@ def create_review_versions(con):
 
 
 def remember_review_identities(con, dataset, cases, ids):
-    """Retain the original identity of a recorded YAML case after it leaves the workspace."""
+    """Retain a recorded case's identity after it leaves the workspace."""
     con.executemany("INSERT OR IGNORE INTO review_case_identities VALUES(?,?,?,?,?,?)",
                     ((dataset, id, cases[id][0]["name"], *cases[id][1]["key"])
                      for id in ids if id in cases))

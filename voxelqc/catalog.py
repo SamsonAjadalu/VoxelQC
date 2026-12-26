@@ -6,6 +6,7 @@ import os
 import re
 from bisect import bisect_left
 from collections import defaultdict
+from contextlib import contextmanager
 from glob import escape
 from pathlib import Path
 from functools import lru_cache
@@ -182,6 +183,33 @@ def check_slot_identities(slots, task_name):
         raise ValueError(message)
 
 
+def case_anchors(task, slots, warnings):
+    """Use actual matched identifiers to distinguish cases from shared inputs."""
+    fixed_key = ("", "", "")
+    fixed = {found[fixed_key] for found in slots.values() if fixed_key in found}
+    secondary = set() if task.get("images") else {"output", "mask"}
+    anchors, independent = set(), set()
+    for role, found in slots.items():
+        # An exact reference selected in this task can also match a broad
+        # subject pattern. Never create a participant from the same file.
+        if fixed and task["scope"] == "case":
+            overlaps = [key for key, path in found.items() if key != fixed_key and path in fixed]
+            for key in overlaps:
+                path = found.pop(key)
+                warnings.append(f"[{task['name']}] The fixed reference {path} also matched {role} for {key!r}. "
+                                "It will be used only as a reference. To review it as a case, remove the fixed path.")
+        if role == "mask" and not task.get("images"):
+            continue
+        anchors.update(key for key in found if key != fixed_key or task["scope"] != "case")
+        if role not in secondary and len(task["paths"][role]) > 1:
+            # Mixed layouts can have independent raw scans at both levels,
+            # but an unmatched alternative does not establish another case.
+            independent.update(parent for child in found for parent in subset_keys(child)
+                               if parent != child and parent in found)
+    shared = {parent for child in anchors for parent in subset_keys(child) if parent != child}
+    return anchors - (shared - independent)
+
+
 def matching_path(found, key, task_name, role, exact=False):
     hits = [(sum(bool(x) for x in k), p) for k in subset_keys(key)
             if (not exact or k == key) and (p := found.get(k))]
@@ -237,9 +265,24 @@ def warn_identifier_spelling(warnings, title, cases, table=None):
                 return
 
 
+class MalformedTable(ValueError):
+    """A broken record boundary can put one participant's data in another row."""
+
+
+@contextmanager
+def table_reader(path):
+    with path.open(encoding="utf-8-sig", newline="") as source:
+        reader = csv.DictReader(source, delimiter="," if path.suffix.lower() == ".csv" else "\t", strict=True)
+        try:
+            yield reader
+        except csv.Error as exc:
+            # DictReader.line_num is the end of the last completed record,
+            # even when an open quote consumed several more physical lines.
+            raise MalformedTable(f"{path}, line {reader.line_num + 1}: {exc}") from exc
+
+
 def read_table(path):
-    with path.open(encoding="utf-8-sig", newline="") as f:
-        reader = csv.DictReader(f, delimiter="," if path.suffix.lower() == ".csv" else "\t")
+    with table_reader(path) as reader:
         if not reader.fieldnames or len(set(reader.fieldnames)) != len(reader.fieldnames):
             raise ValueError("Missing or duplicate table headers")
         rows = list(reader)
@@ -275,6 +318,8 @@ class Table:
                     self.rows[key] = {c: row[c] for c in self.fields}
             if duplicates or incomplete:
                 warnings.append(f"{source}: {duplicates} duplicate and {incomplete} incomplete keys excluded")
+        except MalformedTable:
+            raise
         except (OSError, UnicodeError, csv.Error, ValueError) as exc:
             self.rows.clear()
             warnings.append(f"{source}: {exc}")
@@ -352,8 +397,6 @@ class Catalog(WorkspaceCatalog):
             named = bool(task.get("images"))
             direct = task["scope"] == "direct"
             slots = {}
-            anchors = set()
-            secondary = set() if named else {"output", "mask"}
             for role, patterns in task["paths"].items():
                 if reference := task.get("references", {}).get(role):
                     path = REFERENCE_FILES[reference]
@@ -365,8 +408,7 @@ class Catalog(WorkspaceCatalog):
                         patterns = [p if TOKEN.search(p) else "{subject}/" + p for p in patterns]
                     legacy = not named and not direct and role in {"underlay", "overlay", "mask"}
                     slots[role] = discover_slot(scan, patterns, name, role, legacy, warnings=self.warnings)
-                if named or role != "mask":
-                    anchors.update(key for key in slots[role] if any(key) or task["scope"] != "case")
+            anchors = case_anchors(task, slots, self.warnings)
             check_slot_identities(slots, name)
             timelines = {}
             for role, patterns in task["timeline_paths"].items():
@@ -394,9 +436,6 @@ class Catalog(WorkspaceCatalog):
             for role in ambiguous_figures:
                 figures.pop(role, None)
             items = task["cases"] = []
-            # A coarser input shared by finer cases is a reference. Do not
-            # create an extra review row for that reference alone.
-            shared = {parent for child in anchors for parent in subset_keys(child) if parent != child}
             sources = []
             reserved = set()
             task["display_columns"] = []
@@ -408,11 +447,6 @@ class Catalog(WorkspaceCatalog):
                 task["display_columns"].extend(names[col] for col in table.display if col in names)
                 sources.append((table, names))
             for key in sorted(anchors):
-                if key in shared and not any(
-                    key in slots[role] and len(patterns) > 1
-                    for role, patterns in task["paths"].items() if role not in secondary
-                ):
-                    continue
                 item_assets = {}
                 for role, found in slots.items():
                     exact = not named and role == "output"

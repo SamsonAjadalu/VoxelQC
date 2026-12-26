@@ -15,7 +15,7 @@ _NUMBER = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?
 _COMMA_NUMBER = re.compile(r"[+-]?[0-9]+,[0-9]+(?:[eE][+-]?[0-9]+)?")
 _PADDED_INTEGER = re.compile(r"[+-]?0[0-9]+")
 _FORMULA_LIKE = re.compile(r"^[\s\ufeff]*[=+@\-＝＋＠－]|^[\t\r\n]")
-_ID_NAMES = {"id", "key", "index", "subject", "participant", "session", "run", "scan",
+_ID_NAMES = {"id", "key", "index", "subject", "participant", "session", "run", "scan", "mrn",
              "visit", "patient", "sample", "specimen"}
 _ASSET_SUFFIXES = FIGURE_SUFFIXES + VOLUME_SUFFIXES
 
@@ -42,6 +42,11 @@ def is_identifier_column(name, numbers=None):
     # Split camelCase as well as delimited column names, e.g. specimenID, scan_index.
     words = re.findall(r"[a-z0-9]+", re.sub(r"([a-z])([A-Z])", r"\1_\2", name).lower())
     if words and words[-1] == "index":
+        # An integer index can supply a missing display ID. Only a named
+        # identity can also distinguish scans beside an existing ID, since
+        # measurements such as motion_index can happen to be whole numbers.
+        if len(words) == 1 or words[-2] in _ID_NAMES or words[-2] in {"image", "series", "acquisition"}:
+            return True
         return numbers is not None and all(value.is_integer() for value in numbers)
     return bool(words and (words[-1] in {"id", "key"} or
                            (len(words) == 1 and words[0] in _ID_NAMES)))
@@ -55,7 +60,7 @@ def _profile(name, values):
     # Each candidate still has to resolve to a supported local file before use.
     if any(v.lower().endswith(_ASSET_SUFFIXES) for v in observed):
         kind = "path"
-    elif is_identifier_column(name, numbers) or (numeric and any(_PADDED_INTEGER.fullmatch(v) for v in observed)):
+    elif is_identifier_column(name) or (numeric and any(_PADDED_INTEGER.fullmatch(v) for v in observed)):
         kind = "identifier"
     elif numeric and not all(n in (0, 1) for n in numbers):
         kind = "metric"
@@ -66,7 +71,8 @@ def _profile(name, values):
     comma_candidate = any(_COMMA_NUMBER.fullmatch(value) for value in observed)
     comma_decimal = comma_candidate and all(
         _NUMBER.fullmatch(value) or _COMMA_NUMBER.fullmatch(value) for value in observed)
-    return kind, bool(numbers), comma_decimal, comma_candidate
+    index_candidate = kind in {"metric", "category"} and is_identifier_column(name, numbers)
+    return kind, bool(numbers), comma_decimal, comma_candidate, index_candidate
 
 
 class GroupTable:
@@ -83,15 +89,25 @@ class GroupTable:
         self.numeric_fields = []
         self.comma_decimal_fields = []
         self.comma_decimal_candidates = set()
+        index_candidates = []
         for field in self.fields:
-            kind, numeric, comma_decimal, comma_candidate = _profile(field, (row[field] for row in self.rows))
-            self.schema.append({"name": field, "kind": kind})
+            kind, numeric, comma_decimal, comma_candidate, index_candidate = _profile(
+                field, (row[field] for row in self.rows))
+            column = {"name": field, "kind": kind}
+            self.schema.append(column)
+            if index_candidate:
+                index_candidates.append(column)
             if numeric:
                 self.numeric_fields.append(field)
             if comma_decimal:
                 self.comma_decimal_fields.append(field)
             if comma_candidate:
                 self.comma_decimal_candidates.add(field)
+        # A generic integer index is a fallback only. A later named or
+        # zero-padded ID must win regardless of the order of CSV columns.
+        if not any(column["kind"] == "identifier" for column in self.schema):
+            for column in index_candidates:
+                column["kind"] = "identifier"
 
     def pca(self, columns):
         if not isinstance(columns, (list, tuple)) or not all(isinstance(c, str) for c in columns):

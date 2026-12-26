@@ -71,6 +71,13 @@ def test_repair_missing_pip_and_missing_or_truncated_assets(tmp_path):
     remote.install_environment(shell, settings, layout)
     assert remote.environment_ready(shell, settings, layout)
     app = next(env.glob("lib/python*/site-packages/voxelqc/static/app.js"))
+    # Some Python versions hide missing files in Distribution.files. The
+    # installed RECORD must still catch losses outside the core asset list.
+    other = app.with_name("group.js")
+    other.unlink()
+    assert not remote.environment_ready(shell, settings, layout)
+    other.write_text("asset")
+    assert remote.environment_ready(shell, settings, layout)
     app.write_text("wrong")
     assert not remote.environment_ready(shell, settings, layout)
     app.write_text("a")

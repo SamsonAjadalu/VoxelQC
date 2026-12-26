@@ -53,9 +53,11 @@ def test_free_text_failure_in_one_row_keeps_other_rows_usable(tmp_path):
 
 
 def test_index_can_be_a_continuous_measure_or_integer_position(tmp_path):
-    table = write_table(tmp_path / "indices.csv", ["thermal_index", "runIndex", "sample_id"],
-                        [[1.75, 1, "1.1"], [.25, 2, "1.2"]])
-    assert [field["kind"] for field in table.schema] == ["metric", "identifier", "identifier"]
+    table = write_table(tmp_path / "indices.csv", ["thermal_index", "runIndex", "sample_id", "motion_index"],
+                        [[1.75, 1, "1.1", "5.0"], [.25, 2, "1.2", "6"]])
+    assert [field["kind"] for field in table.schema] == ["metric", "identifier", "identifier", "metric"]
+    fallback = write_table(tmp_path / "fallback.csv", ["local_index", "score"], [[1, 1.25], [2, 1.5]])
+    assert [field["kind"] for field in fallback.schema] == ["identifier", "metric"]
 
 
 def test_pca_matches_standardized_covariance_and_tracks_original_rows(tmp_path):

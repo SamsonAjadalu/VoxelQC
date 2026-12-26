@@ -170,6 +170,9 @@ def migrate_table_reviews(con, catalog):
         catalog.legacy_aliases.pop(old, None)
     held_count, = con.execute("SELECT COUNT(*) FROM held_table_reviews WHERE dataset=?", (namespace,)).fetchone()
     versioned = {row[0] for row in con.execute("SELECT DISTINCT id FROM review_versions WHERE dataset=?", (namespace,))}
+    # Backfill only versioned IDs that still have a unique current match.
+    # Unattributed legacy records must remain unknown.
+    remember_review_identities(con, namespace, catalog.cases, versioned)
     unmatched = len((records.keys() | versioned) - catalog.cases.keys()) + held_count
     if unmatched:
         catalog.warnings.append(
@@ -251,6 +254,8 @@ def create_catalog_app(catalog, state, cache_dir, *, task_names=None):
                 (catalog.namespace, catalog.namespace))]
             remember_review_identities(con, catalog.namespace, catalog.cases, recorded)
             remember_workspace_tasks(con, catalog, recorded, task_names)
+            from .builder_options import remember_criterion_definitions
+            remember_criterion_definitions(con, catalog)
             con.execute("""CREATE TABLE IF NOT EXISTS workspace_review_sources
                         (workspace TEXT PRIMARY KEY, revision TEXT, generation INTEGER)""")
             manifest_revision = digest(sorted((id, sorted(item["assets"].items()))
@@ -316,6 +321,16 @@ def create_catalog_app(catalog, state, cache_dir, *, task_names=None):
                 if any(review_source(*case(id)) != revision for id, revision in by_case.items()):
                     abort(409, "Review inputs changed while reading the reviews. Reopen the case workspace.")
             return output
+
+    def has_review_history(saved):
+        with closing(sqlite3.connect(db)) as con:
+            dataset = (catalog.namespace,)
+            if standalone and con.execute("SELECT 1 FROM held_table_reviews WHERE dataset=? LIMIT 1", dataset).fetchone():
+                return True
+            if con.execute("SELECT 1 FROM reviews WHERE dataset=? LIMIT 1", dataset).fetchone():
+                return True
+            count, = con.execute("SELECT COUNT(*) FROM review_versions WHERE dataset=?", dataset).fetchone()
+            return count > len(saved)
 
     def case(id):
         if id not in catalog.cases:
@@ -418,14 +433,20 @@ def create_catalog_app(catalog, state, cache_dir, *, task_names=None):
 
     @app.get("/")
     def index():
-        if standalone and "case" not in request.args:
+        task_name = request.args.get("review_task")
+        if standalone and "case" not in request.args and task_name is None:
             return app.send_static_file("group.html")
         case_id = request.args.get("case")
         if instance := request.args.get("workspace_instance"):
             if instance != app.config.get("WORKSPACE_INSTANCE"):
                 return unavailable_case("The workspace was edited or reopened. Reopen Group QC to select a current case.")
-        if case_id is not None and request.args.get("workspace_key", scope) != scope:
+        if (case_id is not None or task_name is not None) and request.args.get("workspace_key", scope) != scope:
             return unavailable_case("This case bookmark belongs to a different workspace")
+        if task_name is not None:
+            if task_name not in catalog.tasks or catalog.tasks[task_name]["kind"] == "group":
+                return unavailable_case("This task is unavailable in the current workspace")
+            if "anchor_case" in request.args and request.args["anchor_case"] not in catalog.cases:
+                return unavailable_case("This case is unavailable in the current workspace")
         if case_id is not None and case_id not in catalog.cases:
             replacement = catalog.legacy_aliases.get(case_id) if standalone else None
             if replacement is None:
@@ -510,6 +531,8 @@ def create_catalog_app(catalog, state, cache_dir, *, task_names=None):
                                config_file=str(catalog.config), **common), 202
             return jsonify(**generated_explorer(name, result).payload, **common)
         table = selected_table().payload
+        if standalone:
+            table["review_history_available"] = has_review_history(reviews())
         assert_current_source()
         assert_current_bindings()
         active = table["name"] if name in named_tables else table_aliases.get(table["name"], table["name"])
@@ -604,12 +627,7 @@ def create_catalog_app(catalog, state, cache_dir, *, task_names=None):
         coverage = {name: review_coverage(task) for name, task in catalog.tasks.items() if task["scope"] == "case"}
         manifest = metrics.manifest(catalog.manifest())
         saved = reviews()
-        history_available = False
-        if not standalone:
-            with closing(sqlite3.connect(db)) as con:
-                count, = con.execute("SELECT COUNT(*) FROM review_versions WHERE dataset=?", (catalog.namespace,)).fetchone()
-                legacy, = con.execute("SELECT EXISTS(SELECT 1 FROM reviews WHERE dataset=?)", (catalog.namespace,)).fetchone()
-                history_available = bool(legacy or count > len(saved))
+        history_available = has_review_history(saved)
         assert_current_source()
         assert_current_bindings()
         return jsonify(**manifest, group_tables=all_tables, group_table_for_task=table_aliases,
@@ -895,6 +913,9 @@ def create_catalog_app(catalog, state, cache_dir, *, task_names=None):
         row = request.get_json()
         if task["scope"] != "case" or not isinstance(row, dict):
             abort(400)
+        operation = row.get("operation_id")
+        if "operation_id" in row and (not isinstance(operation, str) or not 1 <= len(operation) <= 128):
+            abort(400, "Invalid review operation ID.")
         writes_review = "status" in row
         writes_ratings = "ratings" in row
         if writes_review:
@@ -929,6 +950,17 @@ def create_catalog_app(catalog, state, cache_dir, *, task_names=None):
             if "queue_revision" in row and not current_queue_case(row.get("queue_task") or None, row["queue_revision"], id):
                 abort(409, "The data table changed. Reopen Group QC or leave the queue before saving.")
             current = versioned_review(con, id, revision) or review_record()
+            if operation is not None:
+                # The receipt and mutation commit atomically. A lost reply can
+                # be retried after a restart or another reviewer clearing it.
+                receipt = (catalog.namespace, operation)
+                fingerprint = digest((id, revision, row))
+                previous = con.execute("SELECT fingerprint FROM review_operations WHERE dataset=? AND operation=?",
+                                       receipt).fetchone()
+                if previous:
+                    if previous != (fingerprint,):
+                        abort(409, "This operation ID already belongs to a different review change.")
+                    return jsonify(current)
             status = row["status"] if writes_review else current["status"]
             desired = {**current, **details, "status": status}
             if "evidence" in row and row["evidence"] is None:
@@ -943,7 +975,7 @@ def create_catalog_app(catalog, state, cache_dir, *, task_names=None):
                     desired.pop("ratings", None)
             if "expected" in row:
                 # Decision changes and individual rating edits can merge independently.
-                details_only = current["status"] == status == "Flagged" and "evidence" not in row and details.keys() >= {"reason", "notes"}
+                details_only = current["status"] == status == "Flagged" and "evidence" not in row and bool(details)
 
                 def review_fields(record):
                     return {key: value for key, value in record.items()
@@ -985,9 +1017,12 @@ def create_catalog_app(catalog, state, cache_dir, *, task_names=None):
                 abort(409, "The review inputs changed during the save. Reopen the current case.")
             assert_current_source()
             stored = save_review_version(con, catalog.namespace, id, revision, desired)
-            if stored and not standalone:
+            if operation is not None:
+                con.execute("INSERT INTO review_operations VALUES(?,?,?)", (*receipt, fingerprint))
+            if stored:
                 remember_review_identities(con, catalog.namespace, catalog.cases, (id,))
-                mark_reviewed_tasks(con, catalog, (task["name"],))
+                if not standalone:
+                    mark_reviewed_tasks(con, catalog, (task["name"],))
         return jsonify(desired)
 
     @app.get("/api/export.csv")

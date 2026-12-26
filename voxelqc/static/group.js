@@ -847,10 +847,14 @@ function controlChange(field, delay = 0) {
 function setupTableHeader() {
   const tableName = data.active_table ?? data.name;
   text("table-name", tableName);
-  if (data.table_choices?.length > 1) {
+  const choices = new Set(data.table_choices);
+  // An inherited table has a single menu entry, but a link from a different
+  // scan task should preserve the selected task and its direct links.
+  if (data.shared_tasks) choices.add(tableName);
+  if (choices.size > 1) {
     const picker = byId("table-select");
     picker.replaceChildren();
-    for (const name of data.table_choices) option(picker, name, name);
+    for (const name of choices) option(picker, name, name);
     picker.value = tableName;
     picker.onchange = () => location.assign("/group?" + chartQuery(picker.value));
     show("table-choice", true);
@@ -865,6 +869,12 @@ function setupTableHeader() {
   }
   document.title = `${tableName} · Group QC · VoxelQC`;
   show("workspace-link", !!data.workspace);
+  if (data.review_history_available) {
+    const params = new URLSearchParams({workspace_key:data.workspace_key});
+    if (data.workspace_instance) params.set("workspace_instance", data.workspace_instance);
+    byId("review-history").href = "/api/review-history.csv?" + params;
+    show("review-history", true);
+  }
   if (data.workspace && workspaceCase && workspaceKey === data.workspace_key)
     byId("workspace-link").href = "/?" + new URLSearchParams({case:workspaceCase, workspace_key:workspaceKey});
 }

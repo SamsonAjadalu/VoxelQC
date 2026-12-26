@@ -1,6 +1,5 @@
 """Configuration, validation, and CSV columns for optional manual QC ratings."""
 
-import math
 import re
 
 
@@ -9,13 +8,9 @@ def is_label(value):
 
 
 def is_score(value):
-    if type(value) is int:
-        # A score must survive the browser's JSON number representation.
-        try:
-            return float(value) == value
-        except OverflowError:
-            return False
-    return type(value) is float and math.isfinite(value)
+    # Beyond Number.MAX_SAFE_INTEGER even exactly representable binary
+    # integers can come back as different integers after JSON.stringify.
+    return type(value) in (int, float) and abs(value) <= 2**53 - 1
 
 
 def parse_ratings(value, field):

@@ -120,7 +120,8 @@ export function createGroupQueue(data, query, label, {onLaunch, onChange}) {
       throw new Error("A selected task no longer matches these rows. Check the available scans and apply the filter or select rows again.");
     }
     const changedTasks = [...tasks].some(task => !candidates.tasks.has(task));
-    const confirm = (isManual() && (choicePending || changedTasks)) || (restore && query.has("queue_choose"));
+    const alternate = data.shared_tasks && candidates.tasks.size === 1 && !candidates.tasks.has(data.name);
+    const confirm = alternate || (isManual() && (choicePending || changedTasks)) || (restore && query.has("queue_choose"));
     tasks = new Set(candidates.tasks.size === 1 && !confirm ? candidates.tasks.keys() : requested);
     showTasks(candidates.tasks, tasks, confirm);
     const count = candidates.entries.length.toLocaleString();

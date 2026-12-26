@@ -215,3 +215,43 @@ def test_scaled_integer_image_must_be_readable_to_pass(tmp_path):
     assert put_current_review(client, bad, json={"status": "Passed"}).status_code == 422
     assert put_current_review(client, bad, json={"status": "Flagged"}).status_code == 200
     assert put_current_review(client, good, json={"status": "Passed"}).status_code == 200
+
+
+def test_retry_receipt_survives_restart_clear_and_later_edit(tmp_path):
+    Image.new("RGB", (2, 2), "red").save(tmp_path / "a.png")
+    table = tmp_path / "reviews.csv"
+    table.write_text("subject,session,run,image\n001,02,3,a.png\n")
+
+    def open_table():
+        return create_app(table, None, tmp_path / "state", tmp_path / "cache").test_client()
+
+    client = open_table()
+    case, = client.get("/api/workspace").json["tasks"][0]["cases"]
+    url = "/api/review/" + case["id"]
+    revision = client.get(url + "/context").json["revision"]
+    initial = dict(status="Unreviewed", reason="", notes="")
+    passed = dict(status="Passed", review_revision=revision, operation_id="first", expected=initial)
+    saved = client.put(url, json=passed)
+    assert saved.status_code == 200
+    clear = dict(status="Unreviewed", review_revision=revision, operation_id="second", expected=saved.json)
+    assert client.put(url, json=clear).json == initial
+    reopened = open_table()
+    assert reopened.put(url, json=passed).json == initial
+    assert reopened.get(url + "/context").json["record"] is None
+    assert reopened.put(url, json={**passed, "status":"Flagged"}).status_code == 409
+    assert reopened.put(url, json={**passed, "operation_id":None}).status_code == 400
+    assert reopened.put(url, json={**passed, "operation_id":"third"}).json == saved.json
+    assert reopened.put(url, json=clear).json == saved.json
+    correction = reopened.put(url, json=dict(status="Flagged", notes="Later decision")).json
+    assert reopened.put(url, json=passed).json == correction
+    assert reopened.get(url + "/context").json["record"] == correction
+
+    # A standalone table can lose all its case links. Keep the original
+    # attributed record downloadable without requiring a current review.
+    table.write_text("subject,session,run,image\n002,01,1,unavailable.png\n")
+    removed = open_table()
+    assert removed.get("/api/workspace").json["review_history_available"]
+    assert removed.get("/api/group/table").json["review_history_available"]
+    history, = list(csv.DictReader(io.StringIO(removed.get("/api/review-history.csv").text)))
+    assert (history["task"], history["subject"], history["session"], history["run"], history["notes"]) == (
+        "Review images", "001", "02", "3", "Later decision")

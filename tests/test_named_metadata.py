@@ -37,6 +37,32 @@ def export(client, name):
     return list(csv.DictReader(io.StringIO(response.text)))
 
 
+def test_unmatched_reference_alternative_does_not_create_a_scan_or_measurement(tmp_path):
+    volume = np.ones((4, 4, 4))
+    for subject, visit in (("001", "A"), ("001", "B"), ("010", "A")):
+        save(tmp_path / subject / visit / "t1.nii.gz", volume)
+    save(tmp_path / "001/ref.nii.gz", volume)
+    (tmp_path / "people.csv").write_text("subject,site\n001,East\n010,West\n")
+    (tmp_path / "visits.csv").write_text("subject,visit,score\n001,A,1\n001,B,2\n010,A,3\n")
+    config = tmp_path / "workspace.yaml"
+    reference = {"name":"Reference", "path":"{subject}/ref.nii.gz"}
+    scan = {"name":"Raw scan", "path":"{subject}/{session}/t1.nii.gz"}
+    task = {"images":{"t1":scan, "ref":reference}, "metrics":{"T1":{"type":"image", "image":"t1"}}}
+    metadata = {"People":{"file":"people.csv", "subject_column":"subject"},
+                "Visits":{"file":"visits.csv", "subject_column":"subject", "session_column":"visit"}}
+    document = {"tasks":{"Anatomy":task}, "metadata":metadata}
+    config.write_text(yaml.safe_dump(document))
+    original = table(open_workspace(tmp_path, config), "People")
+    reference["path"] = [reference["path"], "{subject}/alternative.nii.gz"]
+    config.write_text(yaml.safe_dump(document))
+    reopened = open_workspace(tmp_path, config)
+    assert table(reopened, "People")["rows"] == original["rows"]
+    assert len(measure(reopened, "Visits")["rows"]) == 3
+    rows = export(reopened, "Visits")
+    assert [(r["subject"], r["visit"]) for r in rows] == [("001", "A"), ("001", "B"), ("010", "A")]
+    assert all(r["T1 / status"] == "Available" for r in rows)
+
+
 def test_six_scan_configuration_guide_is_runnable(tmp_path):
     guide = (Path(__file__).resolve().parents[1] / "docs/configuration.md").read_text()
     example = guide.split("### Example with two visits and six scans", 1)[1].split("\n### ", 1)[0]
