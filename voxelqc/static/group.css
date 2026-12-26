@@ -22,6 +22,9 @@
 .chart-controls { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(11rem, 100%), 1fr)); gap: .7rem; align-items: start; }
 .chart-controls label, #overlap label { display: grid; gap: .18rem; min-width: 0; }
 .chart-controls select, #row-select { width: 100%; }
+#saved-queue { margin-block: .65rem; font-size: .9rem; }
+#saved-progress { margin-right: .3rem; }
+main:has(#review-queue[open] #queue-resume:not([hidden])) #saved-queue:has(#saved-continue:not([hidden])) { display: none; }
 #review-queue { grid-column: 1 / -1; }
 #review-queue summary, #table-panel summary { cursor: pointer; width: fit-content; }
 .queue-filter { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(11rem, 100%), 1fr)); gap: .6rem; align-items: end; }

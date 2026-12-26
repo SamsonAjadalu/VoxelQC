@@ -1,7 +1,11 @@
 import json
+import os
+from pathlib import Path
 
 import nibabel as nib
 import numpy as np
+import pytest
+import yaml
 from PIL import Image
 
 from voxelqc.server import create_app
@@ -104,3 +108,78 @@ def test_new_timeline_path_cannot_be_reinterpreted_as_another_case(tmp_path):
         assert response.status_code == 422 and "ambiguous timeline case identifiers" in response.json["error"]
     (tmp_path / "001/trace.csv").write_text("metric\n1\n2\n3\n")
     assert client.get(f"/api/timeline/{cases['001']}/raw").json["traces"][0]["values"] == [1, 2, 3]
+
+
+def timeline_client(root, pattern, inventory=None):
+    document = {"tasks": {"Review": {
+        "images": {"raw": {"name": "Raw", "path": "{subject}.nii.gz"}},
+        "timeline": {"raw": {"file": pattern, "traces": [{"column": "fd"}]}}}}}
+    if inventory is not None:
+        (root / "inventory.txt").write_text("\n".join(inventory))
+        document["dataset"] = {"inventory": "inventory.txt"}
+    config = root / "workspace.yaml"
+    config.write_text(yaml.safe_dump(document))
+    return create_app(config, root, root / "state", root / "cache").test_client()
+
+
+@pytest.mark.parametrize("subject,pattern,stored", [
+    ("AB1", "{subject}.tsv", "ab1.tsv"),
+    ("AB1", "reports/{subject}/motion.tsv", "reports/ab1/motion.tsv"),
+    ("AB1", "reports/{subject}/motion.tsv", "Reports/AB1/motion.tsv"),
+    ("AB1", "reports/{subject}/motion.tsv", "reports/AB1/MOTION.tsv"),
+    ("naïve", "{subject}.tsv", "nai\u0308ve.tsv"),
+    (".", "{subject}/motion.tsv", "motion.tsv"),
+    ("..", "{subject}/motion.tsv", "../motion.tsv"),
+])
+def test_unmatched_timeline_cannot_be_read_through_a_path_alias(tmp_path, subject, pattern, stored):
+    root = tmp_path / "data"
+    root.mkdir()
+    save_series(root / f"{subject}.nii.gz")
+    trace = root / stored
+    trace.parent.mkdir(parents=True, exist_ok=True)
+    trace.write_text("fd\n1\n2\n3\n")
+    client = timeline_client(root, pattern)
+    result = client.get("/api/workspace").json
+    case, = result["tasks"][0]["cases"]
+    assert result["input_matches"]["Review"]["reports"][0]["matched"] == 0
+    assert client.get(f"/api/timeline/{case['id']}/raw").status_code == 404
+    assert client.get(f"/api/geometry/{case['id']}?timeline_revisions=1").json["timeline_revisions"] == {}
+
+
+@pytest.mark.parametrize("inventory", [True, False])
+def test_timeline_rechecks_spelling_after_a_rename_and_accepts_exact_late_files(tmp_path, inventory):
+    save_series(tmp_path / "AB.1.nii.gz")
+    folder = tmp_path / "actual"
+    folder.mkdir()
+    (tmp_path / "alias").symlink_to(folder, target_is_directory=True)
+    source = folder / "AB.1.tsv"
+    source.write_text("fd\n1\n2\n3\n")
+    entries = ["AB.1.nii.gz", "alias/AB.1.tsv"] if inventory else None
+    client = timeline_client(tmp_path, "./alias/{subject}.tsv", entries)
+    case, = client.get("/api/workspace").json["tasks"][0]["cases"]
+    url = f"/api/timeline/{case['id']}/raw"
+    assert client.get(url).json["traces"][0]["values"] == [1, 2, 3]
+    other = source.rename(folder / "ab.1.tsv")
+    assert client.get(url).status_code == 404
+    other.rename(source)
+    assert client.get(url).json["traces"][0]["values"] == [1, 2, 3]
+
+
+def test_timeline_requests_reuse_unchanged_directory_listings(tmp_path, monkeypatch):
+    for subject in ("001", "002"):
+        save_series(tmp_path / f"{subject}.nii.gz")
+        (tmp_path / f"{subject}.tsv").write_text("fd\n1\n2\n3\n")
+    client = timeline_client(tmp_path, "{subject}.tsv")
+    cases = client.get("/api/workspace").json["tasks"][0]["cases"]
+    original = os.scandir
+    scans = []
+
+    def count_scans(path):
+        if not isinstance(path, int) and Path(path) == tmp_path:
+            scans.append(path)
+        return original(path)
+
+    monkeypatch.setattr(os, "scandir", count_scans)
+    for case in cases:
+        assert client.get(f"/api/timeline/{case['id']}/raw").status_code == 200
+    assert len(scans) <= 1

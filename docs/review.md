@@ -51,7 +51,7 @@ Flagging a loaded view records its displayed frames and settings with the releva
 
 ![A flagged demo case with its reason, note, and restored scan view after choosing Open saved view](images/saved-review-view.png)
 
-When the task supplies an imported flag list, **Pipeline flagged** shows its available reason and note. Open its queue in **Cases**. Reviewer Pass or Flag decisions are independent of the imported flag. Optional **Ratings** record configured criteria independently of status. **QC information** shows metadata, and **Choose columns** controls which fields are visible.
+Use **Config** to [check input matches](configuration.md#pipeline-flags-and-manual-ratings) before review. When the task supplies an imported flag list, **Pipeline flagged** shows its available reason and note. Open its queue in **Cases**. Reviewer Pass or Flag decisions are independent of the imported flag. Optional **Ratings** record configured criteria independently of status. **QC information** shows metadata, and **Choose columns** controls which fields are visible.
 
 **Export image** saves the selected panels at their source PNG or canvas resolution. **Export QC results** writes a CSV of the workspace's reviewable cases and their current decisions. Saved evidence and active flag details are included where applicable.
 
@@ -88,8 +88,17 @@ In this demo, hover over the point at 3.2 mm and use **Open case** in **Row deta
 
 1. Expand **Build a review queue**. Choose a column, match an exact value, numeric range or missing value and click **Apply filter**. The full chart stays visible and matching rows are highlighted. Alternatively use **Select rows** on the chart or the **Queue** checkboxes in the table, then **Preview queue**.
 2. If several tasks match, choose the tasks to include or **Select all**. Check the unique scan count, existing decisions and any unresolved rows. Each scan appears once.
-3. Choose **Start review queue**. Use **Next** and **Previous** to visit the selected cases in order. Pass, Flag and Ratings apply to the displayed task and case. **Back to Group QC** waits for pending saves. Use **Resume review queue** in the same tab to continue an unchanged queue.
-4. **Export queue CSV** includes matching rows and review decisions or link availability. A filter never assigns a review decision.
+3. Choose **Start unreviewed** to skip cases with a saved Pass or Flag, or **Start all** to include them. A rating alone leaves a case unreviewed. VoxelQC checks decisions again at launch and keeps the resulting queue in order as you work.
+4. Use **Next** and **Previous** to move through the queue. **Back to Group QC** waits for pending saves. Use **Resume review queue** to return to the same case in that tab.
+5. **Export queue CSV** covers the full selection, including previously reviewed cases and unresolved rows. A filter never assigns a review decision.
+
+### Continue after a restart
+
+Open the same workspace with the same review state and go to **Group QC**. The saved queue shows its source table, reviewed count and remaining count. **Continue review** opens the first unreviewed case in the saved order. If all cases are complete, **Review again** starts at the beginning.
+
+If you see **Resume review queue** in the open panel, collapse **Build a review queue** to see the saved queue controls. **Dismiss** forgets the queue and keeps all reviews.
+
+Starting another queue replaces the saved queue for this workspace. Previewing or exporting a selection leaves it intact. If the table or linked scans have changed, check the current inputs and build a new queue.
 
 **Print report** opens the browser's print preview for the current chart and its settings. For paged charts the report covers the displayed page.
 

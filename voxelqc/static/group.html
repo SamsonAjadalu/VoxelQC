@@ -40,6 +40,12 @@
       <p id="bookmark-status" role="status" hidden></p>
       <ul id="table-messages" hidden></ul>
       <a id="review-history" hidden>Review history</a>
+      <div id="saved-queue" class="queue-actions" hidden>
+        <span id="saved-progress" role="status"></span>
+        <button id="saved-continue" type="button" hidden>Continue review</button>
+        <button id="saved-dismiss" type="button" title="Forget this queue and keep all reviews" hidden>Dismiss</button>
+        <button id="saved-retry" type="button" hidden>Retry saved queue</button>
+      </div>
       <div id="explorer" hidden>
         <details id="review-queue" class="chart-panel">
           <summary>Build a review queue</summary>
@@ -75,7 +81,8 @@
           </details>
           <div class="queue-actions">
             <button id="queue-resume" type="button" hidden>Resume review queue</button>
-            <button id="queue-open" type="button" disabled>Start review queue</button>
+            <button id="queue-unreviewed" type="button" disabled>Start unreviewed (0)</button>
+            <button id="queue-open" type="button" disabled>Start all (0)</button>
             <button id="queue-export" type="button" disabled>Export queue CSV</button>
             <span id="queue-message" class="muted" role="status"></span>
           </div>

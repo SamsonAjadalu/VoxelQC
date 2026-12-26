@@ -18,6 +18,8 @@ if not (root / "data").exists():
 config = root / "workspace.yaml"
 config.write_text('''dataset:
   root: data
+metadata:
+  Participants: {file: qc/participants.csv, subject_column: id}
 tasks:
   Anatomy:
     images:

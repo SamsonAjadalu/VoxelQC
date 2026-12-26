@@ -300,6 +300,17 @@ def workspace_key(catalog):
     return digest((str(catalog.config), str(catalog.root), str(catalog.review_state)))[:24]
 
 
+def required_review_role(task, paths):
+    if task["kind"] == "figure":
+        figures = task.get("paths", paths)
+        return min(figures, key=lambda role: int(role.partition("_")[2]), default=None)
+    if task.get("images"):
+        options = task["options"]
+        return (options.get("default_underlay") or
+                next(iter(options.get("default_overlays", [])), task["images"][0]["id"]))
+    return "output" if "underlay" not in paths and "output" in paths else "underlay"
+
+
 def workspace_tables(catalog):
     """Prefer a task's own metadata, then dataset metadata at its declared key."""
     if isinstance(catalog, TableCatalog):
@@ -481,18 +492,26 @@ class GroupExplorer:
     def _row_revision(self):
         # PCA returns positional row indices. Hash the parsed data so another
         # server's ordering cannot be applied to this browser's table.
-        signature = (workspace_key(self.catalog), str(self.table.path), self.table.fields,
-                     self.table.rows, self.links, self.case_assets)
+        # The required image can change even when every file stays in place.
+        # Use the same role as review saves and the cache-independent table key.
+        required = {cid: required_review_role(self.catalog.cases[cid][0], assets)
+                    for cid, assets in self.case_assets.items()}
+        signature = (self.table_key, self.table.fields, self.table.rows, self.links, self.case_assets, required)
         if self.linked_cases is not None:
-            signature += (self.name, self.linked_cases, self.row_keys)
+            signature += (self.linked_cases, self.row_keys)
         if self.observations is not None:
             signature += (self.observations.status,)
         if self.generated_revision is not None:
             signature += (self.generated_revision,)
         return digest(signature)
 
-    @property
-    def table_revision(self):
+    @cached_property
+    def table_key(self):
+        # Relocating the calculation cache does not make a new QC table.
+        source = "generated" if self.generated_revision and not self.observations else str(self.table.path.resolve())
+        return digest((workspace_key(self.catalog), source, self.name))[:24]
+
+    def queue_snapshot(self):
         # Case and asset IDs both survive an in-place replacement. Sample each
         # linked file once per table check, even when many runs share a reference.
         assets = {asset for roles in self.case_assets.values() for asset in roles.values()}
@@ -502,7 +521,32 @@ class GroupExplorer:
         # scan. A cold or evicted snapshot requires a fresh full-table check.
         if not self._queue_inputs or self._queue_inputs[0][0] != revision:
             self._queue_inputs = ((revision, stamps), *self._queue_inputs[:1])
-        return revision
+        return revision, stamps
+
+    @property
+    def table_revision(self):
+        return self.queue_snapshot()[0]
+
+    def queued_images(self, key, revision, entries):
+        """Validate the exact links, including secondary cases on shared rows."""
+        if key != self.table_key:
+            return None
+        selected = defaultdict(set)
+        for entry in entries:
+            row = entry["row"]
+            if row >= len(self.row_keys) or entry["key"] != self.row_keys[row]:
+                return None
+            selected[row].add(entry["id"])
+        for row, ids in selected.items():
+            links = self.linked_cases[row] if self.linked_cases is not None else (self.links[row][0],)
+            if not ids.issubset(links) or any(self.catalog.cases[cid][0]["scope"] != "case" for cid in ids):
+                return None
+        current, stamps = self.queue_snapshot()
+        if revision != current:
+            return None
+        # Use the same file versions for membership and the associated decisions.
+        return {cid: {role: stamps[asset] for role, asset in self.case_assets[cid].items()}
+                for cid in (entry["id"] for entry in entries)}
 
     def current_queue_case(self, case_id, revision):
         if case_id not in self.case_assets or self.catalog.cases[case_id][0]["scope"] != "case":
@@ -534,15 +578,12 @@ class GroupExplorer:
                 rows[-1]["cases"] = [describe_case(self.catalog, case_id)]
         workspace = not isinstance(self.catalog, TableCatalog)
         scope = workspace_key(self.catalog)
-        # Relocating the calculation cache does not make a new QC table.
-        source = "generated" if self.generated_revision and not self.observations else str(self.table.path.resolve())
-        table_key = digest((scope, source, self.name))[:24]
         comma_fields = set(self.table.comma_decimal_fields)
         comma_fields.update(self.table.comma_decimal_candidates.intersection(self.defaults.get("metrics", ())))
         return dict(name=self.name, fields=self.table.schema, numeric_fields=self.table.numeric_fields,
                     missing_cells=sorted(MISSING_CELLS),
                     comma_decimal_fields=[field for field in self.table.fields if field in comma_fields],
                     rows=rows, defaults=self.defaults, workspace=workspace,
-                    workspace_key=scope, table_key=table_key,
+                    workspace_key=scope, table_key=self.table_key,
                     source_file=str(self.table.path), config_file=str(self.catalog.config) if workspace else None,
                     review_messages=self.catalog.warnings if not workspace else [], **self.summary)

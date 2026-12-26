@@ -13,6 +13,7 @@ from functools import lru_cache
 from unicodedata import normalize
 
 from .config import IDS, TOKEN, read_workspace_options, relative
+from .input_matches import report_matches
 from .metadata import MetadataTable
 from .reference_data import REFERENCE_FILES, reference_id
 from .workspace_yaml import named_metadata
@@ -47,6 +48,11 @@ def source_stamp(path):
         return version(path)
     except OSError:
         return str(path), None
+
+
+def directory_names(stamp):
+    with os.scandir(stamp[0]) as entries:
+        return frozenset(entry.name for entry in entries)
 
 
 class FileInventory:
@@ -116,7 +122,10 @@ def discover(root, pattern, legacy_reference=False, inventory=None, candidate=No
             raise ValueError(f"Ambiguous legacy reference {pattern!r}; specify its relative path")
         return {("", "", ""): matches[0]} if matches else {}
     else:
-        candidates = (p.relative_to(root).as_posix() for p in root.glob("".join(glob_parts) + escape(pattern[end:])))
+        # Python 3.13+ can otherwise echo literal components using the requested
+        # spelling even when a case-insensitive volume matched a different name.
+        glob_pattern = "".join(glob_parts) + escape(pattern[end:])
+        candidates = (p.relative_to(root).as_posix() for p in root.glob(glob_pattern, case_sensitive=True))
     expression = re.compile("".join(parts) + re.escape(pattern[end:]))
     # With literal separators and backreferences, lazy and greedy captures
     # select the shortest and longest possible capture lengths in field order.
@@ -374,6 +383,7 @@ class WorkspaceCatalog:
 class Catalog(WorkspaceCatalog):
     def manifest(self):
         result = super().manifest()
+        result["input_matches"] = self.input_matches
         # The builder presents these same counts in a structured preview.
         result["warnings"] = list(self.warnings)
         for name, summary in self.metadata_matches.items():
@@ -395,7 +405,10 @@ class Catalog(WorkspaceCatalog):
         if not self.root.is_dir():
             raise ValueError(f"Dataset root must be a directory: {self.root}")
         self.warnings, self.assets, self.cases = [], {}, {}
+        self.input_matches = {}
         self.ambiguous_timelines = defaultdict(set)
+        # On-demand checks share unchanged parent listings across cases.
+        self._timeline_names = lru_cache(maxsize=16)(directory_names)
         inventory = self.root / dataset["inventory"] if "inventory" in dataset else None
         sources = {self.root / spec["file"] for spec in specs.values()}
         sources.update(self.root / spec["file"] for spec in named_specs.values())
@@ -505,6 +518,9 @@ class Catalog(WorkspaceCatalog):
                     item["timelines"] = item_timelines
                 self.cases[case_id] = (task, item)
                 items.append(item)
+            reports = list(report_matches(task, slots, figures, timelines, self.assets, self.root))
+            if reports:
+                self.input_matches[name] = {"reports": reports}
             if not direct:
                 warn_identifier_spelling(self.warnings, name, {item["key"] for item in items})
                 for table, _ in sources:
@@ -539,18 +555,36 @@ class Catalog(WorkspaceCatalog):
                 self.warnings.append(f"{task['name']}: {skipped} rows without one exact case")
         self.namespace = digest(str(self.root))
 
+    def _exact_timeline_spelling(self, path):
+        # A successful stat can match another ID on case-insensitive or
+        # Unicode-normalizing volumes. Check the stored names, including folders.
+        parent = self.root
+        for part in path.relative_to(self.root).parts:
+            if part not in self._timeline_names(version(parent)):
+                return False
+            parent = parent / part
+        return True
+
     def timeline_source(self, task, item, role):
         if role in self.ambiguous_timelines[task["name"]]:
             raise ValueError(f"[{task['name']}] ambiguous {role} timeline identifiers. Check the configured paths and restart VoxelQC.")
         if self.inventory is not None:
-            return self.assets.get(item.get("timelines", {}).get(role))
+            source = self.assets.get(item.get("timelines", {}).get(role))
+            if source is not None and any(item["key"]) and not self._exact_timeline_spelling(source):
+                return None
+            return source
         identity = {field: value for field, value in zip(IDS, item["key"]) if value}
         matches = set()
         for pattern in task["timeline_paths"][role]:
             if set(TOKEN.findall(pattern)) != identity.keys():
                 continue
-            exact = self.root / TOKEN.sub(lambda token: identity[token[1]], pattern)
-            if exact.is_file() and os.access(exact, os.R_OK):
+            # Normalize literal ./ in the configured pattern first. A substituted
+            # ID must never turn into the current or parent directory.
+            candidate = TOKEN.sub(lambda token: identity[token[1]], Path(pattern).as_posix())
+            if any(part in {".", ".."} for part in candidate.split("/")):
+                continue
+            exact = self.root / candidate
+            if exact.is_file() and os.access(exact, os.R_OK) and (not identity or self._exact_timeline_spelling(exact)):
                 matches.add(exact)
         if len(matches) > 1:
             raise ValueError(f"[{task['name']}] multiple {role} timeline files for this exact case")

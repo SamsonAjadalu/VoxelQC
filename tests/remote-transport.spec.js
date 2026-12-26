@@ -174,3 +174,39 @@ transport("offline and lost-response saves retain their decision and notes until
   await expect(fresh.getByLabel("Flag reason")).toHaveValue("Other");
   await expect(notes).toHaveValue("Unsaved note after shutdown");
 });
+
+transport("a fresh TLS relay resumes the last started subset after a worker restart", async ({page, viewer}) => {
+  const first = await viewer.launch();
+  await page.goto(first + "/group?task=Participants");
+  await page.getByRole("checkbox", {name:"Select row 1 for review"}).check();
+  await page.locator("#queue-selection").click();
+  await expect(page.locator("#queue-unreviewed")).toHaveText("Start unreviewed (2)");
+  await page.locator("#queue-unreviewed").click();
+  await expect(page.locator("#position")).toHaveText("1 of 2 in review queue");
+  await expect(page.locator("#identity")).toHaveText("001 / visit-A");
+  await page.getByRole("button", {name:"Pass", exact:true}).click();
+  await page.locator("#group-link").click();
+  await expect(page.locator("#queue-preview")).toContainText("1 passed");
+  await page.evaluate(() => sessionStorage.clear());
+
+  const second = await viewer.launch();
+  await page.goto(second + "/group?task=Participants");
+  await expect(page.locator("#saved-progress")).toContainText("2 scans · 1 reviewed · 1 remaining");
+  await page.locator("#saved-continue").click();
+  await expect(page.locator("#position")).toHaveText("2 of 2 in review queue");
+  await expect(page.locator("#identity")).toHaveText("001 / visit-B");
+  await page.getByRole("button", {name:"Flag", exact:true}).click();
+  await page.locator("#group-link").click();
+  // The expanded queue offers this tab's resume action. Collapse it to
+  // reach the saved workspace queue without two competing resume buttons.
+  await expect(page.locator("#queue-resume")).toBeVisible();
+  await expect(page.locator("#saved-queue")).toBeHidden();
+  await page.locator("#review-queue > summary").click();
+  await expect(page.locator("#saved-queue")).toBeVisible();
+  await expect(page.locator("#saved-progress")).toContainText("2 reviewed · 0 remaining");
+  await expect(page.locator("#saved-continue")).toHaveText("Review again");
+  await page.locator("#saved-dismiss").click();
+  await expect(page.locator("#saved-queue")).toBeHidden();
+  const {reviews} = await (await page.request.get(second + "/api/workspace")).json();
+  expect(Object.values(reviews).map(r => r.status).sort()).toEqual(["Flagged", "Passed"]);
+});

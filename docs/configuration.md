@@ -283,7 +283,7 @@ The identifiers in the paths and tables determine which measurements belong toge
 **Functional QC** combines the CSV and measurements because exactly one table for this task uses the same identifiers as its cases. A run found only in the CSV has blank calculations and **Scan missing**. A run found only on disk has blank imported values and **No CSV match**. Duplicate or incomplete keys block links from the affected rows. Disputed values stay blank. Check the match counts and examples under **Data source** or in the builder preview. The original files stay unchanged.
 
 1. Select participant `001` in **Participants**. In **Row details**, choose Functional, visit 02, run 01 to open that specific scan.
-2. To review all six, filter **Build a review queue** by `participant_id` equal to `001`. Click **Apply filter**. Choose **Functional** for four runs or **Select all** for all six scans. Check the preview and choose **Start review queue**.
+2. To review all six, filter **Build a review queue** by `participant_id` equal to `001`. Click **Apply filter**. Choose **Functional** for four runs or **Select all** for all six scans. Check the preview and choose **Start all** or **Start unreviewed**.
 3. To review the two higher-motion runs, open **Functional QC**, select `mean_fd` and **Numeric range**, set **Minimum** to `0.5` and apply the filter. Only run 02 of each visit matches. This example threshold is your filter. **Group by** changes how the chart is drawn, while a queue chooses which scans to visit.
 
 ### Measurements generated from MRI images
@@ -368,6 +368,10 @@ subject,session,run,reason,note
 001,visit-A,02,Head motion,Inspect the middle of this run
 002,,,Coverage,Check available runs
 ```
+
+Check **Config** for **Input matches at startup**. One flag row can cover several scans, and several rows can refer to the same scan. The summary counts source rows and distinct cases separately. For example, run `1` does not match `01`. **Show examples** lists up to three examples per issue, counting data rows from 1 after the header. Matching never changes an identifier or a review decision.
+
+For supporting figures and timelines, compare missing links with unlinked files. A missing link means a discovered case has no matching report for that role. An unlinked file matched the path pattern but was never assigned to a case. A shared report can serve several cases. These checks cannot detect a person missing from every source.
 
 **Ratings** appears beside **Pass** and **Flag** only on tasks that define criteria. Use one scale format for each criterion. Choices can be text such as `[Complete, Partial]`, numbers such as `[5, 10]`, or score and label pairs. **Unscored** clears that criterion. Zero is a valid score. Ratings save to the current case independently of review status. Exports include `rating.<criterion>.score` and/or `rating.<criterion>.label`.
 

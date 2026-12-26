@@ -21,7 +21,8 @@ test("exact identifier filters distinguish whitespace and inspection-only rows c
   await page.locator("#queue-value").fill("Study X ");
   await button(page, "Apply filter").click();
   await expect(page.locator("#queue-summary")).toContainText("1 matching rows · 0 reviewable cases");
-  await expect(button(page, "Start review queue")).toBeDisabled();
+  await expect(button(page, "Start all (0)")).toBeDisabled();
+  await expect(button(page, "Start unreviewed (0)")).toBeDisabled();
   const download = page.waitForEvent("download");
   await button(page, "Export queue CSV").click();
   const csv = await readFile(await (await download).path(), "utf8");
@@ -30,7 +31,7 @@ test("exact identifier filters distinguish whitespace and inspection-only rows c
   await page.locator("#queue-value").fill("Study X");
   await button(page, "Apply filter").click();
   await expect(page.locator("#queue-summary")).toContainText("1 matching rows · 1 reviewable cases");
-  await expect(button(page, "Start review queue")).toBeEnabled();
+  await expect(button(page, "Start all (1)")).toBeEnabled();
 });
 
 test("queue CSV escapes unpaired surrogates in old reviews without changing valid Unicode", async ({page, request}) => {
@@ -73,7 +74,7 @@ test("a numeric queue limits navigation and exports the selected reviews", async
     const fits = await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth);
     expect(fits).toBeTruthy();
 
-    await button(page, "Start review queue").click();
+    await button(page, "Start all (2)").click();
     await expect(page.locator("#position")).toHaveText("1 of 2 in review queue");
     expect(new URL(page.url()).searchParams.get("case")).toBe(rows[1].case_id);
     await expect(button(page, "Previous case")).toBeDisabled();
@@ -121,13 +122,13 @@ test("a categorical queue preserves case identity and reports a stale tab queue"
   await page.getByLabel("Maximum", {exact: true}).fill("-1");
   await button(page, "Apply filter").click();
   await expect(page.locator("#queue-message")).toContainText("Enter a valid minimum");
-  await expect(button(page, "Start review queue")).toBeDisabled();
+  await expect(button(page, "Start all (0)")).toBeDisabled();
 
   await column.selectOption("subject");
   await page.getByLabel("Value", {exact: true}).fill("001");
   await button(page, "Apply filter").click();
   await expect(page.locator("#queue-summary")).toContainText("3 matching rows · 2 linked cases");
-  await button(page, "Start review queue").click();
+  await button(page, "Start all (2)").click();
   await expect(page.getByLabel("QC task", {exact: true})).toHaveValue("Motion QC");
   await button(page, "Next case").click();
   await expect(page.getByLabel("QC task", {exact: true})).toHaveValue("Motion QC");
@@ -172,7 +173,7 @@ test("a multiline exact-value choice opens its own case and exports the original
   const csv = await readFile(await file.path(), "utf8");
   expect(csv).toContain('"Motion\nReview"');
   expect(csv).not.toContain('"Motion Review"');
-  await button(page, "Start review queue").click();
+  await button(page, "Start all (1)").click();
   await expect(page.locator("#position")).toHaveText("1 of 1 in review queue");
   expect(new URL(page.url()).searchParams.get("case")).toBe(rows[0].case_id);
 });
@@ -190,7 +191,7 @@ test("returning from a queue reveals its active row within the heatmap", async (
   await page.getByRole("combobox", {name:"Column", exact:true}).selectOption("displacement");
   await page.getByLabel("Minimum", {exact:true}).fill("0.8");
   await button(page, "Apply filter").click();
-  await button(page, "Start review queue").click();
+  await button(page, "Start all (2)").click();
   await expect(page.locator("#position")).toHaveText("1 of 2 in review queue");
 
   const url = new URL(page.url());
@@ -228,7 +229,7 @@ test("returning after a pending write uses the latest case in the queue", async 
     await page.getByLabel("Minimum", {exact:true}).fill("0.55");
     await page.getByLabel("Maximum", {exact:true}).fill("0.95");
     await button(page, "Apply filter").click();
-    await button(page, "Start review queue").click();
+    await button(page, "Start all (2)").click();
     await expect(page.locator("#position")).toHaveText("1 of 2 in review queue");
 
     await button(page, "Flag").click();

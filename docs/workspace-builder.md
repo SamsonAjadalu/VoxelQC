@@ -4,6 +4,8 @@ Start with **Use this folder and find files**. Add a review task and check the p
 
 If a fixed reference also matches a subject pattern in the same task, preview identifies the file and uses it only as a reference. Remove the fixed path to include that file as a case. A participant-level reference shared by several visits still counts as one shared image when you add an alternative filename.
 
+When editing a workspace with pipeline flags, figures or timelines, check **Input matches in preview** for each task. **Show examples** helps find mismatched identifiers and files with no linked case. The counts describe the files found during discovery. They do not check image quality or whether a report opens successfully.
+
 ## Metadata
 
 Choose a discovered CSV or TSV or enter its path relative to the dataset folder. Select **Add table**. Give the table a recognizable name and check the suggested subject, session and run columns. If you change the file path later, select **Read headers** to see the new columns. The original table stays on disk.

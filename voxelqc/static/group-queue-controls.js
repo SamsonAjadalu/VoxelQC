@@ -11,13 +11,14 @@ const unescaped = {"\\":"\\", r:"\r", n:"\n"};
 const displayValue = value => value.replace(/[\\\r\n]/g, char => escaped[char]);
 const exactValue = value => value.replace(/\\([\\rn])/g, (_, char) => unescaped[char]);
 
-export function createGroupQueue(data, query, label, {exactFields, categoryCell, onLaunch, onChange}) {
+export function createGroupQueue(data, query, label, {exactFields, categoryCell, onLaunch, onChange, persistQueue}) {
   const details = byId("review-queue");
   const form = byId("queue-filter");
   const controls = Object.fromEntries(fields.map(field => [field, byId("queue-" + field)]));
   const suggestions = byId("queue-values");
   const whitespaceHint = byId("queue-whitespace");
   const open = byId("queue-open"), download = byId("queue-export"), clear = byId("queue-clear");
+  const remaining = byId("queue-unreviewed");
   const resume = byId("queue-resume"), choices = byId("queue-choices");
   const pick = byId("queue-pick"), selection = byId("queue-selection");
   const selectionKey = "voxelqc.group.selection." + data.table_key;
@@ -33,6 +34,9 @@ export function createGroupQueue(data, query, label, {exactFields, categoryCell,
   let tasks = new Set();
   const needsChoice = () => candidates?.tasks.size > 0 && !tasks.size;
   const isManual = () => Boolean(!filter && matches?.size);
+  const selectionIdentity = () => JSON.stringify([data.table_key, filter || manualToken, ...tasks]);
+  const unreviewed = ({id}) => (reviews[id]?.status || "Unreviewed") === "Unreviewed";
+  const noneLeft = "No unreviewed scans remain in this selection.";
   const setMessage = text => { message.textContent = stale || text; };
 
   controls.column.add(new Option("Choose a column", ""));
@@ -68,11 +72,16 @@ export function createGroupQueue(data, query, label, {exactFields, categoryCell,
     }
   }
   function updateActions() {
+    const count = reviews ? entries.reduce((n, entry) => n + Number(unreviewed(entry)), 0) : 0;
+    open.textContent = `Start all (${entries.length.toLocaleString()})`;
+    remaining.textContent = `Start unreviewed (${!reviews && entries.length ? "…" : count.toLocaleString()})`;
     open.disabled = dirty || checking || stale || !entries.length || !reviews;
-    resume.disabled = open.disabled;
+    remaining.disabled = open.disabled || !count;
+    if (count && message.textContent === noneLeft) setMessage("");
+    resume.disabled = matches ? open.disabled : dirty || checking || stale || !resumeCase;
     resume.hidden = !resumeCase;
     download.disabled = dirty || checking || Boolean(pending) || stale || !matches?.size || needsChoice();
-    clear.disabled = !matches && !dirty;
+    clear.disabled = !matches && !dirty && !resumeCase;
     selection.hidden = !isManual();
     if (isManual()) selection.textContent = `Preview queue (${matches.size.toLocaleString()})`;
   }
@@ -131,10 +140,8 @@ export function createGroupQueue(data, query, label, {exactFields, categoryCell,
     if (restore && query.has("queue_resume")) {
       const id = query.get("queue_case"), token = query.get("queue_resume");
       const saved = loadReviewQueue(new URLSearchParams({case:id, review_queue:token,
-        workspace_key:data.workspace_key, queue_revision:data.table_revision}));
-      // Reject a stale order, even if a changed filter still has the same size.
-      const order = saved && [...saved.values()];
-      if (order?.length === entries.length && order.every(({id, key}, i) => entries[i].id === id && entries[i].key === key)) {
+        workspace_key:data.workspace_key, queue_revision:data.table_revision}), {candidates:entries, selection:selectionIdentity()});
+      if (saved) {
         resumeCase = entries.find(entry => entry.id === id);
         resumeToken = token;
         updateActions();
@@ -216,6 +223,20 @@ export function createGroupQueue(data, query, label, {exactFields, categoryCell,
       setMessage(error.message);
     }
   }
+  // Continue review restores an exact list, without inventing a filter or
+  // selecting extra scans linked to those rows. Back can still resume this tab.
+  if (!matches && query.has("queue_saved") && query.get("table_key") === data.table_key) {
+    const id = query.get("queue_case"), token = query.get("queue_saved");
+    const saved = loadReviewQueue(new URLSearchParams({case:id, review_queue:token,
+      workspace_key:data.workspace_key, queue_revision:data.table_revision}));
+    if (saved && [...saved.values()].every(entry => data.rows[entry.row]?.row_key === entry.key)) {
+      resumeCase = saved.get(id);
+      resumeToken = token;
+      details.open = true;
+      summary.textContent = `This tab · Case ${[...saved.keys()].indexOf(id) + 1} of ${saved.size.toLocaleString()} in review queue.`;
+      updateActions();
+    }
+  }
   updateControls();
   if (query.get("focus") === "queue") requestAnimationFrame(() => controls.column.focus({preventScroll: true}));
 
@@ -284,31 +305,53 @@ export function createGroupQueue(data, query, label, {exactFields, categoryCell,
     const task = query.get("task");
     if (task !== null) params.set("task", task);
     if (includeReviews) params.set("reviews", "1");
-    return (await fetchOk("/api/group/queue?" + params, workspaceOptions(data.workspace_key,
+    const result = await (await fetchOk("/api/group/queue?" + params, workspaceOptions(data.workspace_key,
       {signal:AbortSignal.timeout(30_000)}, data.workspace_instance))).json();
+    if (includeReviews && (!result?.reviews || typeof result.reviews !== "object" || Array.isArray(result.reviews))) {
+      throw new Error("Saved decisions are unavailable. Try again.");
+    }
+    return result;
   }
-  async function launch(resuming) {
+  async function launch(mode) {
     const version = filterVersion;
     checking = true;
     updateActions();
     try {
-      await checkQueue(false);
+      const unreviewedOnly = mode === "unreviewed";
+      const result = await checkQueue(unreviewedOnly);
       if (version !== filterVersion) return;
-      if (!resuming) {
-        resumeToken = saveReviewQueue(data.workspace_key, entries, data.table_revision);
-        resumeCase = entries[0];
+      if (mode !== "resume") {
+        if (unreviewedOnly) {
+          reviews = result.reviews;
+          preview();
+        }
+        const selected = unreviewedOnly ? entries.filter(unreviewed) : entries;
+        if (!selected.length) {
+          setMessage(noneLeft);
+          return;
+        }
+        setMessage("Saving review queue…");
+        const token = await saveReviewQueue(data.workspace_key, selected, data.table_revision,
+          unreviewedOnly ? selectionIdentity() : undefined, () => persistQueue(selected, unreviewedOnly));
+        if (version !== filterVersion) return;
+        setMessage("");
+        resumeToken = token;
+        resumeCase = selected[0];
       }
       onLaunch(resumeCase, resumeToken);
     } catch (error) {
       if (error.status === 409) stale = error.message;
+      if (version !== filterVersion && !stale) return;
       setMessage("Could not start the queue. " + error.message);
+      if (error.status === 422) checkDecisions();
     } finally {
       checking = false;
       updateActions();
     }
   }
-  open.addEventListener("click", () => launch(false));
-  resume.addEventListener("click", () => launch(true));
+  remaining.addEventListener("click", () => launch("unreviewed"));
+  open.addEventListener("click", () => launch("all"));
+  resume.addEventListener("click", () => launch("resume"));
   download.addEventListener("click", async () => {
     const version = filterVersion;
     checking = true;
@@ -341,7 +384,14 @@ export function createGroupQueue(data, query, label, {exactFields, categoryCell,
       return matches?.has(index);
     },
     writeURL(params) {
-      if (!matches) return;
+      if (!matches) {
+        if (resumeCase) {
+          params.set("queue_saved", resumeToken);
+          params.set("queue_case", resumeCase.id);
+          params.set("table_key", data.table_key);
+        }
+        return;
+      }
       params.set("queue_table", data.table_key);
       if (filter) {
         for (const field of fields) if (filter[field]) params.set("queue_" + field, filter[field]);

@@ -11,6 +11,7 @@ import { columnLabels } from "./column-labels.js";
 import { ratingLabel, showRatings } from "./ratings.js";
 import {chooseBase, initialLayerChoices, namedPaneLayers, resolveNamedLayers} from "./named-layers.js";
 import {supportingFigureViewer} from "./supporting-figures.js";
+import {showInputMatches} from "./input-matches.js";
 
 migrateBrowserStorage();
 
@@ -1793,6 +1794,11 @@ function togglePipelineQueue() {
   applyFilter();
 }
 function showTaskSource() {
+  const matches = $("input-matches");
+  if (matches.dataset.task !== task.name) {
+    matches.dataset.task = task.name;
+    showInputMatches(matches, model.input_matches, task);
+  }
   const coverage = own(model.review_coverage, task.name);
   const type = task.kind === "mri" ? "MRI" : "Figure";
   const purpose = task.scope === "case" ? type + " case review" : type + " inspection";

@@ -773,3 +773,53 @@ test("a review queue keeps the original whitespace in a table column name", asyn
   await expect(column).toHaveValue(name);
   await expect(page.locator("#queue-summary")).toContainText("2 matching rows");
 });
+
+test("a saved manual queue survives a new CLI process, port and browser context", async ({page, browser}, testInfo) => {
+  const csv = testInfo.outputPath("scans.csv");
+  const rows = "participant_id,score,plot\n001,2,a.png\n002,3,b.png\n003,4,c.png\n";
+  await writeFile(csv, rows);
+  for (const file of ["a.png", "b.png", "c.png"]) await writeFile(testInfo.outputPath(file), png);
+  await serve(csv, async origin => {
+    await page.goto(origin);
+    await page.locator("#table-panel > summary").click();
+    for (const i of [3, 1]) await page.getByRole("checkbox", {name:"Select row " + i + " for review"}).check();
+    await page.locator("#queue-selection").click();
+    await page.locator("#queue-open").click();
+    await expect(page.locator("#position")).toHaveText("1 of 2 in review queue");
+    await expect(page.locator("#identity")).toHaveText("003");
+    await page.getByRole("button", {name:"Pass", exact:true}).click();
+    await page.locator("#group-link").click();
+    await expect(page.locator("#queue-preview")).toContainText("1 passed");
+  });
+  const fresh = await browser.newPage({viewport:{width:375,height:740}});
+  try {
+    await serve(csv, async origin => {
+      await fresh.goto(origin);
+      const saved = fresh.locator("#saved-queue");
+      await expect(saved).toContainText("2 scans · 1 reviewed · 1 remaining");
+      await fitsViewport(fresh);
+      await fresh.getByRole("button", {name:"Continue review", exact:true}).click();
+      await expect(fresh.locator("#position")).toHaveText("2 of 2 in review queue");
+      await expect(fresh.locator("#identity")).toHaveText("001");
+      await fresh.getByRole("button", {name:"Previous case"}).click();
+      await expect(fresh.locator("#identity")).toHaveText("003");
+      await fresh.locator("#group-link").click();
+      await expect(fresh.locator("#row-select")).toHaveValue("2");
+    });
+    await writeFile(csv, rows.replace("002,3", "002,9"));
+    await serve(csv, async origin => {
+      await fresh.goto(origin);
+      await expect(fresh.locator("#saved-queue")).toContainText("changed");
+      await expect(fresh.locator("#saved-continue")).toBeHidden();
+      await fresh.locator("#saved-dismiss").click();
+      await expect(fresh.locator("#saved-queue")).toBeHidden();
+      const {reviews} = await (await fresh.request.get(origin + "/api/workspace")).json();
+      expect(Object.values(reviews).map(r => r.status)).toEqual(["Passed"]);
+      await fresh.reload();
+      await expect(fresh.locator("#table-name")).not.toHaveText("Group QC");
+      await expect(fresh.locator("#saved-queue")).toBeHidden();
+    });
+  } finally {
+    await fresh.close();
+  }
+});

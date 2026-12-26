@@ -4,6 +4,7 @@ import {chartChoices, groupPreferences} from "./group-preferences.js";
 import {createDataTable} from "./group-table.js";
 import {directCase, linkMessage, showCaseLinks} from "./group-cases.js";
 import {createRowPicker} from "./group-row-picker.js";
+import {bindSavedQueue} from "./group-saved-queue.js";
 import {createGroupQueue} from "./group-queue-controls.js";
 import {columnLabels} from "./column-labels.js";
 import {axisTicks, categoryValue, formatNumber as fmt, fraction, identifierText, interpolateValue, mix, parseNumber as number} from "./chart-values.js";
@@ -161,14 +162,14 @@ function saveState(focus, scan) {
   groupHistory.replace(url, Boolean(focus));
   return url;
 }
-function caseURL(caseId, returnURL = urlForGroup(), queueToken) {
+function caseURL(caseId, returnURL = urlForGroup(), queueToken, revision = data.table_revision, queueTask = task) {
   const params = new URLSearchParams({case:caseId, from_group:returnURL});
   if (data.workspace_key) params.set("workspace_key", data.workspace_key);
   if (data.workspace_instance) params.set("workspace_instance", data.workspace_instance);
   if (queueToken) {
     params.set("review_queue", queueToken);
-    if (data.table_revision) params.set("queue_revision", data.table_revision);
-    if (task !== null) params.set("queue_task", task);
+    if (revision) params.set("queue_revision", revision);
+    if (queueTask) params.set("queue_task", queueTask);
   } else if (data.generated?.state === "ready") {
     params.set("metric_task", data.name);
     params.set("metric_revision", data.generated.revision);
@@ -1008,7 +1009,7 @@ async function changeMetricJob(action) {
 byId("generate-metrics").onclick = () => changeMetricJob("start");
 byId("cancel-metrics").onclick = () => changeMetricJob("cancel");
 
-async function setup() {
+async function setup(persistQueue) {
   const fields = data.fields.map(f=>f.name);
   numeric = data.numeric_fields || data.fields.filter(f=>f.kind==="metric").map(f=>f.name);
   buildRowNames();
@@ -1087,7 +1088,7 @@ async function setup() {
   x.value = state.x; y.value = state.y; g.value = state.group;
   rowPicker = createRowPicker(data, rowLabel, () => groupHistory.pending ?? currentPath(), state.row);
   reviewQueue = createGroupQueue(data, query, metricLabel, {
-    exactFields, categoryCell,
+    exactFields, categoryCell, persistQueue,
     onLaunch(entry, token) {
       selectChartRow(entry.row);
       location.assign(caseURL(entry.id, saveState("queue"), token));
@@ -1344,12 +1345,13 @@ try {
   const response = await fetchOk("/api/group/table?"+taskQuery(),
     workspaceOptions(workspaceKey, {headers:{"X-VoxelQC-Bootstrap":"1"}}));
   data = await response.json();
+  const persistQueue = bindSavedQueue(data, task, caseURL);
   if (data.generated && metricJobStatus(data.generated)) pollMetricJob();
   if (!data.rows && data.generated) {
     setupTableHeader();
     show("load-status", false);
   } else {
-    await setup();
+    await setup(persistQueue);
     if (data.generated) window.addEventListener("focus", () => void checkGeneratedTable());
   }
 } catch (error) {

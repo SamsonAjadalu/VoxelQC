@@ -601,10 +601,13 @@ def case_files(catalog, case):
 
 
 def preview_signature(catalog):
-    cases = [(name, [(case["key"], case_files(catalog, case)) for case in task["cases"]])
+    cases = [(name, [(case["key"], case_files(catalog, case), case.get("timelines")) for case in task["cases"]])
              for name, task in catalog.tasks.items()]
+    # Unlinked reports are absent from assets. Flag files are already covered by
+    # source stamps and their rows are only loaded after open_saved checks this signature.
+    reports = {name: summary["reports"] for name, summary in catalog.input_matches.items() if "reports" in summary}
     sources = {str(path):stamp for path, stamp in catalog.source_stamps.items() if path != catalog.config}
-    return digest((cases, {asset:source_stamp(path) for asset, path in catalog.assets.items()}, sources))
+    return digest((cases, {asset:source_stamp(path) for asset, path in catalog.assets.items()}, reports, sources))
 
 
 def preview_scope_warnings(catalog):
@@ -989,6 +992,7 @@ class WorkspaceBuilder:
                 self.preview = (token, document, catalog, preview_signature(catalog), names, data)
                 blocked = self.blocked_tasks(document, catalog)
             return jsonify(token=token, tasks=summaries, metadata=catalog.metadata_matches,
+                           input_matches=catalog.input_matches,
                            warnings=[*catalog.warnings, *preview_scope_warnings(catalog)], yaml=yaml_text(document),
                            can_save=not blocked, save_path=str(edit.catalog.config if edit else root / "workspace.yaml"))
 

@@ -14,6 +14,12 @@ def create_review_versions(con):
     con.execute("""CREATE TABLE IF NOT EXISTS review_versions
                 (dataset TEXT NOT NULL, id TEXT NOT NULL, revision TEXT NOT NULL, record TEXT NOT NULL,
                  PRIMARY KEY(dataset,id,revision))""")
+    # Unlike decisions shared across a dataset, an ordered selection belongs
+    # only to the exact workspace, dataset root and review state directory.
+    con.execute("""CREATE TABLE IF NOT EXISTS saved_review_queues
+                (workspace TEXT PRIMARY KEY, token TEXT NOT NULL, task TEXT NOT NULL,
+                 table_key TEXT NOT NULL, table_revision TEXT NOT NULL, entries TEXT NOT NULL,
+                 fingerprint TEXT NOT NULL) WITHOUT ROWID""")
     con.execute("""CREATE TABLE IF NOT EXISTS review_case_identities
                 (dataset TEXT NOT NULL, id TEXT NOT NULL, task TEXT NOT NULL, subject TEXT NOT NULL,
                  session TEXT NOT NULL, run TEXT NOT NULL, PRIMARY KEY(dataset,id))""")

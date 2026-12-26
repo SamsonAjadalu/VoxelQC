@@ -25,6 +25,10 @@ h4 { font-size: .94rem; }
 small, .muted, #dataset, #workspace-source, dt, .feedback { color: var(--muted); }
 #workspace-source { margin: .25rem 0 .85rem; padding-bottom: .7rem; border-bottom: 1px solid var(--edge); font-size: .85rem; }
 #workspace-source summary { width: fit-content; max-width: 100%; }
+#input-matches { display: grid; justify-items: start; gap: .2rem; margin-block: .55rem; font-size: .9rem; color: var(--muted); }
+#input-matches strong { color: #eff1f2; }
+#input-matches button { margin-top: .25rem; font-size: .85rem; }
+#input-match-examples { margin: .25rem 0; padding-inline-start: 1.25rem; }
 .header-actions { flex: none; }
 button, select, input, textarea { font: inherit; color: inherit; max-width: 100%; min-width: 0; }
 button, select, input:not([type=range],[type=checkbox]), textarea {

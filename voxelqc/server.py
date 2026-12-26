@@ -1,12 +1,14 @@
 import csv
 import io
 import json
+import re
 import sqlite3
 from collections import defaultdict
 from contextlib import closing
 from functools import lru_cache, wraps
 from pathlib import Path
 from urllib.parse import urlencode
+from uuid import uuid4
 from xml.etree import ElementTree
 
 import nibabel
@@ -18,7 +20,8 @@ from werkzeug.exceptions import HTTPException
 from .catalog import Catalog, digest, resolve_path, source_stamp
 from .config import mosaic
 from .group_table import spreadsheet_row
-from .group_workspace import GroupExplorer, TableCatalog, group_table_choices, workspace_key, workspace_tables
+from .group_workspace import (GroupExplorer, TableCatalog, group_table_choices, required_review_role, workspace_key,
+                              workspace_tables)
 from .imaging import (Cache, geometry, header, image_identity, image_values, named_geometry, series_frame, settings_for,
                       png_ok, validate_layer_settings, validate_payload, version, wide_integer)
 from .metric_jobs import MetricJobs
@@ -35,17 +38,6 @@ REVIEW_SELECT = """SELECT r.id,r.status,r.reason,r.notes,e.evidence,q.ratings FR
                    LEFT JOIN review_ratings q USING(dataset,id) WHERE r.dataset=?"""
 REVIEW_NOTE_LIMIT = 12_000
 SCAN_CHANGED = "The scan inputs changed. Reload this case to review the current images."
-
-
-def required_review_role(task, paths):
-    if task["kind"] == "figure":
-        figures = task.get("paths", paths)
-        return min(figures, key=lambda role: int(role.partition("_")[2]), default=None)
-    if task.get("images"):
-        options = task["options"]
-        return (options.get("default_underlay") or
-                next(iter(options.get("default_overlays", [])), task["images"][0]["id"]))
-    return "output" if "underlay" not in paths and "output" in paths else "underlay"
 
 
 def review_coverage(task):
@@ -70,11 +62,29 @@ def table_figure_revision(identities):
 
 def review_source(task, paths):
     identities = {role: image_identity(source_stamp(path)) for role, path in paths.items()}
+    return review_revision(task, identities)
+
+
+def review_revision(task, identities):
     if task["kind"] == "figure" and "paths" not in task:
         revision = table_figure_revision(identities)
         stable, original = task.get("legacy_figure_revision", (None, None))
         return original if revision == stable else revision
-    return digest((required_review_role(task, paths), sorted(identities.items())))
+    return digest((required_review_role(task, identities), sorted(identities.items())))
+
+
+def valid_queue_entries(entries):
+    if not isinstance(entries, list) or not entries:
+        return False
+    seen = set()
+    for item in entries:
+        if (not isinstance(item, dict) or item.keys() != {"id", "key", "row"}
+                or type(item["row"]) is not int or item["row"] < 0
+                or not all(isinstance(item[k], str) and re.fullmatch("[0-9a-f]{24}", item[k]) for k in ("id", "key"))
+                or item["id"] in seen):
+            return False
+        seen.add(item["id"])
+    return True
 
 
 def preserve_table_figure_revisions(con, catalog, versioned):
@@ -518,7 +528,7 @@ def create_catalog_app(catalog, state, cache_dir, *, task_names=None):
     def headers(resp):
         resp.headers["X-Content-Type-Options"] = "nosniff"
         resp.headers["Cross-Origin-Resource-Policy"] = "same-origin"
-        resp.headers["Cache-Control"] = "private, no-cache"
+        resp.headers["Cache-Control"] = "private, no-store" if request.endpoint == "saved_queue" else "private, no-cache"
         resp.headers["Content-Security-Policy"] = ("sandbox; default-src 'none'" if resp.mimetype == "image/svg+xml"
             else "default-src 'self'; img-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; "
                  "connect-src 'self' blob: data:; worker-src 'self' blob:; object-src 'none'; frame-ancestors 'none'")
@@ -586,21 +596,25 @@ def create_catalog_app(catalog, state, cache_dir, *, task_names=None):
             return redirect(url_for("group") + "?" + urlencode(list(query.items(multi=True))))
         return app.send_static_file("group.html")
 
-    def selected_table():
-        name = request.args.get("task")
+    def table_explorer(name):
         if standalone and not name:
             return explorer(None)
         if name in metrics.plans:
             assert_current_source()
             _, result = metrics.inspect(name)
             if result is None:
-                if name in named_tables:
-                    return explorer(name)
-                abort(409, "Compute the QC metrics and reload the table.")
+                return explorer(name) if name in named_tables else None
             return generated_explorer(name, result)
-        if name not in sources:
-            abort(404, "Choose a task with a metadata table")
-        return explorer(name)
+        return explorer(name) if name in sources else None
+
+    def selected_table():
+        name = request.args.get("task")
+        source = table_explorer(name)
+        if source is not None:
+            return source
+        if name in metrics.plans:
+            abort(409, "Compute the QC metrics and reload the table.")
+        abort(404, "Choose a task with a metadata table")
 
     generated_view = None
 
@@ -720,6 +734,96 @@ def create_catalog_app(catalog, state, cache_dir, *, task_names=None):
         if request.args.get("reviews") == "1":
             return jsonify(reviews=reviews(require_current=True))
         return jsonify({})
+
+    @app.route("/api/group/saved-queue", methods=["GET", "POST", "DELETE"])
+    def saved_queue():
+        # This endpoint never bootstraps a tab. Require its current workspace
+        # even when the browser omits the Referer and Sec-Fetch-Site headers.
+        if (request.headers.get("X-VoxelQC-Workspace") != scope or
+                request.headers.get("X-VoxelQC-Workspace-Instance") != app.config.get("WORKSPACE_INSTANCE")):
+            abort(409, "Reload the workspace before using a saved queue.")
+        starting = request.method == "POST"
+        if starting or request.method == "DELETE":
+            if starting:
+                # Bound the request by the actual workspace, including queues
+                # too large for a single review's request limit.
+                request.max_content_length = max(app.config["MAX_CONTENT_LENGTH"], 1024 + 128 * len(catalog.cases))
+            try:
+                body = request.get_json()
+            except RecursionError:
+                abort(400, "Invalid review queue request.")
+            if not isinstance(body, dict):
+                abort(400, "Invalid review queue request.")
+        with closing(sqlite3.connect(db, timeout=10)) as con, con:
+            if request.method == "DELETE":
+                if not isinstance(body.get("token"), str) or not body["token"].isascii() or not body["token"]:
+                    abort(400, "Specify which saved queue to forget.")
+                con.execute("BEGIN IMMEDIATE")
+                assert_current_table(con)
+                deleted = con.execute("DELETE FROM saved_review_queues WHERE workspace=? AND token=?",
+                                      (scope, body["token"]))
+                if not deleted.rowcount:
+                    abort(409, "The saved queue has changed. Refresh before clearing it.")
+                return jsonify(queue=None)
+
+            if starting:
+                if (not valid_queue_entries(body.get("entries"))
+                        or not isinstance(body.get("unreviewed_only", False), bool)
+                        or not all(isinstance(body.get(k), str) for k in ("table_key", "table_revision"))):
+                    abort(400, "Invalid review queue. Select unique cases from a single table.")
+                token, task = str(uuid4()), request.args.get("task", "")
+                key, revision, entries = body["table_key"], body["table_revision"], body["entries"]
+            else:
+                saved = con.execute("""SELECT token,task,table_key,table_revision,entries,fingerprint
+                                       FROM saved_review_queues WHERE workspace=?""", (scope,)).fetchone()
+                if not saved:
+                    return jsonify(queue=None)
+                token, task, key, revision, raw, fingerprint = saved
+                try:
+                    entries = json.loads(raw)
+                except (ValueError, RecursionError):
+                    entries = None
+
+            # Build the initial snapshot outside the database lock.
+            source = table_explorer(task)
+            images = None
+            if source is not None and (starting or valid_queue_entries(entries)):
+                images = source.queued_images(key, revision, entries)
+            versions = {cid: review_revision(catalog.cases[cid][0], roles) for cid, roles in (images or {}).items()}
+            current = digest((task, key, revision, entries, versions)) if versions else None
+            con.execute("BEGIN IMMEDIATE" if starting else "BEGIN")
+            assert_current_table(con)
+            if not starting and con.execute("SELECT token FROM saved_review_queues WHERE workspace=?",
+                                            (scope,)).fetchone() != (token,):
+                abort(409, "The saved queue changed. Refresh to see the latest queue.")
+            name = task or catalog.config.name
+            statuses = {}
+            if current and (starting or current == fingerprint):
+                for cid, version_id in versions.items():
+                    record = versioned_review(con, cid, version_id)
+                    if record:
+                        statuses[cid] = {"status": record["status"]}
+                # A scan can be replaced, or a measurement job can finish,
+                # while we wait for another reviewer and read their decisions.
+                latest = table_explorer(task)
+                if latest is None or latest.table_revision != revision:
+                    current = None
+            else:
+                current = None
+            assert_current_source()
+            assert_current_bindings()
+            if current is None:
+                if starting:
+                    abort(409, "The data table or linked scans changed. Reload Group QC before starting a queue.")
+                return jsonify(queue={"token": token, "name": name, "stale": True})
+
+            if starting:
+                if body.get("unreviewed_only") and any(r["status"] != "Unreviewed" for r in statuses.values()):
+                    abort(422, "Some selected scans were just reviewed. Refresh the decisions and try again.")
+                con.execute("""INSERT OR REPLACE INTO saved_review_queues VALUES(?,?,?,?,?,?,?)""",
+                            (scope, token, task, key, revision, json.dumps(entries), current))
+            return jsonify(queue={"token": token, "name": name, "task": task, "table_key": key,
+                                  "table_revision": revision, "entries": entries, "reviews": statuses})
 
     @app.get("/api/workspace")
     def workspace():

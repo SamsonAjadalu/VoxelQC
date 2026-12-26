@@ -1,5 +1,6 @@
 import {fetchOk} from "./http.js";
 import {identifierText} from "./chart-values.js";
+import {showInputMatches} from "./input-matches.js";
 
 const $ = id => document.getElementById(id);
 const token = document.querySelector('meta[name="voxelqc-builder"]').content;
@@ -584,6 +585,7 @@ async function previewPage() {
   if (!preview) return;
   const request = ++pageRequest, currentPreview = preview;
   const task = preview.tasks.find(row => row.name === $("preview-task").value);
+  showInputMatches($("input-matches"), preview.input_matches, task, true);
   status("preview-counts", `${task.cases.toLocaleString()} ${task.scope === "case" ? "cases" : "fixed sets"} · ` +
     task.roles.map(role => `${role.name} ${role.matched}/${task.cases} found${role.shared ? " (shared across cases)" : ""}`).join(" · "));
   $("preview-prev").disabled = true;

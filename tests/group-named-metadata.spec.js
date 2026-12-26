@@ -436,3 +436,54 @@ test("missing and duplicate IDs cannot launch a case, repeated links are queued 
   await expect(page.locator("#queue-open")).toBeDisabled();
   await expect(page.locator("#queue-resume")).toBeHidden();
 });
+
+test("a saved participant queue restores its tasks and returns to its own table", async ({page, workspace}) => {
+  await page.goto(workspace.table("Participants"));
+  await page.getByRole("checkbox", {name:"Select row 1 for review"}).check();
+  await page.locator("#queue-selection").click();
+  await button(page, "Select all").click();
+  await page.locator("#queue-open").click();
+  await expect(page.locator("#position")).toHaveText("1 of 6 in review queue");
+  await button(page, "Flag").click();
+  await button(page, "Next case").click();
+  await button(page, "Pass").click();
+  await back(page).click();
+  await expect(page.locator("#queue-preview")).toContainText("1 passed");
+  await page.evaluate(() => sessionStorage.clear());
+  // The starting table here has no metrics yet. The saved queue came from Participants.
+  await page.goto(workspace.table("Anatomy"));
+  await expect(page.locator("#saved-progress")).toContainText("Participants · 6 scans · 2 reviewed · 4 remaining");
+  await page.locator("#saved-continue").click();
+  await expect(page.locator("#task")).toHaveValue("Functional");
+  await expect(page.locator("#position")).toHaveText("3 of 6 in review queue");
+  await expect(page.locator("#identity")).toHaveText("001 / 01 / 01");
+  await button(page, "Previous case").click();
+  await expect(page.locator("#task")).toHaveValue("Anatomy");
+  await expect(page.locator("#identity")).toHaveText("001 / 02 / 01");
+  await back(page).click();
+  await expect(page.locator("#table-select")).toHaveValue("Participants");
+  await expect(page.locator("#row-select")).toHaveValue("0");
+  // Same-tab return must keep the current position even if it was already reviewed.
+  await expect(page.locator("#queue-resume")).toBeVisible({timeout:3000});
+  await page.locator("#queue-resume").click();
+  await expect(page.locator("#position")).toHaveText("2 of 6 in review queue");
+  await expect(page.locator("#identity")).toHaveText("001 / 02 / 01");
+});
+
+test("a dropped save response is recoverable without starting a different queue", async ({page, workspace}) => {
+  await page.goto(workspace.table("Anatomical QC"));
+  await page.getByRole("checkbox", {name:"Select row 3 for review"}).check();
+  await page.locator("#queue-selection").click();
+  await expect(page.locator("#queue-open")).toBeEnabled();
+  await page.route("**/api/group/saved-queue?*", async route => {
+    await route.fetch();
+    await route.abort();
+  }, {times:1});
+  await page.locator("#queue-open").click();
+  await expect(page.locator("#queue-message")).toContainText("Could not start the queue");
+  await page.locator("#saved-retry").click();
+  await expect(page.locator("#saved-progress")).toContainText("Anatomical QC · 2 scans");
+  await page.locator("#saved-continue").click();
+  await expect(page.locator("#position")).toHaveText("1 of 2 in review queue");
+  await expect(page.locator("#identity")).toHaveText("010 / 01 / 01");
+});
