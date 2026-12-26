@@ -18,19 +18,40 @@ class WorkspaceLoader(yaml.SafeLoader):
                 raise
             raise yaml.constructor.ConstructorError(None, None, f"Invalid YAML {tag}", node.start_mark) from exc
 
-    def construct_mapping(self, node, deep=False):
-        if not isinstance(node, yaml.MappingNode):
-            return super().construct_mapping(node, deep)
-        seen = set()
-        for key_node, _ in node.value:
-            # PyYAML resolves merge keys before constructing the mapping.
-            key = "<<" if key_node.tag == "tag:yaml.org,2002:merge" else self.construct_object(key_node)
-            if not isinstance(key, str) or not key.strip():
-                raise ValueError(f"Line {key_node.start_mark.line + 1}: expected a text key")
-            if key in seen:
-                raise ValueError(f"Line {key_node.start_mark.line + 1}: duplicate key {key!r}")
-            seen.add(key)
-        return super().construct_mapping(node, deep)
+    def compose_mapping_node(self, anchor):
+        node = super().compose_mapping_node(anchor)
+        local = {}
+        sources = None
+        for key_node, value in node.value:
+            merge = key_node.tag == "tag:yaml.org,2002:merge"
+            if (not isinstance(key_node, yaml.ScalarNode) or
+                    (not merge and key_node.tag != "tag:yaml.org,2002:str") or
+                    not key_node.value.strip()):
+                raise yaml.constructor.ConstructorError(None, None, "expected a text key", key_node.start_mark)
+            key = "<<" if merge else key_node.value
+            if key in local:
+                raise yaml.constructor.ConstructorError(None, None, f"duplicate key {key!r}", key_node.start_mark)
+            local[key] = (key_node, value)
+            if merge:
+                if value.end_mark is None:
+                    raise yaml.constructor.ConstructorError(None, None, "recursive merge", key_node.start_mark)
+                sources = value.value if isinstance(value, yaml.SequenceNode) else [value]
+
+        # PyYAML releases differ on the precedence of shared ancestor keys.
+        # Children are already composed, so merge once by text, first source
+        # wins, and let explicit fields override every inherited value.
+        if sources is not None:
+            del local["<<"]
+            resolved = {}
+            for source in reversed(sources):
+                if not isinstance(source, yaml.MappingNode):
+                    raise yaml.constructor.ConstructorError(None, None, "expected a mapping for merging", source.start_mark)
+                if source is node or source.end_mark is None:
+                    raise yaml.constructor.ConstructorError(None, None, "recursive merge", source.start_mark)
+                resolved.update((k.value, (k, v)) for k, v in source.value)
+            resolved.update(local)
+            node.value = list(resolved.values())
+        return node
 
 
 def mapping(value, field, allowed=None):

@@ -98,7 +98,12 @@ tasks:
     ("dataset: {rot: .}\ntasks: {}", "unexpected keys"),
     ("dataset: {root: false}\ntasks: {}", "dataset.root"),
     ("tasks:\n  A: {}\n  A: {}", "duplicate key"),
+    ('tasks: {A: {<<: {figures: [{path: old.png}], figures: [{path: new.png}]}}}', "duplicate key"),
+    ('tasks: {A: {<<: [{<<: {flag_list: a.csv, flag_list: b.csv}}]}}', "duplicate key"),
+    ('tasks: {<<: {42: {figures: [{path: "{subject}.png"}]}}}', "expected a text key"),
     ("tasks: {metadata: {}}", "Reserved task name"),
+    ("tasks: {A: &task {<<: *task}}", "recursive merge"),
+    ("tasks: {A: {<<: [42]}}", "expected a mapping"),
     ("tasks: {A: {underlay: [23]}}", "define MRI inputs under images"),
     ("tasks: {A: {overlay: old.nii}}", "define MRI inputs under images"),
     ("tasks: {A: {mask: old.nii}}", "define MRI inputs under images"),
@@ -120,6 +125,42 @@ def test_invalid_yaml(tmp_path, body, error):
     config.write_text(body)
     with pytest.raises(ValueError, match=error):
         load_config(config)
+
+
+def test_merged_task_allows_explicit_override_and_reuse_of_the_same_anchor(tmp_path):
+    config = tmp_path / "workspace.yaml"
+    config.write_text("""tasks:
+  A:
+    <<: &custom
+      <<: {figures: [{path: "{subject}-old.png"}]}
+      figures: [{path: "{subject}-new.png"}]
+  B: *custom
+""")
+    (tmp_path / "001-old.png").touch()
+    (tmp_path / "002-new.png").touch()
+    catalog = Catalog(config)
+    for name in ("A", "B"):
+        assert [item["key"] for item in catalog.tasks[name]["cases"]] == [("002", "", "")]
+
+
+def test_merge_sequence_uses_first_task_even_when_later_task_inherits_it(tmp_path):
+    config = tmp_path / "workspace.yaml"
+    config.write_text("""tasks:
+  Raw: &raw {figures: [{path: "{subject}-raw.png"}]}
+  Processed: &processed {<<: *raw, figures: [{path: "{subject}-processed.png"}]}
+  Shared: &shared {<<: *raw}
+  First: {<<: [*raw, *processed]}
+  Reverse: {<<: [*processed, *raw]}
+  Repeated: {<<: [*raw, *processed, *shared]}
+  Override: {figures: [{path: "{subject}-manual.png"}], <<: [*raw, *processed]}
+""")
+    for name in ("001-raw", "002-processed", "003-manual"):
+        (tmp_path / (name + ".png")).touch()
+    tasks = Catalog(config).tasks
+    assert {name: [case["key"][0] for case in task["cases"]] for name, task in tasks.items()} == {
+        "Raw": ["001"], "Processed": ["002"], "Shared": ["001"], "First": ["001"],
+        "Reverse": ["002"], "Repeated": ["001"], "Override": ["003"],
+    }
 
 
 @pytest.mark.parametrize("scalar", [

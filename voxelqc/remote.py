@@ -622,6 +622,10 @@ async def serve_session(ssh, layout, job, details, listener, tunnel_port, contex
 
 def launch_remote(settings, document, source, *, root=None, port=None, ask=input, command=None):
     backend = remote_document(document, root)
+    # Keep the exact spelling to select legacy histories, but give equivalent
+    # roots the same staged config path (part of the saved queue's identity).
+    dataset = backend["dataset"]["root"]
+    backend["dataset"]["root"] = str(PurePosixPath(dataset))
     contents = yaml.safe_dump(backend, sort_keys=False, allow_unicode=True)
     if not shutil.which("ssh") or not shutil.which("openssl"):
         raise RemoteError("Remote workspaces require the OpenSSH and OpenSSL command-line tools.")
@@ -645,7 +649,6 @@ def launch_remote(settings, document, source, *, root=None, port=None, ask=input
             print(f"Connecting to {settings.host}…", flush=True)
             ssh.start()
             home, user = remote_identity(ssh)
-            dataset = backend["dataset"]["root"]
             layout = workspace_layout(ssh, home, settings, source, dataset, contents)
             print(f"Remote review state: {layout.state}", flush=True)
             if not ensure_environment(ssh, settings, layout, ask):

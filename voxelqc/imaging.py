@@ -212,15 +212,25 @@ def aligned(a, b):
 def stack_incompatibility(a, b):
     if reason := space_incompatibility(a, b):
         return reason
-    # Reject fields of view separated along either image's voxel axes. A
-    # matching coordinate code permits display resampling, not registration.
-    for reference, source in ((a, b), (b, a)):
-        transform = np.linalg.solve(reference["affine"], source["affine"])
-        center = (np.asarray(source["shape"]) - 1) / 2
-        center = nib.affines.apply_affine(transform, center)
-        radius = np.abs(transform[:3, :3]) @ (np.asarray(source["shape"]) / 2)
-        if np.any(center + radius <= -.5) or np.any(center - radius >= np.asarray(reference["shape"]) - .5):
-            return "Fields of view do not overlap"
+
+    def field(info):
+        affine = np.asarray(info["affine"])
+        half_size = np.asarray(info["shape"]) / 2
+        center = nib.affines.apply_affine(affine, half_size - .5)
+        return center, (affine[:3, :3] * half_size).T
+
+    # Separating axis test for two affine voxel boxes. Pairs of half-edges
+    # give the six face normals and nine possible edge-to-edge separators.
+    center_a, edges_a = field(a)
+    center_b, edges_b = field(b)
+    edges = np.vstack((edges_a, edges_b))
+    i, j = np.triu_indices(6, k=1)
+    axes = np.cross(edges[i], edges[j])
+    distance = np.abs(axes @ (center_b - center_a))
+    radius = np.abs(axes @ edges.T).sum(axis=1)
+    # Parallel edges have no separating axis. Mere contact has no volume.
+    if np.any((radius > 0) & (distance >= radius)):
+        return "Fields of view do not overlap"
     return None
 
 

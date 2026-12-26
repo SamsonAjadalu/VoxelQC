@@ -590,6 +590,7 @@ function selectors() {
 }
 function updateSavedReview(c, result) {
   const prior = status(c);
+  delete c.reviewConflictSnapshot;
   model.reviews[c.id] = result;
   if (!task.cases.includes(c) && !reviewQueue?.has(c.id)) return;
   const filter = $("filter").value;
@@ -641,15 +642,17 @@ function mergeSavedFlag(c, saved, submitted) {
   // Refresh untouched inputs, retaining the original baseline for local edits.
   const draft = flagDraft(c);
   if (draft) {
-    const next = {...draft, expected:{...draft.expected}};
+    const next = {...draft, expected:{...draft.expected}, superseded:{...draft.superseded}};
     for (const key of ["reason", "notes"]) {
       // Returning to the original value while our PUT is in flight is an
       // edit too. Advance its baseline without adopting the outgoing value.
       if (Object.hasOwn(submitted, key)) {
-        // A replay can return a different reviewer's later edit. Only
-        // acknowledge our own value so the next save checks for conflicts.
+        // A receipt can confirm our write but return a newer correction.
+        // The displayed draft then matches our baseline, but is still an
+        // explicit edit relative to the server. Keep it through rating saves.
         next.expected[key] = submitted[key];
-      } else if (draft[key] === draft.expected[key]) {
+        next.superseded[key] = submitted[key] !== saved[key];
+      } else if (!next.superseded[key] && draft[key] === draft.expected[key]) {
         next[key] = next.expected[key] = saved[key];
       }
     }
@@ -774,8 +777,12 @@ function beginReviewView(c, signal, geometryLoaded) {
   });
   return view;
 }
+function flagDraftPrefix(c) {
+  // The same dataset and port can be reopened with another reviewer's --state.
+  return `voxelqc.flagDraft:${model.workspace_key}:${c.id}:`;
+}
 function flagDraftKey(c) {
-  return "voxelqc.flagDraft:" + JSON.stringify([model.config_file, model.dataset_root, c.id, c.reviewContext?.revision]);
+  return flagDraftPrefix(c) + c.reviewContext?.revision;
 }
 function flagDraft(c) {
   if (!c.reviewContext) return;
@@ -792,7 +799,7 @@ function storedDraft(key) {
   return flagDrafts.get(key);
 }
 function earlierDrafts(c) {
-  const prefix = "voxelqc.flagDraft:" + JSON.stringify([model.config_file, model.dataset_root, c.id]).slice(0, -1) + ",";
+  const prefix = flagDraftPrefix(c);
   const keys = new Set(flagDrafts.keys());
   try {
     for (const key of Object.keys(sessionStorage)) if (key.startsWith(prefix)) keys.add(key);
@@ -823,6 +830,9 @@ function showPendingReview(c, record, taskName) {
   if (!pending.isConnected) $("review-pending").append(pending);
 }
 function showReviewConflict(c, taskName, record, expected, current) {
+  // Each conflict compares against its own snapshot. A later conflict or
+  // confirmed save can supersede it while the reviewer is deciding.
+  c.reviewConflictSnapshot = current;
   // The conflict comparison below shows the full proposal alongside the saved record.
   const key = intentKey(c, record);
   $("pending-review-" + key)?.remove();
@@ -854,11 +864,12 @@ function showReviewConflict(c, taskName, record, expected, current) {
     el("strong", `Review changed for ${identity(c)} (${taskName}).`),
     comparison,
     button("Use saved review", () => {
+      const latest = c.reviewConflictSnapshot ?? model.reviews[c.id];
       clearReviewIntent(key);
       if (draftWasSubmitted()) setFlagDraft(c, null);
-      mergeSavedFlag(c, current, {});
+      mergeSavedFlag(c, latest, {});
       if (!record.ratings && flagDraft(c)) setFlagDraft(c, {...flagDraft(c), expected:current});
-      updateSavedReview(c, current);
+      updateSavedReview(c, latest);
       removeReviewError(key);
     }),
     button("Save proposed review", () => {
@@ -1488,13 +1499,16 @@ function review() {
   const saveDetails = button("Save details", () => {
     updateNoteLimit();
     if (!notes.reportValidity()) return;
-    const expected = flagDraft(c)?.expected ?? model.reviews[c.id];
+    const draft = flagDraft(c);
+    const expected = draft?.expected ?? model.reviews[c.id];
     // A previous save may have reached the server even if its reply was
     // lost. Send explicit reversions so a conflict cannot look successful.
     const pending = pendingSave(c, c.id, expected)?.record ?? reviewIntents.get(c.id);
     const patch = {status:"Flagged"};
-    if (notes.value !== expected.notes || pending?.notes !== undefined) patch.notes = notes.value;
-    if (reason.value !== expected.reason || pending?.reason !== undefined) patch.reason = reason.value;
+    for (const [key, input] of [["notes", notes], ["reason", reason]]) {
+      if (input.value !== expected[key] || pending?.[key] !== undefined || draft?.superseded?.[key])
+        patch[key] = input.value;
+    }
     save(c, patch, task.name, expected);
   });
   saveDetails.dataset.saveDetails = "";
@@ -1518,8 +1532,10 @@ function review() {
     const saved = model.reviews[c.id];
     const pending = reviewIntents.get(c.id);
     const expected = {...saved, ...pending};
-    const baseline = flagDraft(c)?.expected ?? saved ?? emptyReview();
-    setFlagDraft(c, sameFlagDetails(next, saved) && sameFlagDetails(next, expected) ? null : {...next, expected:baseline});
+    const prior = flagDraft(c);
+    const baseline = prior?.expected ?? saved ?? emptyReview();
+    setFlagDraft(c, sameFlagDetails(next, saved) && sameFlagDetails(next, expected) ? null :
+      {...next, expected:baseline, superseded:prior?.superseded});
   };
   flags.dataset.case = c.id;
   flags.append(details);

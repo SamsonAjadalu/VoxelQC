@@ -8,10 +8,10 @@ const path = require("node:path");
 const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAAAAACMmsGiAAAAEElEQVR4nGMsZWBgYGJAIQAJEwB9CmTLIgAAAABJRU5ErkJggg==", "base64");
 
 // Launch the public CLI, reusing the same state when a table is reopened.
-async function serve(config, use) {
+async function serve(config, use, {port = "0", state = "state"} = {}) {
   const directory = path.dirname(config);
-  const server = spawn(".venv/bin/python", ["-m", "voxelqc", config, "--port", "0",
-    "--state", path.join(directory, "state"), "--cache", path.join(directory, "cache")],
+  const server = spawn(".venv/bin/python", ["-m", "voxelqc", config, "--port", port,
+    "--state", path.join(directory, state), "--cache", path.join(directory, "cache")],
     { cwd: path.resolve(__dirname, ".."), stdio: ["ignore", "ignore", "pipe"] });
   try {
     const url = await new Promise((resolve, reject) => {
@@ -33,6 +33,36 @@ async function serve(config, use) {
     }
   }
 }
+
+base("an unsaved flag draft stays with its reviewer when a port is reused", async ({page}, testInfo) => {
+  const yaml = testInfo.outputPath("workspace.yaml");
+  const image = testInfo.outputPath("001.png");
+  await writeFile(yaml, 'tasks:\n  Scan:\n    figures: [{path: "{subject}.png"}]\n');
+  await writeFile(image, png);
+  const notes = page.getByLabel("Optional notes");
+  let port;
+  async function open(state, expected) {
+    await serve(yaml, async origin => {
+      port = new URL(origin).port;
+      await page.goto(origin);
+      await expect(page.locator("#pass-review")).toBeEnabled();
+      if (await page.locator("#reviewbar strong").innerText() === "Unreviewed") {
+        await page.getByRole("button", {name:"Flag", exact:true}).click();
+        await expect(page.locator("#reviewbar strong")).toHaveText("Flagged");
+      }
+      if (!await notes.isVisible()) await page.locator("#flag-settings summary").click();
+      await expect(notes).toHaveValue(expected);
+      await expect(page.getByText("Unsaved draft from a previous scan")).toHaveCount(0);
+      if (!expected) await notes.fill(state + " draft");
+    }, {port, state});
+  }
+  await open("alice", "");
+  await open("bob", "");
+  await open("alice", "alice draft");
+  // A replacement scan must not reveal the other reviewer's earlier drafts either.
+  await writeFile(image, png);
+  await open("charlie", "");
+});
 
 const test = base.extend({
   csvURL: [async ({}, use) => {

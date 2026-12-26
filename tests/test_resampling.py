@@ -55,6 +55,29 @@ def test_stack_compatibility_distinguishes_space_and_grid(tmp_path):
             cache.named_mosaic(paths, task, "base", [excluded], {}, {})
 
 
+def test_oblique_fields_separated_only_along_an_edge_cross_product(tmp_path):
+    values = np.ones((16, 16, 16), np.float32)
+    rotation = np.array([[-1, -1, -1], [1, -1, 0], [-1, -1, 2]]).T / np.sqrt([3, 2, 6])
+    paths = {}
+    for name, axes, offset in (("base", np.eye(3), 0), ("near", rotation, 14), ("far", rotation, 17)):
+        affine = np.eye(4)
+        affine[:3, :3] = axes
+        affine[:3, 3] = [0, offset, -offset] - axes @ np.full(3, 7.5)
+        paths[name] = save_volume(tmp_path / f"{name}.nii", values, affine)
+
+    # All six face-normal tests pass. Projecting the corners onto y - z
+    # proves that the two edges are separated, even with full voxel extents.
+    corners = np.array(np.meshgrid(*[[-.5, 15.5]] * 3)).reshape(3, -1).T
+    def projection(name):
+        return nib.affines.apply_affine(nib.load(paths[name]).affine, corners) @ [0, 1, -1]
+
+    assert projection("base").max() < projection("far").min()
+    info = named_geometry(paths)
+    assert info["stackable"]["base"] == ["near"]
+    for a, b in (("base", "far"), ("far", "base")):
+        assert info["stack_errors"][a][b] == "Fields of view do not overlap"
+
+
 def test_mosaic_uses_native_window_and_padding_then_caches_selected_frame(tmp_path, monkeypatch):
     target = np.full((7, 7, 7), 50, dtype=np.float32)
     source = np.zeros((7, 7, 7), dtype=np.float32)

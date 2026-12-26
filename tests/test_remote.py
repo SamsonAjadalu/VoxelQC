@@ -390,6 +390,23 @@ def test_decline_then_install_and_reuse_private_workspace(tmp_path, fake_launche
     assert second_user.environment.is_relative_to("/home/other/")
 
 
+def test_remote_queue_workspace_is_stable_across_root_aliases(tmp_path, fake_launcher):
+    cluster, served = fake_launcher
+    cluster.installed = True
+    document = workspace()
+    source = tmp_path / "workspace.yaml"
+    source.write_text(yaml.safe_dump(document))
+    settings = remote_settings(document["remote"])
+    base = document["dataset"]["root"]
+    for path in (None, base + "/", base + "/./"):
+        remote.launch_remote(settings, document, source, root=path)
+    # The saved queue's key includes the staged config path as well as the state.
+    assert len(served) == 3
+    assert len({layout.state for layout in served}) == 1
+    assert len({layout.config for layout in served}) == 1
+    assert document["dataset"]["root"] == base
+
+
 @pytest.mark.parametrize("lost_submission", [False, True])
 def test_remote_failure_cancels_only_its_own_slurm_job(tmp_path, fake_launcher, lost_submission):
     cluster, served = fake_launcher

@@ -141,6 +141,62 @@ reviewTest("a score cannot resubmit a failed decision and replacement does not r
   expect((await scan.context()).record.status).toBe("Unreviewed");
 });
 
+reviewTest("accepting a saved note preserves a rating confirmed after the conflict", async ({page, scan}) => {
+  await scan.update({status:"Flagged", notes:"Original"});
+  await scan.open();
+  await page.getByText("Flag details (optional)", {exact:true}).click();
+  const notes = page.getByLabel("Optional notes");
+  await notes.fill("Proposed");
+  await scan.update({status:"Flagged", notes:"Correction"});
+  await button(page, "Save details").click();
+  await expect(button(page, "Use saved review")).toBeVisible();
+  await scan.rate("Complete");
+  await expect(page.locator("#review-pending")).toBeEmpty();
+  await button(page, "Use saved review").click();
+  await expect(notes).toHaveValue("Correction");
+  expect((await scan.context()).record.ratings.coverage.label).toBe("Complete");
+  await page.locator("#rating-settings summary").click();
+  await expect(page.getByLabel("Coverage", {exact:true}).locator("option:checked")).toHaveText("Complete");
+});
+
+reviewTest("accepting a saved rating preserves a Pass confirmed after the conflict", async ({page, scan}) => {
+  await scan.open();
+  await scan.update({ratings:{coverage:{label:"Partial"}}});
+  await page.locator("#rating-settings summary").click();
+  const coverage = page.getByLabel("Coverage", {exact:true});
+  await coverage.selectOption({label:"Complete"});
+  await expect(button(page, "Use saved review")).toBeVisible();
+  await button(page, "Pass").click();
+  await expect(status(page)).toHaveText("Passed");
+  await button(page, "Use saved review").click();
+  expect((await scan.context()).record.status).toBe("Passed");
+  await expect(coverage.locator("option:checked")).toHaveText("Partial");
+  await expect(status(page)).toHaveText("Passed");
+});
+
+for (const first of ["note", "rating"]) {
+  reviewTest(`two conflicts keep the latest review when accepting the saved ${first} first`, async ({page, scan}) => {
+    await scan.update({status:"Flagged", notes:"Original"});
+    await scan.open();
+    await page.getByText("Flag details (optional)", {exact:true}).click();
+    const notes = page.getByLabel("Optional notes");
+    await notes.fill("Proposed");
+    await scan.update({status:"Flagged", notes:"Correction"});
+    await button(page, "Save details").click();
+    const accept = button(page, "Use saved review");
+    await expect(accept).toHaveCount(1);
+    await scan.update({ratings:{coverage:{label:"Partial"}}});
+    await page.locator("#rating-settings summary").click();
+    const coverage = page.getByLabel("Coverage", {exact:true});
+    await coverage.selectOption({label:"Complete"});
+    await expect(accept).toHaveCount(2);
+    await accept.nth(first === "note" ? 0 : 1).click();
+    await accept.click();
+    await expect(notes).toHaveValue("Correction");
+    await expect(coverage.locator("option:checked")).toHaveText("Partial");
+  });
+}
+
 reviewTest("rating refreshes untouched notes and a simultaneous edit to the same note conflicts", async ({page, scan}) => {
   await scan.update({status:"Flagged", reason:"Other", notes:"Initial"});
   await scan.open();
@@ -166,6 +222,47 @@ reviewTest("rating refreshes untouched notes and a simultaneous edit to the same
   await expect(page.locator("#review-errors")).toContainText("Another correction");
   expect((await scan.context()).record.notes).toBe("Another correction");
 });
+
+for (const nextAction of ["save", "rate", "reload"]) {
+  reviewTest(`an acknowledged draft corrected by another reviewer survives retry and ${nextAction}`, async ({page, scan}) => {
+    await scan.update({status:"Flagged", notes:"Original"});
+    await scan.open();
+    await page.getByText("Flag details (optional)", {exact:true}).click();
+    const notes = page.getByLabel("Optional notes");
+    const reason = page.getByLabel("Flag reason");
+    await notes.fill("Local");
+    await reason.selectOption("Other");
+    await page.route("**" + scan.url, async route => {
+      expect((await route.fetch()).status()).toBe(200);
+      await route.abort();
+    }, {times:1});
+    await button(page, "Save details").click();
+    await expect(button(page, "Retry save")).toBeVisible();
+    expect((await scan.context()).record).toMatchObject({notes:"Local", reason:"Other"});
+    await scan.update({status:"Flagged", notes:"Remote", reason:""});
+    const retry = scan.write();
+    await button(page, "Retry save").click();
+    expect((await retry).status()).toBe(200);
+    await expect(page.locator("#review-pending")).toBeEmpty();
+    if (nextAction === "rate") await scan.rate("Complete");
+    if (nextAction === "reload") {
+      await page.reload();
+      await page.getByText("Flag details (optional)", {exact:true}).click();
+    }
+    await expect(page.locator("[data-flag-draft]")).toBeVisible();
+    await expect(notes).toHaveValue("Local");
+    await expect(reason).toHaveValue("Other");
+    const saving = scan.write();
+    await button(page, "Save details").click();
+    expect((await saving).status()).toBe(409);
+    await expect(page.locator("#review-errors")).toContainText("Remote");
+    await expect(page.locator("#review-errors")).toContainText("Local");
+    await button(page, "Use saved review").click();
+    await expect(notes).toHaveValue("Remote");
+    await expect(reason).toHaveValue("");
+    await expect(page.locator("[data-flag-draft]")).toBeHidden();
+  });
+}
 
 for (const editReason of [true, false]) {
   const local = editReason ? "reason" : "notes";
