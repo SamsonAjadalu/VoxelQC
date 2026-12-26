@@ -25,7 +25,8 @@ def main():
     )
     parser.add_argument("config", nargs="?", type=Path, help="YAML workspace or CSV/TSV table (omit to create a workspace)")
     parser.add_argument("--demo", action="store_true", help="open the bundled MRI reference and synthetic QC cases")
-    parser.add_argument("--root", type=Path, help="directory for workspace assets (defaults to dataset.root or the input file directory)")
+    # Preserve the exact remote spelling when disambiguating legacy review histories.
+    parser.add_argument("--root", help="directory for workspace assets (defaults to dataset.root or the input file directory)")
     parser.add_argument("--state", type=Path, help="review state directory (default: ~/.local/share/voxelqc)")
     parser.add_argument("--cache", type=Path, help="Mosaic cache directory (default: ~/.cache/voxelqc)")
     parser.add_argument("--port", type=port_number, help="preferred local port (default: 8842 for local workspaces)")
@@ -62,6 +63,7 @@ def main():
     from .server import create_app
 
     try:
+        root = Path(args.root) if args.root is not None else None
         home = Path.home()
         cache_root = home / ".cache/voxelqc"
         if args.demo:
@@ -75,10 +77,10 @@ def main():
         if config is None:
             from .workspace_builder import WorkspaceBuilder
             print("Starting workspace setup…", flush=True)
-            app = WorkspaceBuilder(args.root, state, cache)
+            app = WorkspaceBuilder(root, state, cache)
         else:
             print("Finding workspace files…", flush=True)
-            app = create_app(config, args.root, state, cache,
+            app = create_app(config, root, state, cache,
                              progress=lambda message: print(message, flush=True))
             for warning in app.extensions["catalog"].warnings:
                 print(f"VoxelQC: {warning}", file=sys.stderr, flush=True)

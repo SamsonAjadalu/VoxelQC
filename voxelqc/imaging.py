@@ -85,14 +85,21 @@ def _checked_volume(path):
         # KeyError with only the unrecognized bit field.
         code = int(img.header["xyzt_units"])
         raise ValueError(f"{Path(path).name} has an invalid NIfTI xyzt_units code ({code})") from exc
-    return img, units
+    if not np.isfinite(img.affine).all() or abs(np.linalg.det(img.affine[:3, :3])) < 1e-10:
+        raise ValueError("Invalid spatial transform")
+    # A nearly collinear affine can have a large determinant yet lose an axis
+    # when NiBabel derives the orientation from its normalized columns.
+    axes = nib.aff2axcodes(img.affine)
+    if None in axes:
+        raise ValueError("Invalid spatial transform: incomplete axis orientation")
+    return img, units, "".join(axes)
 
 
 @lru_cache(maxsize=256)
 def validate_payload(stamp):
     """Check the on-disk voxel extent without materializing a volume."""
     path = Path(stamp[0])
-    img, _ = _checked_volume(path)
+    img, _, _ = _checked_volume(path)
     proxy = img.dataobj
     expected = proxy.offset + math.prod(proxy.shape) * proxy.dtype.itemsize
     if path.name.lower().endswith((".nii.gz", ".mgz")):
@@ -126,15 +133,13 @@ def image_identity(stamp):
 
 @lru_cache(maxsize=64)
 def header(stamp, allow_series=False):
-    img, (unit, time_unit) = _checked_volume(stamp[0])
+    img, (unit, time_unit), axes = _checked_volume(stamp[0])
     if img.get_data_dtype().kind not in "biuf":
         raise ValueError(f"Expected a scalar real-valued volume, found {img.get_data_dtype().name}")
     frames = 1
     if allow_series and isinstance(img, (nib.Nifti1Image, nib.Nifti2Image)) and len(img.shape) == 4:
         frames = img.shape[3]
     shape = img.shape[:3] if frames > 1 else mosaic.spatial_shape(img)
-    if not np.isfinite(img.affine).all() or abs(np.linalg.det(img.affine[:3, :3])) < 1e-10:
-        raise ValueError("Invalid spatial transform")
     if unit not in {"mm", "unknown"}:
         raise ValueError(f"Expected spatial units in mm, found {unit}")
     qform, qcode = img.get_qform(coded=True)
@@ -161,7 +166,7 @@ def header(stamp, allow_series=False):
     spacing = tuple(float(value) if np.isfinite(value) and value > 0 else None
                     for value in img.header.get_zooms()[:3])
     return dict(conflicting=transforms_disagree, shape=shape, frames=frames, affine=img.affine.tolist(),
-                axes="".join(nib.aff2axcodes(img.affine)), unit=unit, space=int(scode or qcode),
+                axes=axes, unit=unit, space=int(scode or qcode),
                 voxel_spacing=spacing,
                 data_type=img.get_data_dtype().name,
                 qform_space=nib.nifti1.xform_codes.label[int(qcode)],
@@ -474,7 +479,8 @@ def draw(path, sources, mode, settings, paired=False, columns=None, frame_indice
         mosaic.render(args, shown_base, overlay, mask, views, *limits, signed, empty_overlay,
                       stack_notices=notices, stack_status=stack_status)
     finally:
-        mosaic.plt.close("all")
+        from matplotlib import pyplot
+        pyplot.close("all")
 
 
 def mosaic_limits(data, window, overlay=False):
@@ -578,7 +584,8 @@ def draw_named(path, sources, underlay, overlays, names, settings, layer_setting
         mosaic.render(args, shown_base, shown_base, None, views, 0, 1, stack=stack,
                       base_opacity=base_window["opacity"], stack_notices=notices, stack_status=stack_status)
     finally:
-        mosaic.plt.close("all")
+        from matplotlib import pyplot
+        pyplot.close("all")
 
 
 @lru_cache(maxsize=256)
@@ -593,7 +600,7 @@ def _png_ok(stamp):
             with Image.open(stream, formats=("PNG",)) as image:
                 image.verify()
         return version(Path(stamp[0])) == stamp
-    except (OSError, SyntaxError, ValueError):
+    except (OSError, SyntaxError, ValueError, Image.DecompressionBombError):
         return False
 
 

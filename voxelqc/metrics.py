@@ -1,6 +1,9 @@
 """Descriptive, explicitly configured quality measurements on native MRI grids."""
 
 import math
+import statistics
+from decimal import Decimal, localcontext
+from fractions import Fraction
 from pathlib import Path
 
 import nibabel as nib
@@ -10,8 +13,8 @@ from .imaging import aligned, header, image_values, validate_payload, version
 from .mosaic import load_volume
 
 
-# Earlier versions could lose a finite mean DVARS when its peak overflowed.
-METRIC_VERSION = 4
+# Recompute signed tSNR aggregates and statistics near the float64 limit.
+METRIC_VERSION = 8
 # Each entry defines the exported column, its unit, and its interpretation.
 METRIC_FIELDS = {
     "image": {
@@ -116,6 +119,32 @@ def scale_samples(values, low, high):
     return exponent
 
 
+def image_quartiles(values):
+    # Use the same linear percentile ranks as NumPy. Only the six bracketing
+    # values need exact arithmetic, so a sub-ULP gap survives Q3 minus Q1.
+    ranks = [divmod((values.size - 1) * q, 4) for q in (1, 2, 3)]
+    indices = [i for i, _ in ranks] + [i + 1 for i, remainder in ranks if remainder]
+    ordered = np.partition(values, indices)
+
+    def interpolate(i, remainder):
+        low = Fraction(float(ordered[i]))
+        if not remainder:
+            return low
+        return low + (Fraction(float(ordered[i + 1])) - low) * remainder / 4
+
+    lower, median, upper = [interpolate(*rank) for rank in ranks]
+    gap = upper - lower
+    return float(median), float(gap) if gap <= float(np.finfo(float).max) else math.inf
+
+
+def finite_frames(image, roi, check):
+    for frame in range(image.info["frames"]):
+        check()
+        values = image.frame(frame)
+        values = values[roi] if roi is not None else values.ravel()
+        yield values.size, values[np.isfinite(values)]
+
+
 def image_measurements(image, roi, check):
     info = image.info
     result = dict(zip(("size_x", "size_y", "size_z"), info["shape"]))
@@ -126,27 +155,17 @@ def image_measurements(image, roi, check):
     mean = m2 = baseline = 0.
     exponent = 0
     minimum, maximum = math.inf, -math.inf
-    for frame in range(info["frames"]):
-        check()
-        values = image.frame(frame)
-        values = values[roi] if roi is not None else values.ravel()
-        finite = values[np.isfinite(values)]
-        missing += values.size - finite.size
+    for size, finite in finite_frames(image, roi, check):
+        missing += size - finite.size
         if not finite.size:
             continue
         minimum = min(minimum, float(finite.min()))
         maximum = max(maximum, float(finite.max()))
+        if info["frames"] == 1:
+            result["median"], result["iqr"] = image_quartiles(finite)
         # Retain small offsets even when their mean rounds to the baseline.
         origin = max(minimum, 0.) + min(maximum, 0.)
         finite -= origin
-        if info["frames"] == 1:
-            # Quantiles need the original range even if a distant outlier
-            # would drive ordinary samples to zero during normalization.
-            if math.isfinite(maximum - minimum):
-                lower, median, upper = np.percentile(finite, [25, 50, 75])
-            else:
-                lower, median, upper = np.percentile(finite * .5, [25, 50, 75]) * 2
-            result.update(median=float(median + origin), iqr=float(upper - lower))
         power = scale_samples(finite, minimum, maximum)
         origin = math.ldexp(origin, -power)
         # A new extreme can change the scale or baseline of all previous frames.
@@ -165,9 +184,26 @@ def image_measurements(image, roi, check):
     result.update(finite=int(count), nonfinite=int(missing))
     notes = []
     if count:
-        result.update(mean=float(np.ldexp(mean + baseline, exponent)),
-                      std=float(np.ldexp(math.sqrt(m2 / count), exponent)),
-                      min=minimum, max=maximum)
+        # Bound roundoff in normalized units, before restoring the scale.
+        # Population SD cannot exceed half the range. At the float64 limit
+        # even one extra ULP would make a valid statistic infinite.
+        low, high = math.ldexp(minimum, -exponent), math.ldexp(maximum, -exponent)
+        average = math.ldexp(min(high, max(low, mean + baseline)), exponent)
+        std = math.ldexp(min(math.sqrt(m2 / count), (high - low) / 2), exponent)
+        # Re-sum only when opposite signs threaten at least half the available
+        # precision. Include all frames in one sum so the residual isn't lost
+        # at a frame boundary. Keep memory bounded to a frame at a time.
+        if minimum < 0 < maximum and abs(average) <= math.sqrt(np.finfo(float).eps) * max(-minimum, maximum):
+            def samples():
+                for _, batch in finite_frames(image, roi, check):
+                    yield from batch
+
+            try:
+                average = math.fsum(samples()) / count
+            except OverflowError:
+                # Finite samples can overflow a partial sum before cancelling.
+                average = float(statistics.mean(samples()))
+        result.update(mean=average, std=std, min=minimum, max=maximum)
     else:
         notes.append("No finite intensity samples")
     if info["unit"] != "mm":
@@ -212,6 +248,58 @@ def correlation_measurements(first, second, roi):
         samples -= samples[0]
     result["pearson_r"] = float(np.corrcoef(a, b)[0, 1])
     return result, []
+
+
+def _signed_temporal_mean(image, frames, roi, selected, scale, check):
+    """Recover small residuals lost when adding back the Welford baseline."""
+    # Neumaier summation, with a power-of-two shift to leave room for
+    # all frames in the sum. Only revisit series at risk of cancellation.
+    shift = 2. ** frames.bit_length()
+    gain = (scale if np.isscalar(scale) else scale[selected]) / shift
+    total = np.zeros(np.count_nonzero(selected))
+    residual = np.zeros_like(total)
+    for frame in range(frames):
+        check()
+        values = image.frame(frame)
+        values = values[roi] if roi is not None else values.ravel()
+        term = values[selected] * gain
+        updated = total + term
+        residual += np.where(np.abs(total) >= np.abs(term),
+                             (total - updated) + term, (term - updated) + total)
+        total = updated
+    return (total + residual) * (shift / frames)
+
+
+def _mean_tsnr(image, frames, roi, usable, mean, deviation, check):
+    ratios = mean[usable] / deviation[usable]
+    average = math.fsum(ratios) / ratios.size
+    # fsum cannot recover a fraction already lost to rounding the individual
+    # means or ratios. Only revisit opposing signals with a large disparity
+    # (at least 12 bits) between the voxel ratios and their average.
+    limit = 4096 * max(1., abs(average))
+    if ratios.min() >= 0 or ratios.max() <= 0 or np.max(np.abs(ratios)) <= limit:
+        return average
+
+    large = np.abs(ratios) > 4096
+    selected = np.flatnonzero(usable)[large]
+    # Stream only the exceptional voxels. Sufficient precision for squared
+    # float64 samples, cancellation in n*sum(x²)-sum(x)² and the final ratio.
+    with localcontext() as ctx:
+        ctx.prec = 80
+        totals = [Decimal(0)] * len(selected)
+        squares = totals.copy()
+        for frame in range(frames):
+            check()
+            values = image.frame(frame)
+            values = values[roi] if roi is not None else values.ravel()
+            for i, value in enumerate(values[selected]):
+                sample = Decimal.from_float(float(value))
+                totals[i] += sample
+                squares[i] += sample * sample
+        total = Decimal.from_float(math.fsum(ratios[~large]))
+        for s, q in zip(totals, squares):
+            total += s * (Decimal(frames - 1) / (frames * (frames * q - s * s))).sqrt()
+        return float(total / ratios.size)
 
 
 def temporal_measurements(image, roi, check):
@@ -274,7 +362,10 @@ def temporal_measurements(image, roi, check):
     result = {"tsnr_voxels": int(usable.sum()), "dvars_pairs": len(dvars)}
     notes = []
     if usable.any():
-        result["mean_tsnr"] = float(np.mean(mean[usable] / deviation[usable]))
+        cancelling = usable & (np.abs(mean) <= math.sqrt(np.finfo(float).eps) * deviation)
+        if cancelling.any():
+            mean[cancelling] = _signed_temporal_mean(image, frames, roi, cancelling, scale, check)
+        result["mean_tsnr"] = _mean_tsnr(image, frames, roi, usable, mean, deviation, check)
     else:
         notes.append("No complete varying voxel series")
     if dvars:

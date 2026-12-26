@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 from PIL import Image
 
+from voxelqc.imaging import png_ok
 from voxelqc.server import create_app
 
 
@@ -128,6 +129,26 @@ def test_damaged_figure_blocks_pass_but_allows_flag(tmp_path, damage):
     assert save("Flagged").status_code == 200
     figure.write_bytes(original)
     assert save("Passed").status_code == 200
+
+
+@pytest.mark.parametrize("extension", ["png", "jpg"])
+def test_oversized_figure_blocks_pass_but_allows_flag(tmp_path, monkeypatch, extension):
+    figure = tmp_path / f"report.{extension}"
+    Image.new("RGB", (5, 5), "blue").save(figure)
+    monkeypatch.setattr(Image, "MAX_IMAGE_PIXELS", 8)
+    if extension == "png":
+        assert not png_ok(figure)
+    config = tmp_path / "review.csv"
+    config.write_text(f"subject,report\n001,{figure.name}\n")
+    client = create_app(config, None, tmp_path / "state", tmp_path / "cache").test_client()
+    case, = client.get("/api/workspace").json["tasks"][0]["cases"]
+    url = "/api/review/" + case["id"]
+    revision = client.get(url + "/context").json["revision"]
+    rejected = client.put(url, json={"status": "Passed", "review_revision": revision})
+    assert rejected.status_code == 422
+    assert "required review image" in rejected.json["error"]
+    assert client.get(url + "/context").json["record"] is None
+    assert client.put(url, json={"status": "Flagged", "review_revision": revision}).status_code == 200
 
 
 def test_prepared_mosaic_revalidation_uses_png_and_source_change_times(tmp_path):

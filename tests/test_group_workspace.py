@@ -25,6 +25,22 @@ def write_rows(path, rows):
         csv.writer(stream).writerows(rows)
 
 
+def test_stale_links_render_the_api_explanation_with_one_full_stop(tmp_path):
+    Image.new("L", (2, 2)).save(tmp_path / "scan.png")
+    path = tmp_path / "observations.csv"
+    write_rows(path, [["subject", "image"], ["001", "scan.png"]])
+    client = client_for(path)
+    case = client.get("/api/group/table").json["rows"][0]["case_id"]
+    for query in ({"case":case, "workspace_instance":"old"},
+                  {"case":case, "review_queue":"saved", "queue_revision":"old"},
+                  {"case":"missing"}):
+        api = client.get("/", query_string=query)
+        page = client.get("/", query_string=query, headers={"Accept":"text/html"})
+        assert api.status_code == page.status_code == 404
+        message = api.json["error"].removesuffix(".")
+        assert f"<p>{message}.</p>" in page.text
+
+
 @pytest.mark.parametrize("headers", [("subject", "Subject"), ("observation_id", "Observation_ID")])
 def test_standalone_rejects_ambiguous_identity_headers(tmp_path, headers):
     Image.new("RGB", (3, 3)).save(tmp_path / "scan.png")
@@ -526,6 +542,123 @@ def test_standalone_review_and_bookmark_survive_append_sort_and_score_edit(tmp_p
     assert rows["beta"]["case_id"] not in records
 
 
+def test_figure_review_survives_another_observation_adding_a_path_column(tmp_path):
+    for name in ("a", "b", "c"):
+        Image.new("L", (3, 3)).save(tmp_path / f"{name}.png")
+    table = tmp_path / "scores.csv"
+    header = ["observation_id", "subject", "optional", "axial", "sagittal"]
+    alpha = ["A", "001", "", "a.png", "c.png"]
+    beta = ["B", "002", "b.png", "", ""]
+    write_rows(table, [header, alpha])
+    client = client_for(table)
+    row, = client.get("/api/group/table").json["rows"]
+    url = "/api/review/" + row["case_id"]
+    revision = client.get(url + "/context").json["revision"]
+    passed = dict(status="Passed", review_revision=revision, operation_id="lost-reply")
+    assert client.put(url, json=passed).status_code == 200
+
+    write_rows(table, [header, alpha, beta])
+    reopened = client_for(table)
+    context = reopened.get(url + "/context").json
+    assert context["revision"] == revision
+    assert context["record"]["status"] == "Passed" and not context["previous"]
+    assert reopened.put(url, json=passed).status_code == 200
+    exported = csv.DictReader(io.StringIO(reopened.get("/api/export.csv").text))
+    assert [(r["subject"], r["status"]) for r in exported] == [("001", "Passed"), ("002", "Unreviewed")]
+
+    Image.new("L", (3, 3), 1).save(tmp_path / "c.png")
+    assert reopened.put(url, json=passed).status_code == 409
+    assert reopened.get(url + "/context").json["record"] is None
+    history, = csv.DictReader(io.StringIO(reopened.get("/api/review-history.csv").text))
+    assert (history["subject"], history["status"]) == ("001", "Passed")
+
+
+def test_sparse_table_figure_upgrade_requires_the_original_inputs(tmp_path):
+    for name in ("a", "b", "c"):
+        Image.new("L", (3, 3)).save(tmp_path / f"{name}.png")
+    table = tmp_path / "scores.csv"
+    header = ["observation_id", "optional", "axial"]
+    alpha, beta, other = ["A", "", "a.png"], ["B", "", "b.png"], ["C", "c.png", ""]
+    write_rows(table, [header, alpha, beta, other])
+    first = client_for(table)
+    rows = first.get("/api/group/table").json["rows"]
+    # Earlier versions used the column index among all table-wide paths.
+    namespace = digest((str(table), str(tmp_path)))
+    with sqlite3.connect(tmp_path / "state/reviews.sqlite") as con:
+        catalog = first.application.extensions["catalog"]
+        old_manifest = digest(sorted((case, sorted(item["assets"].items()))
+                                     for case, (_, item) in catalog.cases.items()))
+        con.execute("UPDATE table_review_sources SET revision=? WHERE dataset=?", (old_manifest, namespace))
+        for row, name in zip(rows, ("a.png", "b.png")):
+            source = tmp_path / name
+            stat = source.stat()
+            stamp = (str(source), stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_ino)
+            old = digest(("figure_2", [("figure_2", stamp)]))
+            con.execute("INSERT INTO review_versions VALUES(?,?,?,?)", (namespace, row["case_id"], old,
+                        json.dumps(dict(status="Flagged", reason="Other", notes=name))))
+    Image.new("L", (3, 3), 1).save(tmp_path / "b.png")
+    for data in ([alpha, beta, other], [beta, alpha]):
+        write_rows(table, [header, *data])
+        reopened = client_for(table)
+        assert reopened.application.extensions["catalog"].review_generation > catalog.review_generation
+        saved = reopened.get("/api/workspace").json["reviews"]
+        assert saved == {rows[0]["case_id"]: dict(status="Flagged", reason="Other", notes="a.png")}
+        history, = csv.DictReader(io.StringIO(reopened.get("/api/review-history.csv").text))
+        assert history["notes"] == "b.png"
+
+
+def test_sparse_upgrade_never_revives_a_conflicting_review_after_clear(tmp_path):
+    image = tmp_path / "a.png"
+    Image.new("L", (3, 3)).save(image)
+    table = tmp_path / "scores.csv"
+    header = ["observation_id", "optional", "axial"]
+    alpha, beta = ["A", "", "a.png"], ["B", "a.png", ""]
+    write_rows(table, [header, alpha, beta])
+    first = client_for(table)
+    case = first.get("/api/group/table").json["rows"][0]["case_id"]
+    url = "/api/review/" + case
+    namespace = digest((str(table), str(tmp_path)))
+    with sqlite3.connect(tmp_path / "state/reviews.sqlite") as con:
+        for role, status in (("figure_1", "Passed"), ("figure_2", "Flagged")):
+            revision = review_source({"kind":"figure", "paths":{role:None}}, {role:image})
+            con.execute("INSERT INTO review_versions VALUES(?,?,?,?)", (namespace, case, revision,
+                        json.dumps(dict(status=status, reason="", notes=""))))
+    client = client_for(table)
+    assert client.get(url + "/context").json["record"]["status"] == "Flagged"
+    assert put_current_review(client, url, json={"status":"Unreviewed"}).status_code == 200
+    for data in ([alpha, beta], [alpha]):
+        write_rows(table, [header, *data])
+        reopened = client_for(table)
+        assert reopened.get(url + "/context").json["record"] is None
+        old, = csv.DictReader(io.StringIO(reopened.get("/api/review-history.csv").text))
+        assert old["status"] == "Passed"
+
+
+def test_unknown_legacy_figure_layout_cannot_displace_a_new_review(tmp_path):
+    image = tmp_path / "a.png"
+    Image.new("L", (3, 3)).save(image)
+    table = tmp_path / "scores.csv"
+    header = ["observation_id", "optional", "axial"]
+    alpha, beta = ["A", "", "a.png"], ["B", "a.png", ""]
+    write_rows(table, [header, alpha])
+    first = client_for(table)
+    case = first.get("/api/group/table").json["rows"][0]["case_id"]
+    url = "/api/review/" + case
+    namespace = digest((str(table), str(tmp_path)))
+    with sqlite3.connect(tmp_path / "state/reviews.sqlite") as con:
+        old = review_source({"kind":"figure", "paths":{"figure_2":None}}, {"figure_2":image})
+        con.execute("INSERT INTO review_versions VALUES(?,?,?,?)", (namespace, case, old,
+                    json.dumps(dict(status="Passed", reason="", notes=""))))
+    client = client_for(table)
+    assert client.get(url + "/context").json["record"] is None
+    assert put_current_review(client, url, json={"status":"Flagged"}).status_code == 200
+    write_rows(table, [header, alpha, beta])
+    reopened = client_for(table)
+    assert reopened.get(url + "/context").json["record"]["status"] == "Flagged"
+    assert put_current_review(reopened, url, json={"status":"Unreviewed"}).status_code == 200
+    assert client_for(table).get(url + "/context").json["record"] is None
+
+
 def legacy_fixture(tmp_path, both=False):
     Image.new("L", (2, 2)).save(tmp_path / "shared.png")
     table = tmp_path / "scores.csv"
@@ -660,11 +793,12 @@ def test_reused_explicit_id_different_scan_does_not_inherit_review_or_bookmark(t
     assert "1 saved table review" in log[0]
 
 
-def test_equivalent_image_paths_preserve_case_and_bookmark(tmp_path):
+@pytest.mark.parametrize("column", ["image", "scan"])
+def test_equivalent_image_paths_preserve_case_and_bookmark(tmp_path, column):
     Image.new("L", (2, 2)).save(tmp_path / "scan.png")
     (tmp_path / "linked.png").symlink_to("scan.png")
     table = tmp_path / "scores.csv"
-    header = ["participant_id", "pipeline", "score", "image"]
+    header = ["participant_id", "pipeline", "score", column]
     write_rows(table, [header, ["A", "base", 3.1, "scan.png"]])
     client = client_for(table)
     row = review_cases(client)["base"]
@@ -676,6 +810,54 @@ def test_equivalent_image_paths_preserve_case_and_bookmark(tmp_path):
         assert updated["case_id"] == row["case_id"]
         assert updated["row_key"] == row["row_key"]
         assert restarted.get("/api/workspace").json["reviews"][row["case_id"]]["status"] == "Passed"
+
+
+def test_scan_path_upgrade_keeps_existing_review_and_protects_replacements(tmp_path):
+    path = tmp_path / "s.nii"
+    nib.save(nib.Nifti1Image(np.ones((3, 3, 3)), np.eye(4)), path)
+    table = tmp_path / "scores.csv"
+    table.write_text("observation_id,subject,scan\no1,001,./s.nii\n")
+    client = client_for(table)
+    old_key = digest(("observation_id", "o1", {"subject":"001", "scan":"./s.nii"}, {"scan":"s.nii"}))
+    old_id = digest(("Volume · scan", old_key[:24]))[:24]
+    case = client.get("/api/group/table").json["rows"][0]["case_id"]
+    assert put_current_review(client, "/api/review/" + case, json={"status":"Passed"}).status_code == 200
+    with sqlite3.connect(tmp_path / "state/reviews.sqlite") as con:
+        for name in ("review_versions", "review_case_identities"):
+            con.execute(f"UPDATE {name} SET id=? WHERE id=?", (old_id, case))
+    reopened = client_for(table)
+    assert reopened.get("/api/workspace").json["reviews"][case]["status"] == "Passed"
+    table.write_text("observation_id,subject,scan\no1,001,s.nii\n")
+    assert client_for(table).get("/api/workspace").json["reviews"][case]["status"] == "Passed"
+    nib.save(nib.Nifti1Image(np.zeros((3, 3, 3)), np.eye(4)), path)
+    replaced = client_for(table)
+    assert not replaced.get("/api/workspace").json["reviews"]
+    assert replaced.get(f"/api/review/{case}/context").json["previous"]
+
+
+def test_scan_path_aliases_cannot_separate_duplicate_observations(tmp_path):
+    nib.save(nib.Nifti1Image(np.ones((3, 3, 3)), np.eye(4)), tmp_path / "s.nii")
+    table = tmp_path / "scores.csv"
+    table.write_text("subject,scan,qc\n001,s.nii,1\n001,./s.nii,2\n")
+    client = client_for(table)
+    data = client.get("/api/group/table").json
+    assert [row["case_id"] for row in data["rows"]] == [None, None]
+    assert "share an observation identity" in data["review_messages"][0]
+
+
+def test_former_scan_alias_collision_stays_retired_after_normalizing_path(tmp_path):
+    Image.new("RGB", (4, 4)).save(tmp_path / "a.png")
+    table = tmp_path / "scores.csv"
+    table.write_text("subject,scan,score\n001,./a.png,1\n")
+    client_for(table)
+    old = digest(("observation", {"subject":"001", "scan":"./a.png"}, {"scan":"a.png"}))
+    with sqlite3.connect(tmp_path / "state/reviews.sqlite") as con:
+        con.execute("INSERT INTO table_review_collisions VALUES(?,?,?)",
+                    (digest((str(table), str(tmp_path))), "observation", old))
+    for path in ("./a.png", "a.png"):
+        table.write_text(f"subject,scan,score\n001,{path},1\n")
+        row, = client_for(table).get("/api/group/table").json["rows"]
+        assert row["case_id"] is None
 
 
 def test_stale_catalog_cannot_save_or_export_when_case_set_changes(tmp_path):

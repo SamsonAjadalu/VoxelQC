@@ -321,6 +321,30 @@ test("the narrow drawer can be closed and the voxel graph and export stay reacha
 test.describe("touch-only landscape", () => {
   test.use({hasTouch:true, isMobile:true, viewport:{width:844,height:390}});
 
+  test("the Interactive target stays under the finger while the scan finishes loading", async ({page}) => {
+    let resume;
+    const waiting = new Promise(resolve => { resume = resolve; });
+    await page.goto("/");
+    await page.route("**/api/mosaic/**", async route => {
+      await waiting;
+      await route.continue();
+    });
+    const mode = page.getByRole("button", {name:"Interactive", exact:true});
+    let start;
+    try {
+      await page.getByRole("combobox", {name:"QC task"}).selectOption("Time series");
+      await expect(mode).toBeVisible();
+      await expect(page.locator("#pass-review")).toBeDisabled();
+      await mode.scrollIntoViewIfNeeded();
+      start = await mode.boundingBox();
+    } finally {
+      resume();
+    }
+    await expect(page.locator("#pass-review")).toBeEnabled();
+    await page.touchscreen.tap(start.x + start.width / 2, start.y + start.height / 2);
+    await expect(page.getByRole("slider", {name:"Raw voxel signal frame"})).toBeVisible();
+  });
+
   test("the voxel signal retains its compact touch controls on a wide phone", async ({page}) => {
     await page.goto("/");
     await page.getByRole("combobox", {name:"QC task"}).selectOption("Time series");

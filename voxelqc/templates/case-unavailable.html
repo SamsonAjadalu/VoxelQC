@@ -9,7 +9,7 @@
 <body>
   <main class="app">
     <h1>Case unavailable</h1>
-    <p>{{ message }}.</p>
+    <p>{{ message.rstrip('.') }}.</p>
     <p><a href="{{ url_for('index') }}">Open current workspace</a></p>
   </main>
 </body>

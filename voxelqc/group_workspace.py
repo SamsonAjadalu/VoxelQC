@@ -4,7 +4,7 @@ from functools import cached_property, lru_cache
 from pathlib import Path
 from urllib.parse import quote
 
-from .catalog import WorkspaceCatalog, digest, source_stamp
+from .catalog import WorkspaceCatalog, digest, resolve_path, source_stamp
 from .config import FIGURE_SUFFIXES, IDS, VOLUME_SUFFIXES
 from .group_table import MISSING_CELLS, GroupTable, is_identifier_column
 from .imaging import image_identity
@@ -47,7 +47,8 @@ def normalized_reference(root, value):
     return value
 
 
-def observation_keys(table, declared=(), root=None, previous=False, legacy_whitespace=False):
+def observation_keys(table, declared=(), root=None, previous=False, legacy_whitespace=False,
+                     former_path_keys=None):
     """Identify rows independently of their position and ordinary QC scores."""
     dimensions = {"pipeline", "pipeline_name", "processing", "variant"}
     names = {f["name"]: f["kind"] for f in table.schema}
@@ -67,12 +68,24 @@ def observation_keys(table, declared=(), root=None, previous=False, legacy_white
         labels = {c: cell(c) for c in identity if cell(c)}
         assets = {c: reference(cell(c)) for c in paths
                   if cell(c).lower().endswith(FIGURE_SUFFIXES + VOLUME_SUFFIXES)}
-        if value:
-            claim = digest(("observation_id", value))
-            key = claim if previous else digest(("observation_id", value, labels, assets))
-        else:
-            key = digest(("observation", labels, assets)) if labels or assets else digest(("row", row))
-            claim = key
+        def anchor():
+            if value:
+                return digest(("observation_id", value, labels, assets))
+            return digest(("observation", labels, assets)) if labels or assets else digest(("row", row))
+
+        # A column such as "scan" can look like an ID and also carry the
+        # image path. Use the same spelling in both halves of the key, but
+        # never normalize literal participant, visit or run identifiers.
+        normalized = {c: path for c, path in assets.items()
+                      if c in labels and c not in declared and labels[c] != path}
+        if normalized:
+            if former_path_keys is not None:
+                former_path_keys[len(keys)] = anchor()
+            labels.update(normalized)
+        key = anchor()
+        claim = digest(("observation_id", value)) if value else key
+        if previous:
+            key = claim
         keys.append(key)
         claims.append(claim)
     return keys, claims
@@ -89,9 +102,9 @@ def bookmark_keys(keys, rows, retired=()):
 class TableCatalog(WorkspaceCatalog):
     """Build case tasks from image references present in a standalone table."""
     def __init__(self, path, root):
-        self.config = Path(path).resolve()
+        self.config = resolve_path(path)
         self.source_stamps = {self.config:source_stamp(self.config)}
-        self.root = Path(root).resolve() if root is not None else self.config.parent
+        self.root = resolve_path(root) if root is not None else self.config.parent
         if not self.root.is_dir():
             raise ValueError(f"Image root must be a directory: {self.root}")
         self.table = GroupTable(self.config)
@@ -109,7 +122,9 @@ class TableCatalog(WorkspaceCatalog):
         # legacy aliases with the same fields prevents redirects from older
         # hashes that omitted an inferred participant.
         declared = [c for c in keys if c]
-        anchors, claims = observation_keys(self.table, declared, root=self.root)
+        self.former_path_keys = {}
+        anchors, claims = observation_keys(self.table, declared, root=self.root,
+                                          former_path_keys=self.former_path_keys)
         self.observation_anchors = anchors
         claim_counts = Counter(claims)
         anchor_counts = Counter(anchors)
@@ -146,6 +161,7 @@ class TableCatalog(WorkspaceCatalog):
         keys_seen = Counter(e[1] for e in entries)
         copies = Counter()
         self.legacy_aliases = {}
+        self.path_aliases = {}
         self.ambiguous_review_ids = set()
         ambiguous_rows = 0
         self.links = [(None, None)] * len(self.table.rows)
@@ -248,8 +264,11 @@ class TableCatalog(WorkspaceCatalog):
     def review_revision(self):
         # Identical case sets may be reviewed concurrently. Changes in what can
         # receive a rating supersede the old process for this source.
-        return digest(sorted((case_id, sorted(item["assets"].items()))
-                             for case_id, (_, item) in self.cases.items()))
+        manifest = sorted((case_id, sorted(item["assets"].items()))
+                          for case_id, (_, item) in self.cases.items())
+        # A viewer using the older table-wide slots must not keep writing
+        # alongside one using observation-specific figure revisions.
+        return digest(("table figures", manifest) if "Review images" in self.tasks else manifest)
 
     def add_legacy_aliases(self, name, case_id, base, aliases):
         for old in aliases:
@@ -267,6 +286,10 @@ class TableCatalog(WorkspaceCatalog):
         task = self.tasks[name]
         task["options"].update(options)
         case_id = digest((name, row_key))[:24]
+        if old := self.former_path_keys.get(row["table_row"] - 1):
+            old_id = digest((name, old[:24]))[:24]
+            self.path_aliases[old_id] = case_id
+            self.legacy_aliases[old_id] = case_id
         item = dict(row, id=case_id, assets=assets)
         task["cases"].append(item)
         self.cases[case_id] = (task, item)
@@ -274,7 +297,7 @@ class TableCatalog(WorkspaceCatalog):
 
 
 def workspace_key(catalog):
-    return digest((str(catalog.config), str(catalog.root)))[:24]
+    return digest((str(catalog.config), str(catalog.root), str(catalog.review_state)))[:24]
 
 
 def workspace_tables(catalog):

@@ -1,3 +1,4 @@
+from importlib.resources import files
 from pathlib import Path
 
 import pytest
@@ -48,7 +49,7 @@ def test_sample_root_resolution(tmp_path, monkeypatch):
     subject = project / "scans" / "001"
     subject.mkdir(parents=True)
     (subject / "anat.nii.gz").touch()
-    sample = FIXTURES.parents[1] / "voxelqc/examples/workspace.yaml"
+    sample = files("voxelqc").joinpath("examples", "workspace.yaml")
     config = project / "workspace.YML"
     config.write_bytes(sample.read_bytes())
     assert read_workspace(config)[0] == "./scans"
@@ -118,6 +119,45 @@ def test_invalid_yaml(tmp_path, body, error):
     config = tmp_path / "workspace.yaml"
     config.write_text(body)
     with pytest.raises(ValueError, match=error):
+        load_config(config)
+
+
+@pytest.mark.parametrize("scalar", [
+    "!!bool maybe", '!!int ""', '!!float ""', "!!timestamp not-a-date", "!!timestamp {=: now}",
+])
+def test_invalid_yaml_tag_reports_workspace_location(tmp_path, scalar):
+    config = tmp_path / "workspace.yaml"
+    config.write_text(f"tasks:\n  A: {scalar}\n")
+    with pytest.raises(ValueError, match=r"(?s)workspace\.yaml.*line 2"):
+        load_config(config)
+
+
+def test_explicit_yaml_types_still_configure_rendering(tmp_path):
+    config = tmp_path / "workspace.yaml"
+    config.write_text("""tasks:
+  A:
+    images: {scan: {name: Scan, path: a.nii}}
+    n_slices: !!int "20"
+    min_active_percent: !!float "2.3"
+    signed_overlay: !!bool "false"
+""")
+    tasks, _ = load_config(config)
+    assert tasks["A"]["settings"] == {"n_slices": 20, "min_active_percent": 2.3, "signed_overlay": False}
+
+
+def test_excessive_yaml_nesting_is_a_workspace_error(tmp_path):
+    config = tmp_path / "workspace.yaml"
+    config.write_text("tasks: " + "[" * 1200 + "]" * 1200)
+    with pytest.raises(ValueError, match="workspace.yaml"):
+        load_config(config)
+
+
+@pytest.mark.parametrize("key", ["n_slices", "dpi", "min_active_voxels"])
+def test_oversized_render_integer_is_a_workspace_error(tmp_path, key):
+    config = tmp_path / "workspace.yaml"
+    config.write_text("tasks:\n  A:\n    images: {scan: {name: Scan, path: a.nii}}\n"
+                      f"    {key}: {'9' * 333}\n")
+    with pytest.raises(ValueError, match=key):
         load_config(config)
 
 

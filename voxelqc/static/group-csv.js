@@ -14,7 +14,11 @@ function csvCell(raw, headers) {
 export function downloadCSV(lines, filename) {
   const headers = new Set(lines[0]);
   const rows = lines.map((row, i) => row.map(value => csvCell(value, i === 0 ? headers : null)).join(","));
-  const blob = new Blob([rows.join("\r\n") + "\r\n"], {type: "text/csv;charset=utf-8"});
+  // Match the server's review CSV before Blob replaces unpaired surrogates
+  // in legacy notes with U+FFFD. Unicode mode leaves valid pairs intact.
+  const csv = (rows.join("\r\n") + "\r\n").replace(/[\uD800-\uDFFF]/gu,
+    unit => "\\u" + unit.charCodeAt(0).toString(16));
+  const blob = new Blob([csv], {type: "text/csv;charset=utf-8"});
   const url = URL.createObjectURL(blob);
   const link = Object.assign(document.createElement("a"), {href: url, download:filename});
   link.click();

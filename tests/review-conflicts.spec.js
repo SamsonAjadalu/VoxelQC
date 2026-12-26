@@ -280,6 +280,76 @@ test("a queued bookmark replacement survives saving the flag details immediately
   }
 });
 
+for (const edit of ["revert", "save revert", "save different", "lost reply", "lost reply and concurrent update"]) {
+  test(`a delayed flag reply respects a later edit: ${edit}`, async ({page, request}) => {
+    const workspace = await (await request.get("/api/workspace")).json();
+    const id = workspace.tasks.find(task => task.name === "Anatomy").cases[0].id;
+    const url = "/api/review/" + id;
+    const original = {status:"Unreviewed", reason:"", notes:"", evidence:null, ...workspace.reviews[id]};
+    const pending = Promise.withResolvers(), release = Promise.withResolvers();
+    const notes = page.getByLabel("Optional notes"), reason = page.getByLabel("Flag reason");
+    const save = page.getByRole("button", {name:"Save details"});
+    const reply = () => page.waitForResponse(r => r.url().endsWith(url) && r.request().method() === "PUT");
+    const latest = edit === "save different" ? "C" : "A";
+    const lost = edit.startsWith("lost reply");
+    try {
+      expect((await request.put(url, {data:{status:"Flagged", reason:"", notes:"A"}})).ok()).toBe(true);
+      await page.goto("/?case=" + id);
+      await page.getByText("Flag details (optional)", {exact:true}).click();
+      await page.route("**" + url, async route => {
+        const response = await route.fetch();
+        pending.resolve();
+        await release.promise;
+        if (lost) return route.abort();
+        await route.fulfill({response});
+      }, {times:1});
+      await notes.fill("B");
+      await reason.selectOption("Other");
+      const first = lost ? null : reply();
+      await save.click();
+      await pending.promise;
+      await notes.fill(latest);
+      await reason.selectOption("");
+      if (edit.startsWith("save")) await save.click();
+      release.resolve();
+      if (first) expect((await first).status()).toBe(200);
+      if (lost) {
+        const retry = page.getByRole("button", {name:"Retry save"});
+        await expect(retry).toBeVisible();
+        if (edit.endsWith("concurrent update")) {
+          expect((await request.put(url, {data:{status:"Flagged", notes:"Another reviewer"}})).ok()).toBe(true);
+          const receipt = reply();
+          await retry.click();
+          expect((await receipt).status()).toBe(200);
+          await expect(page.locator("#review-pending")).toBeEmpty();
+          expect(await notes.inputValue()).toBe(latest);
+          await expect(page.locator("[data-flag-draft]")).toBeVisible();
+        }
+        const second = reply();
+        await save.click();
+        expect((await second).status()).toBe(409);
+        await expect(page.locator("#review-errors dd").filter({hasText:/^A$/})).toBeVisible();
+        await page.getByRole("button", {name:"Save proposed review"}).click();
+      }
+      if (edit === "revert") {
+        await expect(page.locator('[id^="pending-review-"]')).toHaveCount(0);
+        await expect(page.locator("[data-flag-draft]")).toBeVisible();
+        await expect(notes).toHaveValue(latest);
+        await save.click();
+      }
+      await expect(page.locator('[id^="pending-review-"]')).toHaveCount(0);
+      const saved = (await (await request.get("/api/workspace")).json()).reviews[id];
+      expect(saved).toMatchObject({notes:latest, reason:""});
+      await expect(notes).toHaveValue(latest);
+      await expect(reason).toHaveValue("");
+      await expect(page.locator("[data-flag-draft]")).toBeHidden();
+    } finally {
+      release.resolve();
+      await request.put(url, {data:original});
+    }
+  });
+}
+
 test("toggling off a flag preserves corrected details queued before the toggle", async ({page, request}) => {
   const workspace = await (await request.get("/api/workspace")).json();
   const id = workspace.tasks.find(task => task.name === "Anatomy").cases[0].id;

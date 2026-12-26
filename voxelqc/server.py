@@ -15,7 +15,7 @@ from flask import Flask, Response, abort, jsonify, make_response, redirect, rend
 from PIL import Image
 from werkzeug.exceptions import HTTPException
 
-from .catalog import Catalog, digest, source_stamp
+from .catalog import Catalog, digest, resolve_path, source_stamp
 from .config import mosaic
 from .group_table import spreadsheet_row
 from .group_workspace import GroupExplorer, TableCatalog, group_table_choices, workspace_key, workspace_tables
@@ -61,9 +61,46 @@ def review_coverage(task):
     return {"required_roles": sorted(roles), "discovered": found}
 
 
+def table_figure_revision(identities):
+    # Figure numbers label columns across the whole table. An unrelated row
+    # can turn an empty column into a path, shifting every later display slot.
+    ordered = sorted(identities, key=lambda role: int(role.partition("_")[2]))
+    return digest(("table figures", [identities[role] for role in ordered]))
+
+
 def review_source(task, paths):
-    target = required_review_role(task, paths)
-    return digest((target, sorted((role, image_identity(source_stamp(path))) for role, path in paths.items())))
+    identities = {role: image_identity(source_stamp(path)) for role, path in paths.items()}
+    if task["kind"] == "figure" and "paths" not in task:
+        revision = table_figure_revision(identities)
+        stable, original = task.get("legacy_figure_revision", (None, None))
+        return original if revision == stable else revision
+    return digest((required_review_role(task, paths), sorted(identities.items())))
+
+
+def preserve_table_figure_revisions(con, catalog, versioned):
+    """Retain an exact legacy revision, including its retry receipts, across slot changes."""
+    # Pin the original match once. Other historical layouts must stay archived
+    # even if a reviewer later clears the decision or removes a column.
+    aliases = {case: (stable, original) for case, stable, original in con.execute(
+        "SELECT id,stable,original FROM table_figure_revisions WHERE dataset=?", (catalog.namespace,))}
+    for case_id in versioned.intersection(catalog.cases) - aliases.keys():
+        task, item = catalog.cases[case_id]
+        if task["kind"] != "figure":
+            continue
+        assets = item["assets"]
+        identities = {role: image_identity(source_stamp(catalog.assets[asset])) for role, asset in assets.items()}
+        original = digest((required_review_role(task, assets), sorted(identities.items())))
+        matched = con.execute("SELECT 1 FROM review_versions WHERE dataset=? AND id=? AND revision=?",
+                              (catalog.namespace, case_id, original)).fetchone()
+        # An unknown prior layout is history, even if its slot numbers later
+        # come back. Remember the non-match before accepting a new decision.
+        aliases[case_id] = (table_figure_revision(identities), original) if matched else (None, None)
+        con.execute("INSERT INTO table_figure_revisions VALUES(?,?,?,?)",
+                    (catalog.namespace, case_id, *aliases[case_id]))
+    for case_id in aliases.keys() & catalog.cases.keys():
+        if aliases[case_id][0] is not None:
+            task, item = catalog.cases[case_id]
+            catalog.cases[case_id] = ({**task, "legacy_figure_revision": aliases[case_id]}, item)
 
 
 def migrate_reference_reviews(con, catalog, recorded):
@@ -110,7 +147,7 @@ def check_review_image(stamp):
     else:
         if path.suffix.lower() == ".png":
             if not png_ok(path):
-                raise ValueError("Incomplete or invalid PNG image")
+                raise ValueError("Incomplete, invalid or oversized PNG image")
         else:
             with Image.open(path) as image:
                 image.verify()
@@ -147,7 +184,6 @@ def review_record(status="Unreviewed", reason="", notes="", evidence=None, ratin
 
 def migrate_table_reviews(con, catalog):
     """Move only attributable legacy reviews. Keep held records for recovery."""
-    con.execute("BEGIN IMMEDIATE")
     con.execute("""CREATE TABLE IF NOT EXISTS held_table_reviews
                 (dataset TEXT, id TEXT, status TEXT, reason TEXT, notes TEXT)""")
     namespace = catalog.namespace
@@ -157,6 +193,10 @@ def migrate_table_reviews(con, catalog):
                     ((namespace, "observation", key) for key in catalog.colliding_anchors))
     retired = {row[0] for row in con.execute(
         "SELECT key FROM table_review_collisions WHERE dataset=? AND kind='observation'", (namespace,))}
+    migrated = {catalog.observation_anchors[i] for i, old in catalog.former_path_keys.items() if old in retired}
+    con.executemany("INSERT OR IGNORE INTO table_review_collisions VALUES(?,?,?)",
+                    ((namespace, "observation", key) for key in migrated))
+    retired.update(migrated)
     catalog.retire_colliding_anchors(retired)
     con.executemany("INSERT OR IGNORE INTO table_review_collisions VALUES(?,?,?)",
                     ((namespace, "case", key) for key in catalog.ambiguous_review_ids))
@@ -205,7 +245,24 @@ def migrate_table_reviews(con, catalog):
     for old in held | retired_cases | withheld:
         catalog.legacy_aliases.pop(old, None)
     held_count, = con.execute("SELECT COUNT(*) FROM held_table_reviews WHERE dataset=?", (namespace,)).fetchone()
+    con.execute("""CREATE TABLE IF NOT EXISTS table_figure_revisions
+                (dataset TEXT, id TEXT, stable TEXT, original TEXT, PRIMARY KEY(dataset,id))""")
     versioned = {row[0] for row in con.execute("SELECT DISTINCT id FROM review_versions WHERE dataset=?", (namespace,))}
+    # A formerly unnormalized "scan" path is safe to migrate only if the
+    # canonical case has no prior decisions (including a deliberate clear).
+    # Keep all source revisions so a replaced image still needs a new review.
+    for old in versioned & catalog.path_aliases.keys():
+        current = catalog.path_aliases[old]
+        if old not in catalog.legacy_aliases or current not in catalog.cases or current in versioned:
+            continue
+        if con.execute("SELECT 1 FROM review_case_identities WHERE dataset=? AND id=?",
+                       (namespace, current)).fetchone():
+            continue
+        for table in ("review_versions", "review_case_identities", "table_figure_revisions"):
+            con.execute(f"UPDATE {table} SET id=? WHERE dataset=? AND id=?", (current, namespace, old))
+        versioned.remove(old)
+        versioned.add(current)
+    preserve_table_figure_revisions(con, catalog, versioned)
     # Backfill only versioned IDs that still have a unique current match.
     # Unattributed legacy records must remain unknown.
     remember_review_identities(con, namespace, catalog.cases, versioned)
@@ -237,7 +294,8 @@ def create_catalog_app(catalog, state, cache_dir, *, task_names=None):
     sources = workspace_tables(catalog)
     table_choices, table_aliases = group_table_choices(catalog, sources)
     named_tables = getattr(catalog, "named_tables", {})
-    metrics = MetricJobs(catalog, Path(cache_dir).resolve())
+    cache_dir = resolve_path(cache_dir)
+    metrics = MetricJobs(catalog, cache_dir)
     # Put the scan-level measurements next to the original visit table.
     choices = list(named_tables)
     for task, name in metrics.by_task.items():
@@ -253,6 +311,10 @@ def create_catalog_app(catalog, state, cache_dir, *, task_names=None):
         for task in table.tasks:
             table_aliases.setdefault(task, table.name)
     sources.update({name: table.spec for name, table in named_tables.items()})
+    # A port can be reused for the same scans with a different review store.
+    # Resolve once so the database and the browser both follow the same root.
+    state = resolve_path(state)
+    catalog.review_state = state
     scope = workspace_key(catalog)
     table_paths = {name: catalog.root / spec["file"] for name, spec in sources.items()}
     if standalone:
@@ -266,11 +328,13 @@ def create_catalog_app(catalog, state, cache_dir, *, task_names=None):
         assert_current_source()
         return result
 
-    cache = Cache(Path(cache_dir).resolve())
-    state = Path(state)
+    cache = Cache(cache_dir)
     state.mkdir(parents=True, exist_ok=True)
     db = state / "reviews.sqlite"
-    with closing(sqlite3.connect(db)) as con:
+    with closing(sqlite3.connect(db, timeout=10)) as con:
+        # Concurrent launches share this state directory. Lock before
+        # inspecting the schema so each upgrade and its backfill run once.
+        con.execute("BEGIN IMMEDIATE")
         con.execute("""CREATE TABLE IF NOT EXISTS reviews
                     (dataset TEXT, id TEXT, status TEXT, reason TEXT, notes TEXT,
                      PRIMARY KEY(dataset,id))""")
@@ -283,7 +347,6 @@ def create_catalog_app(catalog, state, cache_dir, *, task_names=None):
         if standalone:
             migrate_table_reviews(con, catalog)
         else:
-            con.execute("BEGIN IMMEDIATE")
             # Backfill known identities for reviews saved by earlier versions.
             recorded = [row[0] for row in con.execute(
                 "SELECT id FROM review_versions WHERE dataset=? UNION SELECT id FROM reviews WHERE dataset=?",
@@ -939,8 +1002,13 @@ def create_catalog_app(catalog, state, cache_dir, *, task_names=None):
                 add(id, revision, record["status"], record["reason"], record["notes"],
                     json.dumps(record["evidence"]) if "evidence" in record else "",
                     json.dumps(record["ratings"]) if "ratings" in record else "")
-        return Response(out.getvalue(), mimetype="text/csv", headers={
-            "Content-Disposition": "attachment; filename=voxelqc_review_history.csv"})
+        return review_csv(out, "voxelqc_review_history.csv")
+
+    def review_csv(out, filename):
+        # Older reviews may contain unpaired surrogate escapes in their JSON.
+        # Make these visible in both downloads without changing the saved text.
+        return Response(out.getvalue().encode("utf-8", errors="backslashreplace"), mimetype="text/csv",
+                        headers={"Content-Disposition": f"attachment; filename={filename}"})
 
     @app.put("/api/review/<id>")
     def review(id):
@@ -953,6 +1021,9 @@ def create_catalog_app(catalog, state, cache_dir, *, task_names=None):
         operation = row.get("operation_id")
         if "operation_id" in row and (not isinstance(operation, str) or not 1 <= len(operation) <= 128):
             abort(400, "Invalid review operation ID.")
+        if "queue_revision" in row and (not isinstance(row["queue_revision"], str)
+                                        or not isinstance(row.get("queue_task", ""), str)):
+            abort(400, "Invalid review queue identifiers.")
         writes_review = "status" in row
         writes_ratings = "ratings" in row
         if writes_review:
@@ -968,6 +1039,10 @@ def create_catalog_app(catalog, state, cache_dir, *, task_names=None):
         for key, value in details.items():
             if not isinstance(value, str):
                 abort(400, "Review reason and notes must be text.")
+            try:
+                value.encode("utf-8")
+            except UnicodeEncodeError:
+                abort(400, f"Review {key} must contain valid Unicode text.")
             if len(value) > REVIEW_NOTE_LIMIT:
                 abort(400, f"Shorten the review {key} to {REVIEW_NOTE_LIMIT:,} characters or fewer.")
         if row.get("evidence") is not None:
@@ -991,7 +1066,13 @@ def create_catalog_app(catalog, state, cache_dir, *, task_names=None):
                 # The receipt and mutation commit atomically. A lost reply can
                 # be retried after a restart or another reviewer clearing it.
                 receipt = (catalog.namespace, operation)
-                fingerprint = digest((id, revision, row))
+                try:
+                    fingerprint = digest((id, revision, row))
+                except UnicodeEncodeError:
+                    # A correction can echo an old unpaired surrogate in
+                    # "expected". Keep existing receipts stable and distinguish
+                    # that character from a literal backslash escape.
+                    fingerprint = digest((id, revision, json.dumps(row, sort_keys=True)))
                 previous = con.execute("SELECT fingerprint FROM review_operations WHERE dataset=? AND operation=?",
                                        receipt).fetchone()
                 if previous:
@@ -1040,7 +1121,8 @@ def create_catalog_app(catalog, state, cache_dir, *, task_names=None):
                         if type(frame) is not int:
                             abort(400, "The reviewed frame must be an integer.")
                         check_review_volume(version(target), frame)
-                except (ValueError, OSError, EOFError, nibabel.filebasedimages.ImageFileError) as exc:
+                except (ValueError, OSError, EOFError, Image.DecompressionBombError,
+                        nibabel.filebasedimages.ImageFileError) as exc:
                     abort(422, f"The required review image cannot be loaded. {exc}")
             evidence = desired.get("evidence")
             if evidence is not None and (evidence != current.get("evidence") or
@@ -1090,5 +1172,5 @@ def create_catalog_app(catalog, state, cache_dir, *, task_names=None):
                 writer.writerow(spreadsheet_row(row))
         assert_current_source()
         assert_current_bindings()
-        return Response(out.getvalue(), mimetype="text/csv", headers={"Content-Disposition": "attachment; filename=voxelqc_reviews.csv"})
+        return review_csv(out, "voxelqc_reviews.csv")
     return app

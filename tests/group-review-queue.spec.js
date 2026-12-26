@@ -33,6 +33,27 @@ test("exact identifier filters distinguish whitespace and inspection-only rows c
   await expect(button(page, "Start review queue")).toBeEnabled();
 });
 
+test("queue CSV escapes unpaired surrogates in old reviews without changing valid Unicode", async ({page, request}) => {
+  const {rows} = await (await request.get("/api/group/table?task=Group+QC")).json();
+  const first = rows[0];
+  await page.route("**/api/group/queue?*", async route => {
+    const response = await route.fetch();
+    const payload = await response.json();
+    // Old reviews can still contain escaped UTF-16 code units rejected by new saves.
+    payload.reviews[first.case_id] = {status:"Flagged", reason:"🧠\udfff", notes:"=旧,\n\"é\"\ud800🧠"};
+    await route.fulfill({response, json:payload});
+  });
+  await page.goto(groupURL);
+  await page.getByText("Build a review queue", {exact:true}).click();
+  await page.locator("#queue-column").selectOption("subject");
+  await page.locator("#queue-value").fill(first.values.subject);
+  await button(page, "Apply filter").click();
+  const pending = page.waitForEvent("download");
+  await button(page, "Export queue CSV").click();
+  const csv = await readFile(await (await pending).path(), "utf8");
+  expect(csv).toContain('"Flagged","🧠\\udfff","\'=旧,\n""é""\\ud800🧠"');
+});
+
 test("a numeric queue limits navigation and exports the selected reviews", async ({page, request}) => {
   await page.setViewportSize({width: 390, height: 760});
   const {rows} = await (await request.get("/api/group/table?task=Group+QC")).json();

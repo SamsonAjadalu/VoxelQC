@@ -85,6 +85,32 @@ def test_repeated_placeholder_and_missing_files(data):
 
 
 @pytest.mark.parametrize("inventory", [False, True])
+def test_fixed_reference_alias_never_becomes_a_case(tmp_path, inventory, monkeypatch):
+    # On a case-sensitive volume the two spellings can be distinct scans.
+    template = tmp_path / "Template.nii"
+    template.touch()
+    fixed = tmp_path / "template.nii"
+    fixed.touch(exist_ok=True)
+    (tmp_path / "001.nii").touch()
+    distinct = not template.samefile(fixed)
+    config = tmp_path / "workspace.yaml"
+    config.write_text(("dataset: {inventory: paths.txt}\n" if inventory else "") + """tasks:
+  Anatomy:
+    images:
+      scan: {name: Scan, path: "{subject}.nii"}
+      ref: {name: Reference, path: template.nii}
+""")
+    if inventory:
+        # An explicit inventory is authoritative and must not probe either file.
+        (tmp_path / "paths.txt").write_text("001.nii\nTemplate.nii\ntemplate.nii\n")
+        monkeypatch.setattr(Path, "samefile", lambda *_: pytest.fail("Probed inventoried file"))
+    catalog = Catalog(config)
+    cases = catalog.tasks["Anatomy"]["cases"]
+    assert [case["key"][0] for case in cases] == (["001", "Template"] if distinct or inventory else ["001"])
+    assert any("fixed reference" in warning for warning in catalog.warnings)
+
+
+@pytest.mark.parametrize("inventory", [False, True])
 @pytest.mark.parametrize("same_slot", [False, True])
 def test_one_file_cannot_represent_two_incompatible_case_ids(tmp_path, inventory, same_slot):
     path = tmp_path / "sub-001" / "scan.png"
@@ -102,6 +128,26 @@ def test_one_file_cannot_represent_two_incompatible_case_ids(tmp_path, inventory
         (tmp_path / "files.txt").write_text("sub-001/scan.png\n")
     with pytest.raises(ValueError, match="different case identifiers"):
         Catalog(config)
+
+
+@pytest.mark.parametrize("use_inventory", [False, True])
+@pytest.mark.parametrize("anchored", [False, True])
+def test_adjacent_placeholders_use_same_capture_rules_as_inventory(tmp_path, use_inventory, anchored):
+    from voxelqc.catalog import FileInventory
+    path = tmp_path / "001/00102.nii.gz"
+    path.parent.mkdir()
+    path.touch()
+    inventory = None
+    if use_inventory:
+        listing = tmp_path / "inventory.txt"
+        listing.write_text("001/00102.nii.gz\n")
+        inventory = FileInventory(listing)
+    if anchored:
+        assert discover(tmp_path, "{subject}/{subject}{run}.nii.gz", inventory=inventory) == {
+            ("001", "", "02"): path}
+    else:
+        with pytest.raises(ValueError, match="ambiguous case identifiers"):
+            discover(tmp_path, "001/{subject}{run}.nii.gz", inventory=inventory)
 
 
 @pytest.mark.parametrize("use_inventory", [False, True])

@@ -713,7 +713,7 @@ class LocalShell:
         return result
 
 
-def test_dataset_spelling_preserves_existing_review_history(tmp_path, capsys):
+def test_dataset_spelling_preserves_existing_review_history(tmp_path, capsys, monkeypatch):
     home = tmp_path / "home"
     data = tmp_path / "reviewer's scans"
     data.mkdir()
@@ -744,6 +744,21 @@ def test_dataset_spelling_preserves_existing_review_history(tmp_path, capsys):
     assert "Multiple review histories" in capsys.readouterr().err
     with pytest.raises(remote.RemoteError, match="original dataset.root spelling"):
         locate(base + "/./")
+    # A CLI override must select exactly the same history as the YAML path,
+    # including a trailing slash that pathlib would otherwise remove.
+    document = workspace()
+    document["dataset"]["root"] = base + "/"
+    source.write_text(yaml.safe_dump(document))
+    selected = []
+
+    def launch(settings, document, source, *, root, **kwargs):
+        selected.append(locate(remote_document(document, root)["dataset"]["root"]))
+
+    monkeypatch.setattr(remote, "launch_remote", launch)
+    for args in ([], ["--root", base], ["--root", base + "/"], ["--root=" + base + "/"]):
+        monkeypatch.setattr(sys, "argv", ["voxelqc", str(source), *args])
+        cli.main()
+    assert selected == [legacy, state, legacy, legacy]
     assert legacy_file.read_bytes() == b"old history" and current_file.read_bytes() == b"other history"
     assert locate(str(tmp_path)) not in (state, legacy)
 

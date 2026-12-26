@@ -103,6 +103,44 @@ def test_temporal_measurements_stream_frames_with_defined_missing_value_behavior
         measure("temporal", files, ["bold"], check=cancel)
 
 
+@pytest.mark.parametrize("samples,expected", [
+    ([1e16, 1., -1e16], 1 / 3),
+    ([-(2**53 - 1), .25, 2**53 - 1], 1 / 12),
+    ([1e308, 1e308, -1e308, -1e308, 5.], 1.),
+])
+@pytest.mark.parametrize("series", [False, True])
+def test_image_mean_preserves_small_residuals_after_cancellation(tmp_path, samples, expected, series):
+    path = tmp_path / "signed.nii"
+    shape = (1, 1, 1, -1) if series else (-1, 1, 1)
+    image = nib.Nifti1Image(np.asarray(samples, dtype=np.float64).reshape(shape), np.eye(4))
+    nib.save(image, path)
+    result = measure("image", {"scan":path}, ["scan"])
+    assert result["values"]["mean"] == pytest.approx(expected, rel=1e-14, abs=0)
+
+
+def test_population_std_at_float_limit_is_finite_for_each_frame_order(tmp_path):
+    limit = np.finfo(float).max
+    path = tmp_path / "bounds.nii"
+    for samples in ([limit] * 10 + [-limit] * 10, [limit, -limit] * 10):
+        image = nib.Nifti1Image(np.array(samples).reshape(1, 1, 1, 20), np.eye(4))
+        nib.save(image, path)
+        result = measure("image", {"scan": path}, ["scan"])["values"]
+        assert result["mean"] == 0
+        assert result["std"] == pytest.approx(limit, rel=1e-14)
+
+
+@pytest.mark.parametrize("sign", [1, -1])
+def test_iqr_keeps_fractional_gap_between_large_quartiles(tmp_path, sign):
+    x = 2**52
+    values = sign * np.array([0, x, x, x, x, x + 1, x + 1], dtype=np.float64)
+    path = tmp_path / "cluster.nii"
+    nib.save(nib.Nifti1Image(values.reshape(-1, 1, 1), np.eye(4)), path)
+    result = measure("image", {"scan":path}, ["scan"])
+    # The two quartiles lie at x and x + 1/2, whose difference is representable.
+    assert result["values"]["iqr"] == 0.5
+    assert result["values"]["median"] == sign * x
+
+
 @pytest.mark.parametrize("pair", [
     [2**52, 2**52 + 1], [1., np.nextafter(1., 2.)], [1e225, 2e225], [1e-225, 2e-225],
 ])
@@ -151,6 +189,37 @@ def test_tsnr_counts_distinct_time_series_across_float64_range(tmp_path):
     result = measure("temporal", {"scan": path}, ["scan"])["values"]
     assert result["tsnr_voxels"] == 6
     assert result["mean_tsnr"] == pytest.approx(np.sqrt(2))
+
+
+@pytest.mark.parametrize("order", [[0, 1, 2], [0, 2, 1]])
+def test_signed_tsnr_is_independent_of_voxel_and_frame_order(tmp_path, order):
+    x = float(2**52)
+    # Opposite voxel ratios cancel, leaving one third of the middle tSNR.
+    pairs = np.array([[x, x + 1], [0., 1.], [-x, -x - 1]])[order]
+    residual = np.array([1e16, 1., -1e16])[order]
+    extreme = np.array([1e308, 1., -1e308])[order]
+    for values, expected in [(pairs.reshape(3, 1, 1, 2), 1 / (3 * np.sqrt(2))),
+                             (residual.reshape(1, 1, 1, 3), 1 / (3 * 1e16)),
+                             (extreme.reshape(1, 1, 1, 3), (1 / 3) / 1e308)]:
+        path = tmp_path / f"series-{values.size}.nii"
+        nib.save(nib.Nifti1Image(values, np.eye(4)), path)
+        result = measure("temporal", {"scan": path}, ["scan"])["values"]
+        assert result["tsnr_voxels"] == len(values)
+        assert result["mean_tsnr"] == pytest.approx(expected, rel=1e-13, abs=0)
+
+
+@pytest.mark.parametrize("offset", [0, 1])
+def test_signed_tsnr_preserves_fractional_offsets_before_voxel_averaging(tmp_path, offset):
+    x = float(2**52 + offset)
+    pairs = [[x, x + 1], [-x - 1, -x - 2]]
+    # Each sample deviation is sqrt(1/2). The mean of the voxel means is -1/2.
+    opposite = [[x, x + 1, x + 2, x + 3], [-x - 3, -x, -x - 1, -x - 2]]
+    for samples, expected in [(pairs, -1 / np.sqrt(2)), (opposite, 0.)]:
+        path = tmp_path / "series.nii"
+        nib.save(nib.Nifti1Image(np.array(samples).reshape(2, 1, 1, -1), np.eye(4)), path)
+        result = measure("temporal", {"scan": path}, ["scan"])["values"]
+        assert result["tsnr_voxels"] == 2
+        assert result["mean_tsnr"] == pytest.approx(expected, abs=1e-14)
 
 
 def test_streaming_rms_and_frame_average_can_survive_overflowing_intermediates(tmp_path):

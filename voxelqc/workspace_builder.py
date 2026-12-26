@@ -22,7 +22,7 @@ from werkzeug.exceptions import HTTPException
 from .builder_options import (metadata_draft, metric_definitions, rating_definitions, recorded_criteria,
                               suggest_identifiers, table_draft, table_headers, target_scales, task_options_draft,
                               update_legacy_table, update_metadata)
-from .catalog import Catalog, digest, source_stamp
+from .catalog import Catalog, digest, resolve_path, source_stamp
 from .config import FIGURE_SUFFIXES, IDS, TOKEN, VOLUME_SUFFIXES
 from .group_workspace import GroupExplorer, workspace_key
 from .pipeline_flags import workspace_flags
@@ -41,8 +41,15 @@ FILE_ENTITY = re.compile(r"(^|_)(sub|ses|run)-([A-Za-z0-9+]+)(?=[_.]|$)")
 BARE_ID = re.compile(r"(?=.*[0-9])[A-Za-z0-9][A-Za-z0-9+.-]*$")
 
 
+def user_path(path):
+    try:
+        return Path(path).expanduser()
+    except RuntimeError as exc:
+        raise ValueError(f"Cannot expand {path}: {exc}") from exc
+
+
 def directory(path):
-    root = Path(text(path, "Folder")).expanduser().resolve()
+    root = resolve_path(user_path(text(path, "Folder")))
     if not root.is_dir():
         raise ValueError(f"Folder does not exist: {root}")
     return root
@@ -407,7 +414,7 @@ def task_document(definition, name, original, previous, scales):
         seen.add(key)
         old_row, role, old_spec = old_rows.get(key, ({}, None, {}))
         kind = row.get("kind")
-        if kind not in {"image", "figure"} or (old_row and kind != old_row["kind"]):
+        if kind not in ("image", "figure") or (old_row and kind != old_row["kind"]):
             raise ValueError(f"{name}: invalid file type")
         label = draft_name(row.get("name"), old_row.get("name"), "Image or figure name")
         spec = deepcopy(old_spec)
@@ -544,7 +551,7 @@ def workspace_document(data, edit=None, *, state=None):
     else:
         update_metadata(document, data.get("metadata", edit.draft.get("metadata", []) if edit else []), task_names)
     if not edit or (root_changed and
-                    (edit.catalog.config.parent / document.get("dataset", {}).get("root", ".")).resolve() != root):
+                    resolve_path(edit.catalog.config.parent / document.get("dataset", {}).get("root", ".")) != root):
         document.setdefault("dataset", {})["root"] = str(root)
     return document, bindings
 
@@ -913,8 +920,15 @@ class WorkspaceBuilder:
             children = []
             with os.scandir(root) as entries:
                 for entry in entries:
-                    if not entry.name.startswith(".") and entry.is_dir():
-                        children.append(entry.name)
+                    if entry.name.startswith("."):
+                        continue
+                    try:
+                        if entry.is_dir():
+                            children.append(entry.name)
+                    except OSError as exc:
+                        # An inaccessible link must not hide its siblings.
+                        if exc.errno not in (errno.ELOOP, errno.EACCES, errno.EPERM, errno.ENOENT):
+                            raise
             return jsonify(path=str(root), parent=str(root.parent), names=sorted(children, key=str.casefold)[:2000],
                            count=len(children))
 
@@ -1018,8 +1032,8 @@ class WorkspaceBuilder:
                 if self.edit is not None:
                     destination, url = self.save_edit(document, prior.root, signature, names)
                     return jsonify(path=str(destination), url=url)
-                destination = Path(text(data.get("path"), "Save path")).expanduser().absolute()
-                destination = destination.parent.resolve() / destination.name
+                destination = user_path(text(data.get("path"), "Save path")).absolute()
+                destination = resolve_path(destination.parent) / destination.name
                 expected = save_yaml(destination, yaml_text(document))
                 try:
                     opened = self.open_saved(destination, prior.root, signature, expected)

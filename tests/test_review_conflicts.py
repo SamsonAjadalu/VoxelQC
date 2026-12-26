@@ -2,7 +2,9 @@ import csv
 import io
 import json
 import shutil
+import sqlite3
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 from threading import Barrier
 
@@ -12,6 +14,75 @@ from PIL import Image
 
 from voxelqc.server import create_app
 from review_client import put_current_review
+
+
+def standalone_review(tmp_path):
+    Image.new("RGB", (2, 2), "red").save(tmp_path / "a.png")
+    table = tmp_path / "group.csv"
+    table.write_text("subject,image\n001,a.png\n")
+    client = create_app(table, None, tmp_path / "state", tmp_path / "cache").test_client()
+    case, = client.get("/api/workspace").json["tasks"][0]["cases"]
+    return client, "/api/review/" + case["id"]
+
+
+def test_review_queue_rejects_malformed_identifiers_without_saving(tmp_path):
+    client, url = standalone_review(tmp_path)
+    queue = client.get("/api/group/table").json["table_revision"]
+    for task, revision in [(["Merged"], queue), ({"task": "Merged"}, queue), ([], queue), ("", [queue])]:
+        response = client.put(url, json={"status": "Flagged", "queue_task": task, "queue_revision": revision})
+        assert response.status_code == 400 and response.json["error"]
+        assert client.get(url + "/context").json["record"] is None
+    assert client.put(url, json={"status": "Flagged", "queue_task": "", "queue_revision": queue}).status_code == 200
+
+
+def test_review_text_rejects_unpaired_surrogates_and_exports_valid_unicode(tmp_path):
+    client, url = standalone_review(tmp_path)
+    flag = {"status": "Flagged", "reason": "動き", "notes": "🧠, reçu\n第2行"}
+    saved = client.put(url, json=flag)
+    assert saved.status_code == 200 and saved.json == flag
+    for field, text in (("notes", "bad\ud800"), ("reason", "\udfff")):
+        rejected = client.put(url, json={**flag, field: text})
+        assert rejected.status_code == 400 and rejected.json["error"]
+        assert client.get(url + "/context").json["record"] == flag
+    row, = csv.DictReader(io.StringIO(client.get("/api/export.csv").text))
+    assert {key: row[key] for key in flag} == flag
+
+
+def test_unpaired_surrogates_in_old_reviews_do_not_block_current_or_history_csv(tmp_path):
+    client, url = standalone_review(tmp_path)
+    assert client.put(url, json={"status": "Flagged"}).status_code == 200
+    # Earlier builds could store unpaired UTF-16 code units as JSON escapes.
+    raw = json.dumps({"status": "Flagged", "reason": "🧠\udfff", "notes": "=old\ud800\n測定"})
+    with closing(sqlite3.connect(tmp_path / "state" / "reviews.sqlite")) as con:
+        with con:
+            con.execute("UPDATE review_versions SET record=?", (raw,))
+        for endpoint in ("/api/export.csv", "/api/review-history.csv"):
+            if endpoint == "/api/review-history.csv":
+                Image.new("RGB", (2, 2), "blue").save(tmp_path / "a.png")
+            response = client.get(endpoint)
+            assert response.status_code == 200
+            row, = csv.DictReader(io.StringIO(response.text))
+            assert row["reason"] == "🧠\\udfff" and row["notes"] == "'=old\\ud800\n測定"
+            assert con.execute("SELECT record FROM review_versions").fetchall() == [(raw,)]
+
+
+def test_conditional_save_can_correct_an_old_unpaired_surrogate_and_retry(tmp_path):
+    client, url = standalone_review(tmp_path)
+    assert client.put(url, json={"status": "Flagged"}).status_code == 200
+    legacy = {"status": "Flagged", "reason": "Other", "notes": "bad\ud800"}
+    with closing(sqlite3.connect(tmp_path / "state" / "reviews.sqlite")) as con, con:
+        con.execute("UPDATE review_versions SET record=?", (json.dumps(legacy),))
+    context = client.get(url + "/context").json
+    assert context["record"] == legacy
+    corrected = {**legacy, "notes": "corrected 🧠"}
+    update = {**corrected, "expected": context["record"], "operation_id": "repair",
+              "review_revision": context["revision"]}
+    for _ in range(2):
+        response = client.put(url, json=update)
+        assert response.status_code == 200 and response.json == corrected
+    assert client.get(url + "/context").json["record"] == corrected
+    changed = {**update, "expected": {**legacy, "notes": "bad\\ud800"}}
+    assert client.put(url, json=changed).status_code == 409
 
 
 def test_reviews_reject_a_stale_browser_workspace_and_allow_its_own_restart(data, tmp_path):
@@ -43,6 +114,27 @@ def test_reviews_reject_a_stale_browser_workspace_and_allow_its_own_restart(data
     revision = original.get(review + "/context", headers=scope).json["revision"]
     assert restarted.put(review, headers=scope, json={"status": "Passed", "review_revision": revision}).status_code == 200
     assert restarted.get("/api/export.csv", headers=scope).status_code == 200
+
+
+def test_reviewer_state_is_part_of_the_browser_workspace(tmp_path):
+    original, url = standalone_review(tmp_path)
+    model = original.get("/api/workspace").json
+    headers = {"X-VoxelQC-Workspace": model["workspace_key"], "Sec-Fetch-Site":"same-origin"}
+    revision = original.get(url + "/context", headers=headers).json["revision"]
+    edit = {"status":"Flagged", "notes":"First reviewer", "review_revision":revision}
+    table = tmp_path / "group.csv"
+    other = create_app(table, None, tmp_path / "other", tmp_path / "cache").test_client()
+    assert other.put(url, headers=headers, json=edit).status_code == 409
+    assert other.get("/api/group/table", headers=headers).status_code == 409
+    assert other.get("/api/export.csv", headers=headers).status_code == 409
+    assert other.get(url + "/context").json["record"] is None
+    alias = tmp_path / "same"
+    alias.symlink_to(tmp_path / "state", target_is_directory=True)
+    resumed = create_app(table, None, alias, tmp_path / "new-cache").test_client()
+    assert resumed.get("/api/group/table").json["workspace_key"] == model["workspace_key"]
+    assert resumed.put(url, headers=headers, json=edit).status_code == 200
+    assert original.get(url + "/context").json["record"]["notes"] == "First reviewer"
+    assert other.get(url + "/context").json["record"] is None
 
 
 def test_conditional_review_writes_are_atomic_and_retriable(data, tmp_path):

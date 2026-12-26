@@ -25,6 +25,22 @@ MASK = "sub-{subject}/ses-{session}/anat/sub-{subject}_ses-{session}_mask.nii.gz
 FIGURE = "sub-{subject}/ses-{session}/qc.png"
 
 
+def test_browse_skips_a_symlink_loop_and_rejects_it_as_the_scan_root(tmp_path):
+    (tmp_path / "valid").mkdir()
+    (tmp_path / "alias").symlink_to("valid", target_is_directory=True)
+    loop = tmp_path / "circular"
+    loop.symlink_to(loop.name, target_is_directory=True)
+    builder = WorkspaceBuilder(tmp_path, tmp_path / "state", tmp_path / "cache")
+    client = builder.builder.test_client()
+    headers = {"X-VoxelQC-Builder":builder.token}
+    folders = client.get("/api/builder/folders", headers=headers)
+    assert folders.status_code == 200
+    assert folders.json["names"] == ["alias", "valid"]
+    response = client.post("/api/builder/discovery", headers=headers, json={"root":str(loop)})
+    assert response.status_code == 422
+    assert loop.name in response.json["error"]
+
+
 def test_preview_reports_skipped_scope_and_detects_same_path_replacements(tmp_path):
     root = tmp_path / "dataset"
     for name in ("001", ".hidden"):
@@ -368,6 +384,12 @@ def test_builder_previews_exact_cases_without_overwriting_and_opens_saved_yaml(t
     save = {"token":preview["token"], "path":str(destination)}
     assert client.post("/api/builder/save", headers=headers, json=save).status_code == 422
     assert destination.read_text() == "existing file"
+    loop = tmp_path / "circular"
+    loop.symlink_to(loop.name, target_is_directory=True)
+    for path in (str(loop / "out.yaml"), "~voxelqc-user-that-does-not-exist/out.yaml"):
+        response = client.post("/api/builder/save", headers=headers, json={**save, "path":path})
+        assert response.status_code == 422
+        assert "error" in response.json
     destination = tmp_path / "new.yaml"
     save["path"] = str(destination)
     # A file added after preview changes the case/layer match.
@@ -1180,6 +1202,8 @@ def test_edit_legacy_task_table_alongside_named_tables_retains_columns(tmp_path)
 
 
 @pytest.mark.parametrize("field, entry", [
+    ("files", {"key":"1", "name":"Scan", "path":RAW, "kind":["image"]}),
+    ("files", {"key":"1", "name":"Figure", "path":FIGURE, "kind":{"type":"figure"}}),
     ("metadata", {"file":"table.csv", "name":"Quality", "subject_column":"absent"}),
     ("metadata", {"file":"table.csv", "name":"Quality", "subject_column":"id", "session_column":"id"}),
     ("metadata", {"file":"table.csv", "name":"Quality", "subject_column":"id", "tasks":[]}),

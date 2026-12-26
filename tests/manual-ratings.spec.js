@@ -67,6 +67,33 @@ test("manual ratings stay with each case and review decisions remain independent
   expect(exported).toContain("rating.motion.score,rating.motion.label,rating.confidence.score,rating.coverage.label");
 });
 
+test("open ratings stay in reach when a pending scan finishes loading", async ({page, request}) => {
+  const workspace = await (await request.get("/api/workspace")).json();
+  const [first] = workspace.tasks.find(task => task.name === "Manual ratings").cases;
+  await page.setViewportSize({width:390, height:844});
+  let resume;
+  const pending = new Promise(resolve => { resume = resolve; });
+  await page.route("**/api/mosaic/**", async route => {
+    await pending;
+    await route.continue();
+  });
+  const fields = page.locator("#rating-settings .rating-fields");
+  async function fits() {
+    const bounds = await fields.boundingBox();
+    return Boolean(bounds && bounds.x >= 0 && bounds.x + bounds.width <= 390);
+  }
+  try {
+    await page.goto(`/?case=${first.id}`);
+    await page.locator("#rating-settings summary").click();
+    await expect(page.locator("#pass-review")).toBeDisabled();
+    await expect.poll(fits).toBe(true);
+  } finally {
+    resume();
+  }
+  await expect(page.locator("#pass-review")).toBeEnabled();
+  await expect.poll(fits).toBe(true);
+});
+
 test("optional ratings open over the scan and fit a narrow viewport", async ({page}) => {
   const toolbar = page.locator("#case-toolbar");
   const summary = toolbar.locator("#rating-settings summary");

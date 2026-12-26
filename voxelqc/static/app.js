@@ -642,10 +642,14 @@ function mergeSavedFlag(c, saved, submitted) {
   if (draft) {
     const next = {...draft, expected:{...draft.expected}};
     for (const key of ["reason", "notes"]) {
-      if (draft[key] === draft.expected[key]) {
+      // Returning to the original value while our PUT is in flight is an
+      // edit too. Advance its baseline without adopting the outgoing value.
+      if (Object.hasOwn(submitted, key)) {
+        // A replay can return a different reviewer's later edit. Only
+        // acknowledge our own value so the next save checks for conflicts.
+        next.expected[key] = submitted[key];
+      } else if (draft[key] === draft.expected[key]) {
         next[key] = next.expected[key] = saved[key];
-      } else if (saved[key] === submitted[key]) {
-        next.expected[key] = saved[key];
       }
     }
     setFlagDraft(c, sameFlagDetails(next, saved) ? null : next);
@@ -823,8 +827,6 @@ function showReviewConflict(c, taskName, record, expected, current) {
   $("pending-review-" + key)?.remove();
   const reviewTask = model.tasks.find(entry => entry.name === taskName);
   const proposed = { ...current, ...record };
-  for (const key of ["reason", "notes"])
-    if (record[key] === expected[key]) proposed[key] = current[key];
   const changedRatings = Object.keys(record.ratings ?? {});
   if (changedRatings.length) proposed.ratings = {...current.ratings, ...record.ratings};
   function describe(title, r) {
@@ -877,7 +879,7 @@ async function persist(c, record, taskName, expected, contextPromise, operationI
     context = await contextPromise;
     if (!context) throw new Error("Reopen the case to check the current review inputs.");
     if (context.revision !== c.reviewContext?.revision || reviewIntents.get(key) !== record) return;
-    activeReviewSave = {key};
+    activeReviewSave = {key, record, expected, revision:context.revision};
     const response = await fetchForWorkspace("/api/review/" + c.id, {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
@@ -1018,12 +1020,18 @@ function clearReviewIntent(key) {
   }
   updateUnsavedCount();
 }
+function pendingSave(c, key, expected) {
+  const active = activeReviewSave;
+  if (active?.key !== key || active.revision !== c.reviewContext?.revision || !reviewIntents.has(key)) return;
+  if (expected && (expected.status !== active.expected.status || !sameFlagDetails(expected, active.expected))) return;
+  return active;
+}
 function save(c, record, taskName = task.name, expected, contextPromise = c.reviewContextPending, operationId = crypto.randomUUID()) {
   const key = intentKey(c, record);
   const queued = reviewIntents.get(key);
   // Keep the click-time baseline even when superseding an unsent edit. Only
   // an actual write to this same control can advance it while we wait.
-  const previous = !expected && queued && activeReviewSave?.key === key ? activeReviewSave : undefined;
+  const previous = pendingSave(c, key, expected);
   expected ??= model.reviews[c.id] || emptyReview();
   if (queued?.status === "Flagged" && record.status === "Flagged" &&
       Object.hasOwn(queued, "evidence") && !Object.hasOwn(record, "evidence") && !$("review-error-" + c.id))
@@ -1107,7 +1115,7 @@ function toggleReviewStatus(c, selected) {
   else {
     const record = { ...(failed ? {} : intended), status:next };
     if (next !== "Flagged") delete record.evidence;
-    if (next === "Flagged" && (mosaicEvidence || (!record.evidence && !model.reviews[c.id]?.evidence))) {
+    if (next === "Flagged") {
       const evidence = captureEvidence();
       if (evidence) record.evidence = evidence;
     }
@@ -1373,6 +1381,7 @@ function review() {
   const keepDetails = sameCase && editing && item && status(item) === "Flagged";
   const previousDetailsOpen = sameCase && !editing && flags.firstElementChild?.open;
   bar.replaceChildren();
+  $("review-readiness")?.remove();
   if (!keepDetails) flags.replaceChildren();
   const criteria = c && task.scope === "case" ? task.options.ratings ?? [] : [];
   const ratings = Object.assign(Object.create(null), model.reviews[c?.id]?.ratings);
@@ -1396,8 +1405,10 @@ function review() {
     pass,
     flag,
   );
-  bar.append(el("small", "Display the required review image to pass or score this case.",
-    {id:"review-readiness", class:"muted"}), reload);
+  bar.append(reload);
+  // Keep the loading notice after all controls. Hiding it must not move
+  // a button between the start and end of a tap.
+  $("case-toolbar").append(el("small", "", {id:"review-readiness", class:"muted"}));
   if (c.reviewContext?.previous) {
     const archived = el("a", "Previous reviews", {
       href:reviewHistoryURL(),
@@ -1477,9 +1488,12 @@ function review() {
     updateNoteLimit();
     if (!notes.reportValidity()) return;
     const expected = flagDraft(c)?.expected ?? model.reviews[c.id];
+    // A previous save may have reached the server even if its reply was
+    // lost. Send explicit reversions so a conflict cannot look successful.
+    const pending = pendingSave(c, c.id, expected)?.record ?? reviewIntents.get(c.id);
     const patch = {status:"Flagged"};
-    if (notes.value !== expected.notes) patch.notes = notes.value;
-    if (reason.value !== expected.reason) patch.reason = reason.value;
+    if (notes.value !== expected.notes || pending?.notes !== undefined) patch.notes = notes.value;
+    if (reason.value !== expected.reason || pending?.reason !== undefined) patch.reason = reason.value;
     save(c, patch, task.name, expected);
   });
   saveDetails.dataset.saveDetails = "";
@@ -2006,10 +2020,16 @@ function bindToolbarMenus(toolbar) {
     for (const other of toolbar.querySelectorAll(openMenus)) if (menu !== other) other.open = false;
     fit(menu);
   }, true);
-  window.addEventListener("resize", () => {
+  function refitOpenMenu() {
     const menu = toolbar.querySelector(openMenus);
     if (menu) fit(menu);
-  });
+  }
+  window.addEventListener("resize", refitOpenMenu);
+  // The review notice can disappear as a scan loads, rewrapping the toolbar
+  // and moving an open menu even though the viewport hasn't changed.
+  const layout = new ResizeObserver(refitOpenMenu);
+  layout.observe(toolbar);
+  for (const section of toolbar.children) layout.observe(section);
   toolbar.addEventListener("keydown", event => {
     if (event.key !== "Escape") return;
     const menu = event.target.closest(openMenus);
@@ -2344,19 +2364,17 @@ function editSettings(visibilityOnly = false) {
   const settingsLayer = () => named && editableLayers.includes(layerChoices().selected) ? layerChoices().selected : selectedLayer();
   const showHeader = button("Show header", () => showImageHeader(settingsLayer(), showHeader));
   const resetRange = button("Reset contrast", () => {
-    if (named) {
-      const id = settingsLayer();
-      const draftLayers = {...layerSettings, [id]:{...layerSettings[id]}};
-      for (const key of ["low", "high", "signed_threshold", "signed_max"]) delete draftLayers[id][key];
-      void applySettings(changes, maskOn, resetRange, undefined, draftLayers);
-      return;
-    }
-    const role = selectedLayer();
-    const keys = role === "underlay" ? ["underlay_vmin", "underlay_vmax"]
+    const role = settingsLayer();
+    const keys = named ? ["low", "high", "signed_threshold", "signed_max"]
+      : role === "underlay" ? ["underlay_vmin", "underlay_vmax"]
       : ["vmin", "vmax", "signed_threshold", "signed_max"];
     const draft = {...changes};
-    keys.forEach(key => delete draft[key]);
-    void applySettings(draft, maskOn, resetRange, {role, keys});
+    const draftLayers = named ? {...layerSettings, [role]:{...layerSettings[role]}} : layerSettings;
+    const overrides = named ? draftLayers[role] : draft;
+    for (const key of keys) delete overrides[key];
+    const fields = named ? namedFields.filter(({id, key}) => id === role && keys.includes(key))
+      : keys.map(key => ({input:form.elements.namedItem(key), fallback:task.settings[key]}));
+    void applySettings(draft, maskOn, resetRange, {role, fields}, draftLayers);
   });
   resetRange.title = "Restore this layer’s configured intensity range";
   showHeader.type = resetRange.type = "button";
@@ -2419,7 +2437,7 @@ function editSettings(visibilityOnly = false) {
     ];
     for (const [key, title, fallback, attrs] of definitions) {
       const input = field(fields, `image.${id}.${key === "cmap" ? "layer_cmap" : key}`, title, values[key] ?? fallback, attrs);
-      namedFields.push({id, key, input});
+      namedFields.push({id, key, input, fallback});
       if (key === "opacity") input.setAttribute("aria-label", isBase ? "Underlay opacity" : "Overlay opacity");
     }
     if (!isBase) {
@@ -2431,7 +2449,7 @@ function editSettings(visibilityOnly = false) {
       namedFields.push({id, key:"signed", input:toggle});
       for (const [key, title] of [["signed_threshold", "Hide below magnitude"], ["signed_max", "Full color at magnitude"]]) {
         const input = field(options, `image.${id}.${key}`, title, values[key] ?? current[key] ?? "", numeric);
-        namedFields.push({id, key, input});
+        namedFields.push({id, key, input, fallback:current[key]});
       }
     }
   }
@@ -2571,12 +2589,11 @@ function editSettings(visibilityOnly = false) {
     const focus = form.contains(document.activeElement) ? document.activeElement : event.submitter;
     void applySettings(draft, useMask, focus, undefined, draftLayers);
   };
-  function restoreContrastFields(keys) {
-    for (const key of keys) {
-      const field = form.elements.namedItem(key);
-      if (!field) continue;
-      field.value = task.settings[key] ?? "";
-      field.dataset.initial = field.value;
+  function restoreContrastFields(fields) {
+    for (const {input, fallback} of fields) {
+      if (!input) continue;
+      input.value = fallback ?? "";
+      input.dataset.initial = input.value;
     }
   }
   async function applySettings(draft, useMask, focus, contrast, draftLayers = layerSettings) {
@@ -2601,10 +2618,10 @@ function editSettings(visibilityOnly = false) {
         prepared.set(role, result);
       }
       if (signal.aborted || !form.isConnected) return;
-      if (!named && mode === "interactive" && useMask === maskOn && volumes.length === roles.length) {
+      if ((!named || contrast) && mode === "interactive" && useMask === maskOn && volumes.length === roles.length) {
         const panes = volumes.slice();
         const validators = await Promise.all(panes.map(volume =>
-          volume.prepareDisplay(prepared.get(volume.role), contrast?.role)));
+          volume.prepareDisplay(prepared.get(volume.role), contrast?.role, draftLayers)));
         signal.throwIfAborted();
         if (same(panes, volumes) && validators.every(Boolean)) {
           const updates = validators.map((validate, index) => {
@@ -2612,8 +2629,9 @@ function editSettings(visibilityOnly = false) {
             return validate();
           });
           changes = draft;
+          layerSettings = draftLayers;
           for (const apply of updates) apply();
-          if (contrast) restoreContrastFields(contrast.keys);
+          if (contrast) restoreContrastFields(contrast.fields);
           else for (const field of form.querySelectorAll("[name]")) field.dataset.initial = field.value;
           return;
         }
@@ -2624,7 +2642,7 @@ function editSettings(visibilityOnly = false) {
       mosaicReplay = undefined;
       if (mosaicColumns() !== columns) prepared.clear();
       if (contrast) {
-        restoreContrastFields(contrast.keys);
+        restoreContrastFields(contrast.fields);
         busy(false);
         rememberImageOffsets();
         void showView(prepared, true, true);

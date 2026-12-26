@@ -16,7 +16,6 @@ import matplotlib
 
 matplotlib.use("Agg")
 
-import matplotlib.pyplot as plt
 import nibabel as nib
 import numpy as np
 from matplotlib.cm import ScalarMappable
@@ -571,6 +570,8 @@ def balanced_grid(n_views, max_columns=5):
 
 
 def compact_panels(present, shape, spacing, title, bars, column_cap=None):
+    from matplotlib import pyplot as plt
+
     # Each orientation has the same display scale in mm. Giving axes their
     # actual aspect keeps them adjacent without stretching any image plane.
     sizes = {}
@@ -769,6 +770,10 @@ def signed_mosaic_overlays(volume, window, name):
 
 def render(args, underlay, overlay, mask, views, vmin, vmax, signed_max=None, empty_overlay=False,
            stack=(), base_opacity=1, stack_notices=(), stack_status=None):
+    # Importing pyplot scans installed fonts on a cold cache. Interactive,
+    # table and builder sessions do not need the renderer until Mosaic opens.
+    from matplotlib import pyplot as plt
+
     max_columns = 5
     grouped_views = {
         orientation: [view for view in views if view.orientation == orientation]

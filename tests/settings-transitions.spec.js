@@ -85,6 +85,63 @@ test("Mosaic contrast reset keeps the rendered slice choices and unapplied setti
   expect(applied.underlay_vmin).toBeUndefined();
 });
 
+test("named Mosaic contrast reset preserves unrelated drafts and the applied slice count", async ({page}) => {
+  await openSettings(page);
+  await page.locator("#task").selectOption("Resampled layers");
+  await page.getByLabel("Choose underlay", {exact:true}).click();
+  await page.getByRole("radio", {name:"Base scan", exact:true}).click();
+  const high = page.getByRole("spinbutton", {name:"Brightest", exact:true});
+  const count = page.getByLabel("Axial slice count", {exact:true});
+  const title = page.getByLabel("Mosaic title", {exact:true});
+  await expect(high).toHaveValue("100");
+  await high.fill("75");
+  await count.fill("6");
+  await button(page, "Apply settings").click();
+  await expect(high).toHaveAttribute("data-initial", "75");
+  const applied = await copiedSettings(page);
+  expect(applied.layers.settings.anatomy.high).toBe(75);
+  await page.getByText("Options", {exact:true}).click();
+  await count.fill("8");
+  await title.fill("Unsubmitted title");
+  const reset = button(page, "Reset contrast");
+  await reset.click();
+  await expect(high).toHaveValue("100");
+  await expect(count).toHaveValue("8");
+  await expect(title).toHaveValue("Unsubmitted title");
+  await expect(reset).toBeFocused();
+  const rendered = await copiedSettings(page);
+  expect(rendered.n_slices).toBe(6);
+  expect(rendered.title).toBe(applied.title);
+  expect(rendered.layers.settings.anatomy?.high).toBeUndefined();
+});
+
+test("named Interactive contrast reset keeps the current mask outline in place", async ({page}) => {
+  await openSettings(page);
+  await page.locator("#task").selectOption("Resampled layers");
+  await page.getByLabel("Choose overlays", {exact:true}).click();
+  const run = page.getByRole("checkbox", {name:"Show Coarse run", exact:true});
+  await run.uncheck();
+  await run.press("Escape");
+  await page.getByLabel("Choose underlay", {exact:true}).click();
+  await page.getByRole("radio", {name:"Base scan", exact:true}).click();
+  await button(page, "Interactive").click();
+  const high = page.getByRole("spinbutton", {name:"Brightest", exact:true});
+  await expect(high).toHaveValue("100");
+  await high.fill("75");
+  await button(page, "Apply settings").click();
+  await expect(high).toHaveAttribute("data-initial", "75");
+  const outline = button(page, "Mask outline");
+  await outline.click();
+  await expect(outline).toHaveAttribute("aria-pressed", "true");
+  const canvas = await page.locator("#scan-panes canvas").elementHandle();
+  await page.getByText("Options", {exact:true}).click();
+  await button(page, "Reset contrast").click();
+  await expect(high).toHaveValue("100");
+  await expect(outline).toHaveAttribute("aria-pressed", "true");
+  expect(await canvas.evaluate(element => element.isConnected)).toBe(true);
+  expect((await copiedSettings(page)).layers.settings.anatomy.high).toBe(100);
+});
+
 test("Interactive reports and resets a signed threshold that hides the whole overlay", async ({page}) => {
   await openSettings(page);
   await page.locator("#task").selectOption("Statistical map");

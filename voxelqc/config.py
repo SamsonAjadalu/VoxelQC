@@ -64,8 +64,11 @@ def render_settings(values, section):
         else:
             result[k] = mosaic.parse_pattern_value(k, value, section)
         nums = result[k] if isinstance(result[k], list) else [result[k]]
-        if any(isinstance(x, (int, float)) and not math.isfinite(x) for x in nums):
-            raise ValueError(f"Non-finite {k}")
+        try:
+            if any(isinstance(x, (int, float)) and not math.isfinite(x) for x in nums):
+                raise ValueError(f"Non-finite {k}")
+        except OverflowError as exc:
+            raise ValueError(f"{k} is outside the supported numeric range") from exc
     args = Namespace(**{**dict.fromkeys(RENDER), **mosaic.DEFAULTS, **result})
     mosaic.validate_args(args)
     if ("vmin" in result) != ("vmax" in result):

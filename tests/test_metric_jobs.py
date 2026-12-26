@@ -194,6 +194,7 @@ def test_metrics_link_exact_cases_cache_and_export(metric_workspace, monkeypatch
     ("datatype", 443, "443"),
     ("mgh_type", 23, "23"),
     ("vox_offset", np.inf, "invalid image header"),
+    ("srow_x", [1e20, 1e30, 0, 0], "Invalid spatial transform"),
     ("dim", [3, 0, 2, 2, 1, 1, 1, 1], "dimensions"),
 ])
 def test_malformed_header_isolated_to_affected_measurements_and_image(metric_workspace, field, value, detail):

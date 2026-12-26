@@ -4,7 +4,7 @@ import pytest
 from PIL import Image
 
 from voxelqc.imaging import Cache, named_geometry, validate_layer_settings
-from voxelqc.mosaic import plt
+from matplotlib import pyplot as plt
 
 
 def scene(tmp_path):

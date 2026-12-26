@@ -18,6 +18,14 @@ from .reference_data import REFERENCE_FILES, reference_id
 from .workspace_yaml import named_metadata
 
 
+def resolve_path(path):
+    """Treat symlink loops as input errors on Python 3.12 as well as newer Python."""
+    try:
+        return Path(path).resolve()
+    except RuntimeError as exc:
+        raise ValueError(f"Cannot resolve {path}: {exc}") from exc
+
+
 # See the BIDS entity table. Restrict this check to placeholders in filenames
 # starting with sub- so ordinary, non-BIDS directory identifiers stay valid.
 BIDS_PLACEHOLDER = re.compile(r"(?:^|_)(?:sub-(?P<subject>\{subject\})|ses-(?P<session>\{session\})|run-(?P<run>\{run\}))(?=[_.]|$)")
@@ -82,7 +90,10 @@ def discover(root, pattern, legacy_reference=False, inventory=None, candidate=No
         field = token[1]
         literal = pattern[end:token.start()]
         parts.append(re.escape(literal))
-        glob_parts.extend((escape(literal), "*"))
+        # Adjacent captures share one glob wildcard. A second star would
+        # request recursion or invalidate the glob before the regex runs.
+        if literal or not glob_parts:
+            glob_parts.extend((escape(literal), "*"))
         parts.append(f"(?P={field})" if field in fields else f"(?P<{field}>[^/]+?)")
         fields.add(field)
         end = token.end()
@@ -183,17 +194,31 @@ def check_slot_identities(slots, task_name):
         raise ValueError(message)
 
 
-def case_anchors(task, slots, warnings):
+def case_anchors(task, slots, warnings, inventory=None):
     """Use actual matched identifiers to distinguish cases from shared inputs."""
     fixed_key = ("", "", "")
     fixed = {found[fixed_key] for found in slots.values() if fixed_key in found}
+    # A case-insensitive or Unicode-normalizing volume can return a different
+    # spelling from the configured literal. Confirm only likely aliases on
+    # disk, keeping distinct files and inventory-only lookups independent.
+    spellings = defaultdict(list)
+    if inventory is None:
+        for path in fixed:
+            spellings[normalize("NFC", str(path)).casefold()].append(path)
+
+    def is_fixed(path):
+        if path in fixed:
+            return True
+        candidates = spellings.get(normalize("NFC", str(path)).casefold(), ())
+        return any(path.samefile(other) for other in candidates)
+
     secondary = set() if task.get("images") else {"output", "mask"}
     anchors, independent = set(), set()
     for role, found in slots.items():
         # An exact reference selected in this task can also match a broad
         # subject pattern. Never create a participant from the same file.
         if fixed and task["scope"] == "case":
-            overlaps = [key for key, path in found.items() if key != fixed_key and path in fixed]
+            overlaps = [key for key, path in found.items() if key != fixed_key and is_fixed(path)]
             for key in overlaps:
                 path = found.pop(key)
                 warnings.append(f"[{task['name']}] The fixed reference {path} also matched {role} for {key!r}. "
@@ -332,6 +357,9 @@ class Table:
 
 
 class WorkspaceCatalog:
+    # Preview catalogs are not bound to a review database until opened.
+    review_state = None
+
     def register_asset(self, path):
         key = reference_id(path)
         asset = digest(("reference", key) if key else str(path))[:24]
@@ -357,13 +385,13 @@ class Catalog(WorkspaceCatalog):
         return result
 
     def __init__(self, config, root=None, *, progress=None):
-        self.config = Path(config).resolve()
+        self.config = resolve_path(config)
         self.source_stamps = {self.config:source_stamp(self.config)}
         dataset, self.tasks, specs = read_workspace_options(self.config)
         named_specs = specs.pop("metadata") if named_metadata(specs.get("metadata")) else {}
         self.table_specs = specs
         directory = Path(root) if root is not None else self.config.parent / dataset.get("root", ".")
-        self.root = directory.resolve()
+        self.root = resolve_path(directory)
         if not self.root.is_dir():
             raise ValueError(f"Dataset root must be a directory: {self.root}")
         self.warnings, self.assets, self.cases = [], {}, {}
@@ -409,7 +437,7 @@ class Catalog(WorkspaceCatalog):
                         patterns = [p if TOKEN.search(p) else "{subject}/" + p for p in patterns]
                     legacy = not named and not direct and role in {"underlay", "overlay", "mask"}
                     slots[role] = discover_slot(scan, patterns, name, role, legacy, warnings=self.warnings)
-            anchors = case_anchors(task, slots, self.warnings)
+            anchors = case_anchors(task, slots, self.warnings, self.inventory)
             check_slot_identities(slots, name)
             timelines = {}
             for role, patterns in task["timeline_paths"].items():

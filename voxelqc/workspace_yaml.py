@@ -7,6 +7,17 @@ from .reference_data import REFERENCE_FILES
 
 
 class WorkspaceLoader(yaml.SafeLoader):
+    def construct_object(self, node, deep=False):
+        # Explicit tags bypass PyYAML's normal scalar syntax checks. Its
+        # constructors can then raise Python errors without a source location.
+        try:
+            return super().construct_object(node, deep=deep)
+        except (AttributeError, IndexError, KeyError, OverflowError, TypeError, ValueError) as exc:
+            tag = node.tag.removeprefix("tag:yaml.org,2002:")
+            if tag not in {"bool", "int", "float", "timestamp"}:
+                raise
+            raise yaml.constructor.ConstructorError(None, None, f"Invalid YAML {tag}", node.start_mark) from exc
+
     def construct_mapping(self, node, deep=False):
         if not isinstance(node, yaml.MappingNode):
             return super().construct_mapping(node, deep)
@@ -229,6 +240,8 @@ def task_sections(name, definition, render_keys, section="tasks"):
 def yaml_document(path):
     try:
         return yaml.load(path.read_text(encoding="utf-8-sig"), Loader=WorkspaceLoader)
+    except RecursionError as exc:
+        raise ValueError(f"{path}: YAML nesting is too deep") from exc
     except yaml.YAMLError as exc:
         raise ValueError(f"{path}: {exc}") from exc
 

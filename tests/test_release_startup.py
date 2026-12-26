@@ -1,4 +1,6 @@
 import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -6,6 +8,42 @@ from PIL import Image
 
 from voxelqc import __main__ as cli
 from voxelqc.server import create_app
+
+
+def test_cli_checks_missing_builder_folder_before_loading_plotting_fonts(tmp_path):
+    # A first-time font scan can take many seconds on a workstation. Check the
+    # import boundary in a fresh interpreter instead of timing the machine.
+    result = subprocess.run(
+        [sys.executable, "-c", """
+import sys
+from voxelqc.__main__ import main
+try:
+    main()
+finally:
+    print("fonts loaded:", "matplotlib.font_manager" in sys.modules)
+""", "--root", str(tmp_path / "absent")],
+        capture_output=True, text=True,
+    )
+    assert result.returncode == 2 and "Folder does not exist" in result.stderr
+    assert "fonts loaded: False" in result.stdout
+
+
+@pytest.mark.parametrize("args", [
+    ["--root", "circular"], ["table.csv", "--root", "circular"], ["task.yaml"],
+    ["table.csv", "--cache", "circular"], ["--root", "~voxelqc-user-that-does-not-exist/data"],
+])
+def test_cli_invalid_local_paths_are_reported_without_a_traceback(tmp_path, monkeypatch, capsys, args):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "circular").symlink_to("circular", target_is_directory=True)
+    (tmp_path / "table.csv").write_text("subject,score\n001,2\n")
+    (tmp_path / "task.yaml").write_text(
+        'dataset: {root: circular}\ntasks: {A: {figures: [{path: "{subject}/image.png"}]}}\n')
+    monkeypatch.setattr(sys, "argv", ["voxelqc", "--state", "state", *args])
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+    assert exc.value.code == 2
+    error = capsys.readouterr().err
+    assert "VoxelQC:" in error and "Traceback" not in error
 
 
 @pytest.mark.parametrize("port", ["-1", "65536"])

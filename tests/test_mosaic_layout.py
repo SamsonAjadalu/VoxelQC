@@ -8,6 +8,7 @@ from PIL import Image
 from voxelqc import mosaic
 from voxelqc.imaging import draw, geometry
 from voxelqc.server import create_app
+from matplotlib import pyplot as plt
 
 
 def test_compact_grid_packs_fifty_slices_without_stretching():
@@ -29,7 +30,7 @@ def test_compact_grid_packs_fifty_slices_without_stretching():
             if left.y0 == pytest.approx(right.y0):
                 assert left.x1 == pytest.approx(right.x0)
     finally:
-        mosaic.plt.close(fig)
+        plt.close(fig)
 
     fig, panels, _ = mosaic.compact_panels(
         [("A", views)], (64, 76, 80), (1, 1.5, 2), title="Axial", bars=0, column_cap=4
@@ -40,7 +41,7 @@ def test_compact_grid_packs_fifty_slices_without_stretching():
         assert len(rows) == 13
         assert [view for _, view in panels] == views
     finally:
-        mosaic.plt.close(fig)
+        plt.close(fig)
 
 
 def test_mosaic_paints_exterior_zeros_black_and_keeps_the_enclosed_zero(tmp_path):
@@ -52,7 +53,7 @@ def test_mosaic_paints_exterior_zeros_black_and_keeps_the_enclosed_zero(tmp_path
     output = tmp_path / "display.png"
     draw(output, {"overlay": source}, "overlay", {"n_slices": 1, "dpi": 70, "vmin": 0, "vmax": 1})
     png = np.asarray(Image.open(output))
-    color = np.asarray(mosaic.plt.get_cmap("jet")(0.0, bytes=True)[:3])
+    color = np.asarray(plt.get_cmap("jet")(0.0, bytes=True)[:3])
     blue = np.all(png[..., :3] == color, axis=-1)
     y, x = np.nonzero(blue)
     assert x.size > 0

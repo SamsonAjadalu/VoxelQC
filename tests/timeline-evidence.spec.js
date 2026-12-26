@@ -190,6 +190,32 @@ test("a Mosaic flag reopens the same rendered frames, layout and pan after reloa
 });
 
 
+test("flagging again captures the newly loaded Interactive frame and restores it after reload", async ({page, request}) => {
+  const id = await openSeries(page, request);
+  const button = name => page.getByRole("button", {name, exact:true});
+  const raw = page.getByRole("spinbutton", {name:"Raw frame", exact:true});
+  async function flag() {
+    const reply = page.waitForResponse(r => r.request().method() === "PUT" && r.url().endsWith("/api/review/" + id));
+    await button("Flag").click();
+    const response = await reply;
+    expect(response.ok()).toBe(true);
+    return response.json();
+  }
+  await expect(button("Export image")).toBeVisible();
+  expect((await flag()).evidence.frames.underlay).toBe(1);
+  expect((await flag()).status).toBe("Unreviewed");
+  await raw.fill("3");
+  await raw.press("Enter");
+  await expect(raw).toHaveValue("3");
+  await expect(button("Export image")).toBeVisible();
+  expect((await flag()).evidence.frames.underlay).toBe(3);
+  await page.reload();
+  await page.getByText("Flag details (optional)", {exact:true}).click();
+  await button("Open saved view").click();
+  await expect(page.getByText("Saved view opened.", {exact:true})).toBeVisible();
+  await expect(raw).toHaveValue("3");
+});
+
 test("switching displays cancels an in-flight saved view without leaving pending status", async ({page, request}) => {
   const id = await openSeries(page, request);
   const button = name => page.getByRole("button", {name, exact:true});
