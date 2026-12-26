@@ -141,6 +141,8 @@ def test_metrics_link_exact_cases_cache_and_export(metric_workspace, monkeypatch
 
 
 @pytest.mark.parametrize("field, value, detail", [
+    ("compressed", None, "compressed volume"),
+    ("truncated", None, "raw.nii.gz"),
     ("xyzt_units", 255, "xyzt_units"),
     ("xyzt_units", 58, "xyzt_units"),  # valid spatial units, invalid temporal units
     ("datatype", 443, "443"),
@@ -150,10 +152,18 @@ def test_malformed_header_isolated_to_affected_measurements_and_image(metric_wor
     config, state, cache = metric_workspace
     config.write_text(config.read_text() + "    ratings:\n      quality: {choices: [Good, Poor]}\n")
     path = config.parent / "001/A/01/raw.nii.gz"
-    # Change only the header field, preserving a valid compressed voxel payload.
-    data = bytearray(gzip.decompress(path.read_bytes()))
-    np.frombuffer(data, dtype=nib.Nifti1Header.template_dtype, count=1)[field] = value
-    path.write_bytes(gzip.compress(data))
+    data = gzip.decompress(path.read_bytes())
+    if field == "compressed":
+        # Invalid block type before NiBabel can even inspect the NIfTI header.
+        compressed = bytearray(gzip.compress(data))
+        compressed[10] |= 6
+        path.write_bytes(compressed)
+    elif field == "truncated":
+        path.write_bytes(gzip.compress(data)[:13])
+    else:
+        data = bytearray(data)
+        np.frombuffer(data, dtype=nib.Nifti1Header.template_dtype, count=1)[field] = value
+        path.write_bytes(gzip.compress(data))
 
     client = create_app(config, None, state, cache).test_client()
     manifest = client.get("/api/workspace").json

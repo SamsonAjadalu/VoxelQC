@@ -8,7 +8,7 @@ Use [uv](https://docs.astral.sh/uv/) and Node.js 24 with npm. From the checkout,
 bash scripts/setup-workspace.sh
 ```
 
-`voxelqc --demo` opens the small packaged demo. The source fixture also exercises anatomy, overlays, differing grids, saved figures, and Group QC. Generate it in a new directory. This command keeps demo reviews and generated images separate from your regular workspaces.
+`.venv/bin/python -m voxelqc --demo` opens the small packaged demo. The source fixture also exercises anatomy, overlays, differing grids, saved figures, and Group QC. Generate it in a new directory. This command keeps demo reviews and generated images separate from your regular workspaces.
 
 ```sh
 work=$(mktemp -d)
@@ -65,7 +65,7 @@ To verify a release from its source archive, build the archive and then build th
 
 ```sh
 uv build --sdist --python 3.12
-uv build dist/voxelqc-0.1.1.tar.gz --wheel --python 3.12 --out-dir dist
+uv build dist/voxelqc-0.2.0.tar.gz --wheel --python 3.12 --out-dir dist
 ```
 
 The wheel build installs the pinned JavaScript dependencies in a temporary directory and bundles them into the wheel under `dist/`. Node.js is needed only to build the package. Verify the wheel using a separate Python environment outside the checkout.
@@ -75,7 +75,7 @@ repo="$PWD"
 work=$(mktemp -d)
 cd "$work"
 python3.12 -m venv .venv
-.venv/bin/python -m pip install "$repo/dist/voxelqc-0.1.1-py3-none-any.whl"
+.venv/bin/python -m pip install "$repo/dist/voxelqc-0.2.0-py3-none-any.whl"
 .venv/bin/python -m pip check
 .venv/bin/python -I "$repo/tests/check_installed_wheel.py"
 ```

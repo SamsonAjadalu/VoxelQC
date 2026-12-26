@@ -195,15 +195,40 @@ def load_module(settings):
 
 def environment_check(settings, layout):
     python = q(layout.environment / "bin/python")
-    code = ("import sys; from importlib.metadata import version; from importlib.util import find_spec; "
-            f"sys.exit(0 if version('voxelqc') == {settings.version!r} and find_spec('voxelqc.server') else 1)")
-    return (f"{python} -B -c {q(code)} >/dev/null 2>&1 && "
-            f"{python} -B -m pip --disable-pip-version-check check >/dev/null 2>&1")
+    # Check the installed wheel's own manifest. A module import and pip check
+    # alone both succeed if a browser asset was lost during installation.
+    code = """from base64 import urlsafe_b64encode
+from hashlib import sha256
+from importlib.metadata import distribution
+from pathlib import Path
+import sys
+
+dist = distribution("voxelqc")
+root = Path(dist.locate_file("voxelqc")).resolve()
+if dist.version != sys.argv[1] or not root.is_relative_to(Path(sys.prefix).resolve()):
+    sys.exit(1)
+files = {str(p): p for p in dist.files or ()}
+for name in ("server.py", "static/index.html", "static/app.js", "static/volume.bundle.js"):
+    if "voxelqc/" + name not in files:
+        sys.exit(1)
+for name, entry in files.items():
+    if name.startswith("voxelqc/") and (name.startswith("voxelqc/static/") or name.endswith(".py")):
+        path = entry.locate()
+        if not path.is_file() or entry.size is None or path.stat().st_size != entry.size:
+            sys.exit(1)
+        if entry.hash and entry.hash.mode == "sha256":
+            actual = urlsafe_b64encode(sha256(path.read_bytes()).digest()).decode().rstrip("=")
+            if actual != entry.hash.value:
+                sys.exit(1)
+"""
+    return (f"{python} -IB -c {q(code)} {q(settings.version)} >/dev/null 2>&1 && "
+            f"{python} -IB -m pip --disable-pip-version-check check >/dev/null 2>&1")
 
 
 def environment_ready(ssh, settings, layout):
     python = q(layout.environment / "bin/python")
-    script = (f"set -e\nif [ ! -x {python} ]; then printf 'VOXELQC_ENV=missing\\n'; exit 0; fi\n"
+    script = (f"set -e\nif [ -L {q(layout.environment)} ] || [ ! -x {python} ]; then "
+              "printf 'VOXELQC_ENV=missing\\n'; exit 0; fi\n"
               "export PYTHONDONTWRITEBYTECODE=1 PIP_DISABLE_PIP_VERSION_CHECK=1\n" + load_module(settings) +
               f"if {environment_check(settings, layout)}; then printf 'VOXELQC_ENV=ready\\n'; "
               "else printf 'VOXELQC_ENV=missing\\n'; fi")
@@ -223,14 +248,43 @@ flock 9
 if [ -L {env} ]; then printf 'The dedicated environment path is a symbolic link.\\n' >&2; exit 1; fi
 {load_module(settings)}
 if {environment_check(settings, layout)}; then exit 0; fi
-if [ ! -x {python} ]; then
-    if command -v python3.12 >/dev/null 2>&1; then py=python3.12; else py=python3; fi
-    "$py" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 12) else "Python 3.12 or later is required")'
-    "$py" -m venv {env}
+if command -v python3.12 >/dev/null 2>&1; then py=python3.12; else py=python3; fi
+"$py" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 12) else "Python 3.12 or later is required")'
+env={env}
+sources=()
+if [ -e "$env" ] && [ ! -d "$env" ]; then
+    echo "The dedicated environment path is not a directory." >&2; exit 1
 fi
-{python} -m pip install --no-input --only-binary=:all: --upgrade --force-reinstall {q("voxelqc==" + settings.version)}
-{python} -m pip check
-{python} -B -c 'from voxelqc.server import create_app'
+repair=$(mktemp -d {parent}/.repair-XXXXXXXX)
+restore() {{
+    if [ -d "$repair/previous" ]; then
+        if [ -e "$env" ]; then mv -- "$env" "$repair/failed"; fi
+        mv -- "$repair/previous" "$env"
+    fi
+    rm -rf -- "$repair/bootstrap" "$repair/wheels" "$repair/failed"
+    rmdir -- "$repair"
+}}
+trap restore EXIT
+if [ -e "$env" ]; then
+    # Resolve wheels using a fresh pip before touching the broken interpreter.
+    # Build at the final absolute path so console scripts remain executable.
+    "$py" -m venv "$repair/bootstrap"
+    "$repair/bootstrap/bin/python" -IB -m pip download --no-input --only-binary=:all: --dest "$repair/wheels" {q("voxelqc==" + settings.version)}
+    mv -- "$env" "$repair/previous"
+    sources=(--no-index --find-links "$repair/wheels")
+fi
+"$py" -m venv "$env"
+{python} -IB -m pip install --no-input --only-binary=:all: "${{sources[@]}}" {q("voxelqc==" + settings.version)}
+{python} -IB -m pip check
+{python} -IB -c 'from voxelqc.server import create_app'
+if ! ( {environment_check(settings, layout)} ); then echo "The installed VoxelQC package is incomplete." >&2; exit 1; fi
+trap - EXIT
+rm -rf -- "$repair/bootstrap" "$repair/wheels"
+if [ -d "$repair/previous" ]; then
+    printf 'Previous installation retained at %s\\n' "$repair/previous"
+else
+    rmdir -- "$repair"
+fi
 """
     ssh.shell(script, timeout=1800, live=True)
     if not environment_ready(ssh, settings, layout):

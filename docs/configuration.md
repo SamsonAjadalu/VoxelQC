@@ -28,7 +28,7 @@ dataset:
   root: /project/your-allocation/scans
 remote:
   host: your-username@narval.alliancecan.ca
-  version: "0.1.1"
+  version: "0.2.0"
   work_dir: /scratch/your-username/voxelqc
   local_port: 8896
   account: def-your-allocation
@@ -40,7 +40,7 @@ tasks:
 
 Run `voxelqc workspace.yaml` from your computer. OpenSSH handles sign-in and MFA. Keep credentials out of the YAML. The launcher checks for the pinned release in a dedicated environment under your cluster home. If it is missing, the launcher shows the version and destination and asks before installing. Declining leaves the cluster unchanged. Subsequent launches reuse the verified environment. Choose a release that supports your workspace settings and viewer features.
 
-The pinned cluster package supplies the viewer. The example above uses a simple T1 task. The published 0.1.1 package predates named metadata tables, generated measurements and the pending-save panel. Those features require a cluster build that includes them. Updating only your local launcher leaves the cluster viewer unchanged.
+The pinned cluster package supplies the viewer. To use the features in this guide, choose the same version on your computer and in the YAML. Changing the local installation alone leaves the cluster viewer unchanged. If verification finds an incomplete installation, VoxelQC asks before rebuilding it. Reviews stay in the workspace directory.
 
 The job runs on a Slurm compute node. After discovery finishes, VoxelQC opens a local browser URL through SSH and a mutually authenticated, encrypted connection. The dataset stays in its original directory. Your browser receives the requested images, which can include a full 3D scan in Interactive mode. Use a computer approved for viewing those data. The remote worker requests that browsers avoid caching responses. Exports you download are local files.
 

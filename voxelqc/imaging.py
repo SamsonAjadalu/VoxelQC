@@ -56,6 +56,9 @@ def _checked_volume(path):
     """Treat malformed header fields as errors in this image, including for direct asset reads."""
     try:
         img = mosaic.load_volume(path)
+    except (EOFError, gzip.BadGzipFile, zlib.error) as exc:
+        # NiBabel can inflate the first block before validate_payload runs.
+        raise ValueError(f"{Path(path).name} has an incomplete or invalid compressed volume") from exc
     except (nib.spatialimages.HeaderDataError, nib.spatialimages.HeaderTypeError) as exc:
         raise ValueError(f"{Path(path).name} has an invalid image header: {exc}") from exc
     if any(size <= 0 for size in img.shape):

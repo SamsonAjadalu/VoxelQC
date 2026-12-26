@@ -159,6 +159,47 @@ def task_options_draft(task, roles):
     return {"ratings": ratings, "metrics": metrics}
 
 
+def remember_criterion_definitions(con, catalog):
+    """Remember the scales a different YAML may have assigned to the same review IDs."""
+    con.execute("""CREATE TABLE IF NOT EXISTS workspace_rating_scales (
+                   dataset TEXT, task TEXT, criterion TEXT, definition TEXT,
+                   PRIMARY KEY(dataset,task,criterion,definition))""")
+    con.executemany("INSERT OR IGNORE INTO workspace_rating_scales VALUES(?,?,?,?)",
+                    ((catalog.namespace, name, criterion["id"], json.dumps(criterion, sort_keys=True))
+                     for name, task in catalog.tasks.items() for criterion in task["options"].get("ratings", [])))
+
+
+def dataset_criteria(con, dataset):
+    """Return the IDs in use by recorded reviews, including retired criteria."""
+    recorded = defaultdict(set)
+    for task, raw, versioned in con.execute("""
+            SELECT i.task,v.record,1 FROM review_versions v JOIN review_case_identities i USING(dataset,id)
+             WHERE v.dataset=? AND v.record LIKE '%"ratings"%'
+            UNION ALL
+            SELECT i.task,r.ratings,0 FROM review_ratings r JOIN review_case_identities i USING(dataset,id)
+             WHERE r.dataset=?""", (dataset, dataset)):
+        record = json.loads(raw)
+        recorded[task].update(record.get("ratings", {}) if versioned else record)
+    return recorded
+
+
+def target_scales(con, dataset):
+    """Look up the selected dataset independently of the currently open workspace."""
+    tables = {name for name, in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    scales = defaultdict(dict)
+    if "workspace_rating_scales" in tables:
+        for name, key, definition in con.execute(
+                "SELECT task,criterion,definition FROM workspace_rating_scales WHERE dataset=?", (dataset,)):
+            scales[name].setdefault(key, []).append(json.loads(definition))
+    if {"review_versions", "review_case_identities", "review_ratings"} <= tables:
+        for name, keys in dataset_criteria(con, dataset).items():
+            for key in keys:
+                # Older review files contain only the chosen value, insufficient
+                # to establish the meaning of a scale.
+                scales[name].setdefault(key, [None])
+    return scales
+
+
 def recorded_criteria(con, config):
     """Reserve IDs recorded under this task's earlier names and dataset roots."""
     by_dataset = defaultdict(dict)
@@ -168,15 +209,9 @@ def recorded_criteria(con, config):
         by_dataset[dataset][name] = identity
     recorded = defaultdict(set)
     for dataset, names in by_dataset.items():
-        for task, raw, versioned in con.execute("""
-                SELECT i.task,v.record,1 FROM review_versions v JOIN review_case_identities i USING(dataset,id)
-                 WHERE v.dataset=? AND v.record LIKE '%"ratings"%'
-                UNION ALL
-                SELECT i.task,r.ratings,0 FROM review_ratings r JOIN review_case_identities i USING(dataset,id)
-                 WHERE r.dataset=?""", (dataset, dataset)):
+        for task, keys in dataset_criteria(con, dataset).items():
             if task in names:
-                record = json.loads(raw)
-                recorded[names[task]].update(record.get("ratings", {}) if versioned else record)
+                recorded[names[task]].update(keys)
     return recorded
 
 
