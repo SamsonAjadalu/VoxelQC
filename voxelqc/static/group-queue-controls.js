@@ -11,7 +11,7 @@ const unescaped = {"\\":"\\", r:"\r", n:"\n"};
 const displayValue = value => value.replace(/[\\\r\n]/g, char => escaped[char]);
 const exactValue = value => value.replace(/\\([\\rn])/g, (_, char) => unescaped[char]);
 
-export function createGroupQueue(data, query, label, {onLaunch, onChange}) {
+export function createGroupQueue(data, query, label, {exactFields, onLaunch, onChange}) {
   const details = byId("review-queue");
   const form = byId("queue-filter");
   const controls = Object.fromEntries(fields.map(field => [field, byId("queue-" + field)]));
@@ -24,11 +24,10 @@ export function createGroupQueue(data, query, label, {onLaunch, onChange}) {
   const summary = byId("queue-summary"), message = byId("queue-message");
   const columns = new Set(data.fields.map(field => field.name));
   const metrics = new Set(data.fields.filter(field => field.kind === "metric").map(field => field.name));
-  const identifiers = new Set(data.fields.filter(field => field.kind === "identifier").map(field => field.name));
   const numeric = new Set(data.numeric_fields || metrics);
   const missingCells = new Set(data.missing_cells);
-  const missing = (value, column) => categoryValue(value, metrics.has(column), missingCells, identifiers.has(column)) === null;
-  const cellText = (value, column) => identifiers.has(column) ? (value ?? "") : (value ?? "").trim();
+  const missing = (value, column) => categoryValue(value, metrics.has(column), missingCells, exactFields.has(column)) === null;
+  const cellText = (value, column) => exactFields.has(column) ? (value ?? "") : (value ?? "").trim();
   const hasInspectionOnly = data.rows.some(row => row.case_id && row.reviewable === false);
   let filter, matches, entries = [], dirty = false, checking = false, stale = "";
   let filterVersion = 0, candidates, reviews, pending, manualToken, resumeToken, resumeCase;
@@ -65,7 +64,7 @@ export function createGroupQueue(data, query, label, {onLaunch, onChange}) {
         if (values.size === 100) break;
       }
       suggestions.append(...Array.from(values).sort().map(value =>
-        new Option(identifiers.has(column) ? identifierText(value) : value, value)));
+        new Option(exactFields.has(column) ? identifierText(value) : value, value)));
       whitespaceHint.hidden = ![...values].some(value => value.includes("\\"));
     }
   }
@@ -120,7 +119,7 @@ export function createGroupQueue(data, query, label, {onLaunch, onChange}) {
       throw new Error("A selected task no longer matches these rows. Check the available scans and apply the filter or select rows again.");
     }
     const changedTasks = [...tasks].some(task => !candidates.tasks.has(task));
-    const alternate = data.shared_tasks && candidates.tasks.size === 1 && !candidates.tasks.has(data.name);
+    const alternate = data.workspace && data.shared_tasks && candidates.tasks.size === 1 && !candidates.tasks.has(data.name);
     const confirm = alternate || (isManual() && (choicePending || changedTasks)) || (restore && query.has("queue_choose"));
     tasks = new Set(candidates.tasks.size === 1 && !confirm ? candidates.tasks.keys() : requested);
     showTasks(candidates.tasks, tasks, confirm);

@@ -19,6 +19,7 @@ from PIL import Image
 
 from .catalog import digest, version
 from .config import RENDER, mosaic, render_settings
+from .reference_data import reference_id
 
 RENDERER = digest([Path(mosaic.__file__).read_text(), Path(__file__).read_text(),
                    mosaic.matplotlib.__version__, nib.__version__, np.__version__])
@@ -59,7 +60,13 @@ def _checked_volume(path):
     except (EOFError, gzip.BadGzipFile, zlib.error) as exc:
         # NiBabel can inflate the first block before validate_payload runs.
         raise ValueError(f"{Path(path).name} has an incomplete or invalid compressed volume") from exc
-    except (nib.spatialimages.HeaderDataError, nib.spatialimages.HeaderTypeError) as exc:
+    except KeyError as exc:
+        # MGHHeader.get_data_dtype looks up the on-disk code directly.
+        if Path(path).suffix.lower() not in {".mgh", ".mgz"}:
+            raise
+        raise ValueError(f"{Path(path).name} has an invalid MGH datatype code ({exc})") from exc
+    except (nib.spatialimages.HeaderDataError, nib.spatialimages.HeaderTypeError, OverflowError) as exc:
+        # An infinite NIfTI vox_offset overflows when NiBabel builds the proxy.
         raise ValueError(f"{Path(path).name} has an invalid image header: {exc}") from exc
     if any(size <= 0 for size in img.shape):
         raise ValueError(f"{Path(path).name} has invalid image dimensions: {img.shape}")
@@ -97,6 +104,18 @@ def validate_payload(stamp):
         raise ValueError("Source image changed while checking the volume")
 
 
+def image_identity(stamp):
+    # Built-ins move when a wheel is reinstalled. Only these small, shared
+    # assets use content identity. User scans retain their strict file stamps.
+    if len(stamp) == 5 and (key := reference_id(stamp[0])):
+        try:
+            return ("reference", key, file_checksum(tuple(stamp)))
+        except (OSError, ValueError):
+            # A missing or changing asset cannot prove an earlier review still applies.
+            return ("unavailable reference", key, stamp)
+    return stamp
+
+
 @lru_cache(maxsize=64)
 def header(stamp, allow_series=False):
     img, (unit, time_unit) = _checked_volume(stamp[0])
@@ -121,9 +140,10 @@ def header(stamp, allow_series=False):
     converted = (canonical_sform or Path(stamp[0]).suffix.lower() in {".mgh", ".mgz"}
                  or wide_integer(img.get_data_dtype()))
     # Earlier Interactive views may have recorded coordinates on a different grid.
-    revision = digest(stamp)
-    interactive_revision = (digest((stamp, "centered coordinates")) if fallback_transform
-                            else digest((stamp, "canonical affine")) if canonical_sform else revision)
+    identity = image_identity(stamp)
+    revision = digest(identity)
+    interactive_revision = (digest((identity, "centered coordinates")) if fallback_transform
+                            else digest((identity, "canonical affine")) if canonical_sform else revision)
     time_scale = {"sec": 1, "msec": 1e-3, "usec": 1e-6}.get(time_unit)
     timing = {}
     if frames > 1 and time_scale is not None:

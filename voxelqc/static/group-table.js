@@ -15,6 +15,18 @@ export function createDataTable(data, preferences, queue, {label, display, inspe
   const status = data.rows.some(row => row.match_status);
   let start = 0, current = -1;
 
+  function revealCurrent() {
+    if (!panel.open) return;
+    const row = table.tBodies[0]?.rows[current - start];
+    if (!row) return;
+    const scroll = byId("data-scroll");
+    const bounds = scroll.getBoundingClientRect(), target = row.getBoundingClientRect();
+    const top = bounds.top + scroll.clientTop + table.tHead.offsetHeight;
+    const bottom = bounds.top + scroll.clientTop + scroll.clientHeight;
+    if (target.top < top) scroll.scrollTop -= top - target.top;
+    else if (target.bottom > bottom) scroll.scrollTop += target.bottom - bottom;
+  }
+
   function highlight() {
     if (!panel.open) return;
     for (const tr of table.querySelectorAll("tbody tr")) {
@@ -120,21 +132,24 @@ export function createDataTable(data, preferences, queue, {label, display, inspe
     }
     downloadCSV(lines, "voxelqc_table.csv");
   };
-  panel.addEventListener("toggle", render);
+  panel.addEventListener("toggle", () => {
+    render();
+    revealCurrent();
+  });
   panel.open = Boolean(data.row_unit);
   return {
     highlight,
     current(index) {
       if (index === current) return;
       current = index;
-      if (!panel.open) return;
       if (index < start || index >= start + pageSize) {
         start = Math.floor(index / pageSize) * pageSize;
         render();
-      } else {
+      } else if (panel.open) {
         table.querySelector('tr[aria-current="true"]')?.setAttribute("aria-current", "false");
         table.tBodies[0]?.rows[index - start]?.setAttribute("aria-current", "true");
       }
+      revealCurrent();
     },
   };
 }

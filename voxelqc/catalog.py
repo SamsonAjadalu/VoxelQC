@@ -14,7 +14,7 @@ from unicodedata import normalize
 
 from .config import IDS, TOKEN, read_workspace_options, relative
 from .metadata import MetadataTable
-from .reference_data import REFERENCE_FILES
+from .reference_data import REFERENCE_FILES, reference_id
 from .workspace_yaml import named_metadata
 
 
@@ -333,7 +333,8 @@ class Table:
 
 class WorkspaceCatalog:
     def register_asset(self, path):
-        asset = digest(str(path))[:24]
+        key = reference_id(path)
+        asset = digest(("reference", key) if key else str(path))[:24]
         self.assets[asset] = path
         return asset
 

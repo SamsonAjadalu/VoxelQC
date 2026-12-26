@@ -2,7 +2,7 @@ import {fetchOk, workspaceOptions} from "./http.js";
 import {bindViewResize} from "./case-viewport.js";
 import {chartChoices, groupPreferences} from "./group-preferences.js";
 import {createDataTable} from "./group-table.js";
-import {linkMessage, showCaseLinks} from "./group-cases.js";
+import {directCase, linkMessage, showCaseLinks} from "./group-cases.js";
 import {createRowPicker} from "./group-row-picker.js";
 import {createGroupQueue} from "./group-queue-controls.js";
 import {columnLabels} from "./column-labels.js";
@@ -45,7 +45,7 @@ const palette = ["#8bd2db","#f1ad79","#bca6ed","#8fca97","#f2cd73","#ee9fb8","#8
 const groupCollator = new Intl.Collator(undefined, {numeric:true});
 let data, dataTable, preferences, numeric, metricLabels, metricHelp, rowPicker, rowNames, groupKeys, groups, positions = [], renderedRows = [];
 let marker, pageForRow = new Map(), overlapRows = [], pcaResult, pcaError, pcaRequest, lastWidth;
-let heatRows, heatScale, missingGroupName, reviewQueue, missingCells, metricFields, identifierFields;
+let heatRows, heatScale, missingGroupName, reviewQueue, missingCells, metricFields, exactFields;
 let printLegend = () => [];
 let heatColors = [], heatPaletteRequest;
 let chartHeightBounds = [150, 720], resizeFrame;
@@ -178,7 +178,7 @@ function updateGroups() {
   const counts = new Map();
   groupKeys = data.rows.map(({values}) => {
     const value = state.group ? categoryValue(values[state.group], metricFields.has(state.group), missingCells,
-      identifierFields.has(state.group)) : null;
+      exactFields.has(state.group)) : null;
     counts.set(value, (counts.get(value) ?? 0) + 1);
     return value;
   });
@@ -190,8 +190,8 @@ function updateGroups() {
     color: key === null && state.group ? "#b5b9bf" : palette[i] || `hsl(${Math.round(i*137.508)%360} 60% 73%)`}]));
 }
 const groupName = key => key === null ? (state.group ? missingGroupName : "All rows") :
-  identifierFields.has(state.group) ? identifierText(key) : key;
-const displayedValue = (value, field) => (identifierFields.has(field) ? identifierText(value) : value?.trim()) || "—";
+  exactFields.has(state.group) ? identifierText(key) : key;
+const displayedValue = (value, field) => (exactFields.has(field) ? identifierText(value) : value?.trim()) || "—";
 function renderLegend(plotted) {
   const legend = byId("legend");
   legend.replaceChildren();
@@ -305,8 +305,9 @@ function selectRow(index) {
     else preview.removeAttribute("src");
   }
   show("preview", !!row.preview);
-  show("open-case", !!row.case_id);
-  if (row.case_id) byId("open-case").href = caseURL(row.case_id);
+  const id = directCase(row);
+  show("open-case", !!id);
+  if (id) byId("open-case").href = caseURL(id);
   else byId("open-case").removeAttribute("href");
   text("link-status", linkMessage(row));
   showCaseLinks(byId("case-links"), row, caseURL);
@@ -332,8 +333,9 @@ function activate(index) {
     reviewQueue.toggleRow(index);
     return;
   }
-  if (data.rows[index].case_id) {
-    const url = caseURL(data.rows[index].case_id, saveState("chart"));
+  const id = directCase(data.rows[index]);
+  if (id) {
+    const url = caseURL(id, saveState("chart"));
     if (data.generated?.state === "ready") void openMeasuredCase(url);
     else location.assign(url);
   }
@@ -996,7 +998,8 @@ async function setup() {
   buildRowNames();
   const metrics = data.fields.filter(f=>f.kind==="metric").map(f=>f.name);
   metricFields = new Set(metrics);
-  identifierFields = new Set(data.fields.filter(f=>f.kind==="identifier").map(f=>f.name));
+  // Whitespace can identify a different participant or a different file.
+  exactFields = new Set(data.fields.filter(f => f.kind === "identifier" || f.kind === "path").map(f => f.name));
   missingCells = new Set(data.missing_cells);
   const defaults = data.defaults || {};
   const aliases = new Map(Object.entries(defaults.metric_labels || {}));
@@ -1068,6 +1071,7 @@ async function setup() {
   x.value = state.x; y.value = state.y; g.value = state.group;
   rowPicker = createRowPicker(data, rowLabel, () => groupHistory.pending ?? currentPath(), state.row);
   reviewQueue = createGroupQueue(data, query, metricLabel, {
+    exactFields,
     onLaunch(entry, token) {
       selectChartRow(entry.row);
       location.assign(caseURL(entry.id, saveState("queue"), token));

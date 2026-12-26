@@ -180,6 +180,15 @@ test("a large table keeps the picker usable and can select a row beyond its init
   await search.press("Enter");
   await expect(picker).toHaveValue("1199");
   await expect(page.locator("#row-title")).toContainText("person-1200");
+  await page.locator("#table-panel > summary").click();
+  const current = page.locator("#data-table tr[aria-current=true]");
+  await expect(current).toHaveAttribute("data-index", "1199");
+  await expect.poll(() => current.evaluate(row => {
+    const bounds = row.closest("#data-scroll").getBoundingClientRect();
+    const target = row.getBoundingClientRect();
+    return target.top >= bounds.top && target.bottom <= bounds.bottom + 1;
+  })).toBe(true);
+  await page.locator("#table-panel > summary").click();
   await search.fill("");
   await expect(picker).toHaveValue("1199");
   await expect(picker.locator("option")).toHaveCount(1001);

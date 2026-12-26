@@ -7,6 +7,7 @@ from urllib.parse import quote
 from .catalog import WorkspaceCatalog, digest, source_stamp
 from .config import FIGURE_SUFFIXES, IDS, VOLUME_SUFFIXES
 from .group_table import MISSING_CELLS, GroupTable, is_identifier_column
+from .imaging import image_identity
 from .observation_table import ObservationTable, describe_case, provenance
 
 
@@ -369,6 +370,14 @@ class GroupExplorer:
             self.name = catalog.config.name
             self.links = catalog.links
             self.row_keys = catalog.row_keys
+            if len(catalog.tasks) > 1:
+                # Keep the primary case_id for existing API clients. Queues,
+                # bookmarks and input checks need every task on the row,
+                # including figures and volumes beyond the first column.
+                self.linked_cases = [[] for _ in self.table.rows]
+                for case_id, (_, item) in catalog.cases.items():
+                    self.linked_cases[item["table_row"] - 1].append(case_id)
+                self.summary["shared_tasks"] = list(catalog.tasks)
             return
         sources = workspace_tables(catalog)
         spec = sources[name]
@@ -464,7 +473,7 @@ class GroupExplorer:
         # Case and asset IDs both survive an in-place replacement. Sample each
         # linked file once per table check, even when many runs share a reference.
         assets = {asset for roles in self.case_assets.values() for asset in roles.values()}
-        stamps = {asset: source_stamp(self.catalog.assets[asset]) for asset in assets}
+        stamps = {asset: image_identity(source_stamp(self.catalog.assets[asset])) for asset in assets}
         revision = digest((self._row_revision, stamps))[:24]
         # Keep the previous snapshot for a second tab still on an unchanged
         # scan. A cold or evicted snapshot requires a fresh full-table check.
@@ -478,7 +487,7 @@ class GroupExplorer:
         # Next/Previous and review saves only need to recheck this scan.
         for saved, stamps in self._queue_inputs:
             if saved == revision:
-                return all(source_stamp(self.catalog.assets[asset]) == stamps[asset]
+                return all(image_identity(source_stamp(self.catalog.assets[asset])) == stamps[asset]
                            for asset in self.case_assets[case_id].values())
         return revision == self.table_revision
 

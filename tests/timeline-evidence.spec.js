@@ -1,11 +1,21 @@
 const {test, expect} = require("@playwright/test");
 const { openViewer, setCoordinates } = require("./viewer-controls.cjs");
 
-async function openSeries(page, request) {
+async function openCleanCase(page, request, name) {
   const model = await (await request.get("/api/workspace")).json();
-  const [{id}] = model.tasks.find(task => task.name === "Time series").cases;
-  await request.put(`/api/review/${id}`, {data:{status:"Unreviewed", reason:"", notes:"", evidence:null}});
+  const [{id}] = model.tasks.find(task => task.name === name).cases;
+  const url = "/api/review/" + id;
+  const reset = async () => {
+    const response = await request.put(url, {data:{status:"Unreviewed", reason:"", notes:"", evidence:null}});
+    expect(response.ok()).toBe(true);
+  };
+  await reset();
   await page.goto(`/?case=${id}`);
+  return {id, url, reset};
+}
+
+async function openSeries(page, request) {
+  const {id} = await openCleanCase(page, request, "Time series");
   await page.getByRole("button", {name:"Interactive", exact:true}).click();
   return id;
 }
@@ -222,4 +232,225 @@ test("the voxel plot stops announcing the previous landmark value during a new r
   await expect(plot).toHaveAttribute("aria-valuetext", "Frame 1 · Voxel read failed.");
   await plot.press("ArrowRight");
   await expect(plot).toHaveAttribute("aria-valuetext", "Frame 2 · 1 s · 40");
+});
+
+test("saving a later 4D frame preserves the displayed contrast across a cold reopen", async ({page, request, context}) => {
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  const {url, reset} = await openCleanCase(page, request, "Time series with missing voxels");
+  const button = name => page.getByRole("button", {name, exact:true});
+  const frame = page.getByRole("spinbutton", {name:"Underlay frame", exact:true});
+  const canvas = page.getByLabel("Underlay orthogonal views");
+  // The first finite frame defines the contrast. Frame 4 has twice its intensity.
+  for (const n of ["2", "4"]) {
+    await frame.fill(n);
+    await frame.press("Enter");
+    await expect(frame).toHaveValue(n);
+  }
+  await button("Copy view settings").click();
+  await expect(page.getByText("View settings copied.", {exact:true})).toBeVisible();
+  const copied = await page.evaluate(async () => JSON.parse(await navigator.clipboard.readText()));
+  const save = page.waitForResponse(r => r.request().method() === "PUT" && r.url().endsWith(url));
+  await button("Flag").click();
+  const {evidence} = await (await save).json();
+  await page.getByText("Flag details (optional)", {exact:true}).click();
+  await expect(button("Open saved view")).toBeVisible();
+  const before = await canvas.screenshot();
+  expect(copied.underlay_vmax).toBeLessThanOrEqual(100);
+  expect(copied.underlay_vmin).toBeLessThan(copied.underlay_vmax);
+  expect(evidence.settings).toMatchObject({underlay_vmin:copied.underlay_vmin, underlay_vmax:copied.underlay_vmax});
+  await page.reload();
+  await expect(frame).toHaveValue("1");
+  await page.getByText("Flag details (optional)", {exact:true}).click();
+  await button("Open saved view").click();
+  await expect(page.getByText("Saved view opened.", {exact:true})).toBeVisible();
+  await expect(frame).toHaveValue("4");
+  expect(await canvas.screenshot()).toEqual(before);
+  await reset();
+});
+
+for (const mode of ["Interactive", "Mosaic"]) for (const enable of [true, false]) {
+  test(mode + " flags reopen after turning signed overlays " + (enable ? "on" : "off"), async ({page, request}) => {
+    const {url, reset} = await openCleanCase(page, request, enable ? "Time series" : "Statistical map");
+    const button = name => page.getByRole("button", {name, exact:true});
+    await button("Combined").click();
+    if (mode === "Interactive") await button(mode).click();
+    await expect(button("Export image")).toBeVisible();
+    await openViewer(page);
+    if (mode === "Interactive") await page.getByText("Options", {exact:true}).click();
+    const signed = page.getByLabel("Signed overlay", {exact:true});
+    await signed.setChecked(enable);
+    const applied = page.waitForResponse(r => r.url().includes(mode === "Interactive" ? "/api/settings/" : "/api/mosaic/"));
+    await button("Apply settings").click();
+    expect((await applied).ok()).toBe(true);
+    await expect(button("Apply settings")).toBeEnabled();
+    await expect(button("Export image")).toBeVisible();
+    const save = page.waitForResponse(r => r.request().method() === "PUT" && r.url().endsWith(url));
+    await button("Flag").click();
+    const response = await save;
+    expect(response.ok()).toBe(true);
+    expect((await response.json()).evidence.settings.signed_overlay).toBe(enable);
+    await page.reload();
+    await expect(button("Export image")).toBeVisible();
+    await page.getByText("Flag details (optional)", {exact:true}).click();
+    await button("Open saved view").click();
+    await expect(page.getByText("Saved view opened.", {exact:true})).toBeVisible();
+    await expect(button(mode)).toHaveAttribute("aria-pressed", "true");
+    await openViewer(page);
+    await expect(signed).toBeChecked({checked:enable});
+    await reset();
+  });
+}
+
+test("a delayed 4D frame uses the signed threshold applied while it was loading", async ({page, request}) => {
+  const {url, reset} = await openCleanCase(page, request, "Time series");
+  const button = name => page.getByRole("button", {name, exact:true});
+  await button("Combined").click();
+  await button("Interactive").click();
+  await expect(button("Export image")).toBeVisible();
+  await openViewer(page);
+  await page.getByText("Options", {exact:true}).click();
+  await page.getByLabel("Signed overlay", {exact:true}).check();
+  await button("Apply settings").click();
+  await expect(button("Apply settings")).toBeEnabled();
+  await expect(button("Export image")).toBeVisible();
+
+  const frame = page.getByRole("spinbutton", {name:"Processed frame", exact:true});
+  const reading = page.locator("#viewer .location");
+  const scale = page.getByLabel("Processed display scale", {exact:true});
+  const warning = "No nonzero overlay values reach the signed threshold (95)";
+  await expect(scale).toBeVisible();
+  const held = Promise.withResolvers();
+  await page.route("**/overlay/frame/1.nii", route => held.resolve(route), {times:1});
+  await frame.press("ArrowUp");
+  const route = await held.promise;
+  try {
+    await page.getByLabel("Hide below magnitude", {exact:true}).fill("95");
+    await page.getByLabel("Full color at magnitude", {exact:true}).fill("100");
+    await button("Apply settings").click();
+    await expect(reading).toContainText(warning);
+    await expect(scale).toBeHidden();
+  } finally {
+    await route.continue();
+  }
+  await expect(frame).toHaveValue("2");
+  await expect(reading).toContainText("Value 20 / 45");
+  await expect(reading).toContainText(warning);
+  await expect(scale).toBeHidden();
+
+  const save = page.waitForResponse(r => r.request().method() === "PUT" && r.url().endsWith(url));
+  await button("Flag").click();
+  const {evidence} = await (await save).json();
+  expect(evidence.frames.overlay).toBe(2);
+  expect(Number(evidence.settings.signed_threshold)).toBe(95);
+  await page.getByText("Flag details (optional)", {exact:true}).click();
+  await button("Open saved view").click();
+  await expect(page.getByText("Saved view opened.", {exact:true})).toBeVisible();
+  await expect(reading).toContainText(warning);
+  await expect(scale).toBeHidden();
+  await reset();
+});
+
+test("reopening a saved flat frame discards a later frame's automatic contrast", async ({page, request}) => {
+  const {url, reset} = await openCleanCase(page, request, "Flat opening frame");
+  const button = name => page.getByRole("button", {name, exact:true});
+  const frame = page.getByRole("spinbutton", {name:"Signal frame", exact:true});
+  const canvas = page.getByLabel("Signal orthogonal views", {exact:true});
+  await expect(page.locator("#viewer .location")).toContainText("Value 40");
+  const save = page.waitForResponse(r => r.request().method() === "PUT" && r.url().endsWith(url));
+  await button("Flag").click();
+  const {evidence} = await (await save).json();
+  expect(evidence.frames.signal).toBe(1);
+  await page.getByText("Flag details (optional)", {exact:true}).click();
+  await expect(button("Open saved view")).toBeVisible();
+  const flat = await canvas.screenshot();
+  await frame.press("ArrowUp");
+  await expect(frame).toHaveValue("2");
+  expect(await canvas.screenshot()).not.toEqual(flat);
+  await button("Open saved view").click();
+  await expect(page.getByText("Saved view opened.", {exact:true})).toBeVisible();
+  await expect(frame).toHaveValue("1");
+  expect(await canvas.screenshot()).toEqual(flat);
+  await reset();
+});
+
+test("a delayed palette does not restore an empty window over the first finite frame", async ({page}) => {
+  await page.goto("/");
+  await page.locator("#task").selectOption("Time series with missing voxels");
+  const button = name => page.getByRole("button", {name, exact:true});
+  const frame = page.getByRole("spinbutton", {name:"Underlay frame", exact:true});
+  const canvas = page.getByLabel("Underlay orthogonal views");
+  const palette = page.locator('#controls [name="underlay_cmap"]');
+  await expect(page.locator("#viewer .location")).toContainText("no finite voxels");
+  await openViewer(page);
+  const held = Promise.withResolvers();
+  await page.route("**/api/palette/hot", route => held.resolve(route), {times:1});
+  await palette.selectOption("hot");
+  await button("Apply settings").click();
+  const route = await held.promise;
+  try {
+    await frame.press("ArrowUp");
+    await expect(frame).toHaveValue("2");
+  } finally {
+    await route.continue();
+  }
+  await expect(palette).toHaveAttribute("data-initial", "hot");
+  const delayed = await canvas.screenshot();
+
+  // Applying the same palette after the frame has loaded should give identical pixels.
+  for (const name of ["gray", "hot"]) {
+    await palette.selectOption(name);
+    await button("Apply settings").click();
+    await expect(palette).toHaveAttribute("data-initial", name);
+  }
+  expect((await canvas.screenshot()).equals(delayed)).toBe(true);
+});
+
+for (const [paletteLayer, other, field] of [
+  ["Processed", "Raw", "overlay_cmap"], ["Raw", "Processed", "underlay_cmap"],
+]) {
+  test("a delayed " + paletteLayer + " palette preserves the other pane's first usable frame", async ({page, request}) => {
+    await openCleanCase(page, request, "Paired opening frames");
+    const button = name => page.getByRole("button", {name, exact:true});
+    await openViewer(page);
+    await expect(button("Export image")).toBeVisible();
+    const frame = page.getByRole("spinbutton", {name:other + " frame", exact:true});
+    const canvas = page.getByLabel(other + " orthogonal views", {exact:true});
+    const palette = page.locator('#controls [name="' + field + '"]');
+    await button("Select " + paletteLayer + " layer").click();
+    const held = Promise.withResolvers();
+    await page.route("**/api/palette/hot", route => held.resolve(route), {times:1});
+    await palette.selectOption("hot");
+    await button("Apply settings").click();
+    const route = await held.promise;
+    let visible;
+    try {
+      await frame.press("ArrowUp");
+      await expect(frame).toHaveValue("2");
+      visible = await canvas.screenshot();
+    } finally {
+      await route.continue();
+    }
+    await expect(palette).toHaveAttribute("data-initial", "hot");
+    await expect(frame).toHaveValue("2");
+    expect((await canvas.screenshot()).equals(visible)).toBe(true);
+  });
+}
+
+test("a rejected second pane's range leaves the first pane untouched", async ({page, request}) => {
+  await openSeries(page, request);
+  const button = name => page.getByRole("button", {name, exact:true});
+  await openViewer(page);
+  await expect(button("Export image")).toBeVisible();
+  const raw = page.getByLabel("Raw orthogonal views", {exact:true});
+  await button("Select Raw layer").click();
+  const high = page.locator('#controls [name="underlay_vmax"]');
+  await high.fill("40");
+  await button("Select Processed layer").click();
+  await page.locator('#controls [name="vmin"]').fill("1");
+  await page.locator('#controls [name="vmax"]').fill("1.000000001");
+  const before = await raw.screenshot();
+  await button("Apply settings").click();
+  await expect(page.locator("#settings-error")).toContainText("needs more intensity precision");
+  await expect(high).toHaveAttribute("data-initial", "100");
+  expect((await raw.screenshot()).equals(before)).toBe(true);
 });

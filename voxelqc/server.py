@@ -19,7 +19,7 @@ from .catalog import Catalog, digest, source_stamp
 from .config import mosaic
 from .group_table import spreadsheet_row
 from .group_workspace import GroupExplorer, TableCatalog, group_table_choices, workspace_key, workspace_tables
-from .imaging import (Cache, geometry, header, image_values, named_geometry, series_frame, settings_for,
+from .imaging import (Cache, geometry, header, image_identity, image_values, named_geometry, series_frame, settings_for,
                       validate_layer_settings, validate_payload, version, wide_integer)
 from .metric_jobs import MetricJobs
 from .pipeline_flags import workspace_flags
@@ -63,7 +63,39 @@ def review_coverage(task):
 
 def review_source(task, paths):
     target = required_review_role(task, paths)
-    return digest((target, sorted((role, source_stamp(path)) for role, path in paths.items())))
+    return digest((target, sorted((role, image_identity(source_stamp(path))) for role, path in paths.items())))
+
+
+def migrate_reference_reviews(con, catalog, recorded):
+    """Upgrade old local stamps only while the original inputs are still verifiable."""
+    for case_id in set(recorded).intersection(catalog.cases):
+        task, item = catalog.cases[case_id]
+        if not task.get("references"):
+            continue
+        paths = {role: catalog.assets[asset] for role, asset in item["assets"].items()}
+        stamps = {role: source_stamp(path) for role, path in paths.items()}
+        target = required_review_role(task, paths)
+        old = digest((target, sorted(stamps.items())))
+        row = con.execute("SELECT record FROM review_versions WHERE dataset=? AND id=? AND revision=?",
+                          (catalog.namespace, case_id, old)).fetchone()
+        if not row:
+            continue
+        identities = {role: image_identity(stamp) for role, stamp in stamps.items()}
+        if any(identity[0] == "unavailable reference" for identity in identities.values()):
+            continue
+        new = digest((target, sorted(identities.items())))
+        if new == old:
+            continue
+        record = json.loads(row[0])
+        sources = (record.get("evidence") or {}).get("sources") or {}
+        for role in sources.keys() & task["references"].keys():
+            for transform in (None, "centered coordinates", "canonical affine"):
+                if sources[role] == digest((stamps[role], transform) if transform else stamps[role]):
+                    sources[role] = digest((identities[role], transform) if transform else identities[role])
+                    break
+        con.execute("""UPDATE OR IGNORE review_versions SET revision=?, record=?
+                       WHERE dataset=? AND id=? AND revision=?""",
+                    (new, json.dumps(record, sort_keys=True), catalog.namespace, case_id, old))
 
 
 @lru_cache(maxsize=64)
@@ -253,6 +285,7 @@ def create_catalog_app(catalog, state, cache_dir, *, task_names=None):
                 "SELECT id FROM review_versions WHERE dataset=? UNION SELECT id FROM reviews WHERE dataset=?",
                 (catalog.namespace, catalog.namespace))]
             remember_review_identities(con, catalog.namespace, catalog.cases, recorded)
+            migrate_reference_reviews(con, catalog, recorded)
             remember_workspace_tasks(con, catalog, recorded, task_names)
             from .builder_options import remember_criterion_definitions
             remember_criterion_definitions(con, catalog)

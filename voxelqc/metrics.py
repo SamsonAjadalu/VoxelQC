@@ -10,8 +10,8 @@ from .imaging import aligned, header, image_values, validate_payload, version
 from .mosaic import load_volume
 
 
-# Version 1 could cache measurements for images with zero-sized dimensions.
-METRIC_VERSION = 2
+# Earlier versions could lose variance in nearly constant or extreme-valued data.
+METRIC_VERSION = 3
 # Each entry defines the exported column, its unit, and its interpretation.
 METRIC_FIELDS = {
     "image": {
@@ -109,6 +109,13 @@ def paired_grid(first, second):
         raise ValueError("Paired measurements require images on the same registered, coded spatial grid")
 
 
+def scale_samples(values, low, high):
+    """Normalize a finite sample copy in place without squaring extreme magnitudes."""
+    exponent = math.frexp(max(abs(low), abs(high)))[1]
+    np.ldexp(values, -exponent, out=values)
+    return exponent
+
+
 def image_measurements(image, roi, check):
     info = image.info
     result = dict(zip(("size_x", "size_y", "size_z"), info["shape"]))
@@ -116,7 +123,8 @@ def image_measurements(image, roi, check):
         result.update(zip(("spacing_x", "spacing_y", "spacing_z"), info["voxel_spacing"]))
     result.update(frames=info["frames"], orientation=info["axes"])
     count = missing = 0
-    mean = m2 = 0.
+    mean = m2 = baseline = 0.
+    exponent = 0
     minimum, maximum = math.inf, -math.inf
     for frame in range(info["frames"]):
         check()
@@ -126,6 +134,27 @@ def image_measurements(image, roi, check):
         missing += values.size - finite.size
         if not finite.size:
             continue
+        minimum = min(minimum, float(finite.min()))
+        maximum = max(maximum, float(finite.max()))
+        # Retain small offsets even when their mean rounds to the baseline.
+        origin = max(minimum, 0.) + min(maximum, 0.)
+        finite -= origin
+        if info["frames"] == 1:
+            # Quantiles need the original range even if a distant outlier
+            # would drive ordinary samples to zero during normalization.
+            if math.isfinite(maximum - minimum):
+                lower, median, upper = np.percentile(finite, [25, 50, 75])
+            else:
+                lower, median, upper = np.percentile(finite * .5, [25, 50, 75]) * 2
+            result.update(median=float(median + origin), iqr=float(upper - lower))
+        power = scale_samples(finite, minimum, maximum)
+        origin = math.ldexp(origin, -power)
+        # A new extreme can change the scale or baseline of all previous frames.
+        if count:
+            shift = exponent - power
+            mean = math.ldexp(mean, shift) + (math.ldexp(baseline, shift) - origin)
+            m2 = math.ldexp(m2, 2 * shift)
+        baseline, exponent = origin, power
         batch_mean = float(finite.mean())
         batch_m2 = float(finite.var() * finite.size)
         total = count + finite.size
@@ -133,15 +162,11 @@ def image_measurements(image, roi, check):
         m2 += batch_m2 + delta * delta * count * finite.size / total
         mean += delta * finite.size / total
         count = total
-        minimum = min(minimum, float(finite.min()))
-        maximum = max(maximum, float(finite.max()))
-        if info["frames"] == 1:
-            lower, median, upper = np.percentile(finite, [25, 50, 75])
-            result.update(median=float(median), iqr=float(upper - lower))
     result.update(finite=int(count), nonfinite=int(missing))
     notes = []
     if count:
-        result.update(mean=mean, std=math.sqrt(max(0., m2 / count)) if math.isfinite(m2) else math.nan,
+        result.update(mean=float(np.ldexp(mean + baseline, exponent)),
+                      std=float(np.ldexp(math.sqrt(m2 / count), exponent)),
                       min=minimum, max=maximum)
     else:
         notes.append("No finite intensity samples")
@@ -180,8 +205,11 @@ def correlation_measurements(first, second, roi):
         valid &= roi
     a, b = a[valid], b[valid]
     result = {"paired_voxels": int(a.size)}
-    if a.size < 2 or np.min(a) == np.max(a) or np.min(b) == np.max(b):
-        return result, ["Correlation requires two varying finite intensity samples"]
+    for samples in (a, b):
+        if samples.size < 2 or (low := samples.min()) == (high := samples.max()):
+            return result, ["Correlation requires two varying finite intensity samples"]
+        scale_samples(samples, low, high)
+        samples -= samples[0]
     result["pearson_r"] = float(np.corrcoef(a, b)[0, 1])
     return result, []
 
@@ -191,27 +219,55 @@ def temporal_measurements(image, roi, check):
     if frames < 2:
         raise ValueError("Temporal measurements require at least two image frames")
     size = int(roi.sum()) if roi is not None else math.prod(image.info["shape"])
-    mean, m2 = np.zeros(size), np.zeros(size)
+    mean, deviation = np.zeros(size), np.zeros(size)
     complete = np.ones(size, dtype=bool)
     previous, previous_valid = None, None
     dvars = []
+    # tSNR is invariant to positive scaling within each voxel. Leave room
+    # below subnormal inputs for the running mean and sample deviation.
+    boost = 2.0 ** 64
+    scale = boost
+    limit = np.finfo(float).max / (4 * boost)
     for frame in range(frames):
         check()
         values = image.frame(frame)
         values = values[roi] if roi is not None else values.ravel()
         valid = np.isfinite(values)
         complete &= valid
-        if previous is not None:
-            common = valid & previous_valid
-            if common.any():
-                delta = values[common] - previous[common]
-                dvars.append(float(np.sqrt(np.mean(delta * delta))))
-        observed = np.where(valid, values, 0.)
-        delta = observed - mean
+        # Only extreme voxels need the opposite adjustment. Keep earlier
+        # accumulators in the same units when such a value first appears.
+        if np.fmax.reduce(values, initial=0.) > limit or np.fmin.reduce(values, initial=0.) < -limit:
+            large = (np.abs(values) > limit) & (scale == boost)
+            scale = np.where(large, .25, scale)
+            if previous is not None:
+                for array in (baseline, mean, deviation):
+                    array[large] *= .25 / boost
+        if previous is None:
+            baseline = values * scale
+            previous = values
+            previous_valid = valid
+            continue
+        common = valid & previous_valid
+        if common.any():
+            delta = values[common] - previous[common]
+            # A single difference can exceed float64 even if the RMS fits.
+            overflow = not np.isfinite(delta).all()
+            if overflow:
+                delta = values[common] * .5 - previous[common] * .5
+            power = scale_samples(delta, delta.min(), delta.max()) + int(overflow)
+            np.square(delta, out=delta)
+            dvars.append(float(np.ldexp(np.sqrt(delta.mean()), power)))
+        # Work on differences from frame one. Track sample deviation directly
+        # with the Welford recurrence to avoid overflowing or underflowing squares.
+        delta = values * scale
+        delta -= baseline
+        delta -= mean
         mean += delta / (frame + 1)
-        m2 += delta * (observed - mean)
-        previous, previous_valid = observed, valid
-    deviation = np.sqrt(np.maximum(m2 / (frames - 1), 0.))
+        deviation *= math.sqrt((frame - 1) / frame)
+        delta /= math.sqrt(frame + 1)
+        np.hypot(deviation, delta, out=deviation)
+        previous, previous_valid = values, valid
+    mean += baseline
     usable = complete & (deviation > 0) & np.isfinite(deviation) & np.isfinite(mean)
     result = {"tsnr_voxels": int(usable.sum()), "dvars_pairs": len(dvars)}
     notes = []
@@ -220,7 +276,10 @@ def temporal_measurements(image, roi, check):
     else:
         notes.append("No complete varying voxel series")
     if dvars:
-        result.update(mean_dvars=float(np.mean(dvars)), max_dvars=max(dvars))
+        peak = max(dvars)
+        samples = np.asarray(dvars)
+        power = scale_samples(samples, 0., peak)
+        result.update(mean_dvars=float(np.ldexp(samples.mean(), power)), max_dvars=peak)
     else:
         notes.append("No finite consecutive frame pairs")
     return result, notes
@@ -253,7 +312,7 @@ def calculate_metrics(spec, paths, check=lambda: None):
     if any(version(image.path) != image.stamp for image in inputs.values()):
         raise ValueError("An input image changed during measurement")
     for key, value in list(values.items()):
-        if isinstance(value, (int, float)) and not math.isfinite(value):
+        if value is None or (isinstance(value, (int, float)) and not math.isfinite(value)):
             del values[key]
             notes.append(f"{key} is undefined")
     return {"values": values, "notes": notes}

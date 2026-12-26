@@ -62,6 +62,52 @@ def wait_for_table(client, url, state="ready"):
     pytest.fail(f"Metric table did not reach {state}: {response.json}")
 
 
+def test_template_reinstall_preserves_queue_and_metrics_until_content_changes(tmp_path, monkeypatch):
+    from voxelqc.reference_data import REFERENCE_FILES
+    key = "mni152-2009c-asym-2mm"
+    first = tmp_path / "first.nii.gz"
+    second = tmp_path / "second.nii.gz"
+    data = np.arange(8).reshape(2, 2, 2)
+    save(first, data)
+    save(tmp_path / "001/scan.nii.gz", data)
+    shutil.copyfile(first, second)
+    config = tmp_path / "workspace.yaml"
+    (tmp_path / "info.csv").write_text("id,score\n001,5\n")
+    config.write_text('''metadata:
+  file: info.csv
+  subject_column: id
+tasks:
+  Registration:
+    images:
+      template: {name: Template, reference: mni152-2009c-asym-2mm}
+      scan: {name: Scan, path: "{subject}/scan.nii.gz"}
+    metrics:
+      Similarity: {type: correlation, images: [scan, template]}
+''')
+
+    def open_with(template):
+        monkeypatch.setitem(REFERENCE_FILES, key, template)
+        return create_app(config, None, tmp_path / "state", tmp_path / "cache").test_client()
+
+    original = open_with(first)
+    name = original.get("/api/workspace").json["generated_metric_tables"]["Registration"]
+    generated = "/api/group/table?task=" + name
+    imported = "/api/group/table?task=Registration"
+    assert original.post("/api/metrics/job", json={"task": name, "action": "start"}).status_code == 200
+    table = wait_for_table(original, generated).json
+    case = table["rows"][0]["case_id"]
+    assert float(table["rows"][0]["values"]["Similarity / pearson_r"]) == pytest.approx(1)
+    queue = original.get(imported).json["table_revision"]
+    relocated = open_with(second)
+    assert relocated.get(imported).json["table_revision"] == queue
+    assert relocated.get(generated).json["table_revision"] == table["table_revision"]
+    assert relocated.get("/api/metrics/case/" + case).json["source_revisions"]["template"] == (
+        relocated.get("/api/geometry/" + case).json["headers"]["template"]["source_revision"])
+    save(second, -data)
+    assert relocated.get(imported).json["table_revision"] != queue
+    assert relocated.get(generated).json["generated"]["state"] == "stale"
+
+
 def test_metrics_link_exact_cases_cache_and_export(metric_workspace, monkeypatch):
     import voxelqc.metric_jobs as jobs
     config, state, cache = metric_workspace
@@ -146,6 +192,8 @@ def test_metrics_link_exact_cases_cache_and_export(metric_workspace, monkeypatch
     ("xyzt_units", 255, "xyzt_units"),
     ("xyzt_units", 58, "xyzt_units"),  # valid spatial units, invalid temporal units
     ("datatype", 443, "443"),
+    ("mgh_type", 23, "23"),
+    ("vox_offset", np.inf, "invalid image header"),
     ("dim", [3, 0, 2, 2, 1, 1, 1, 1], "dimensions"),
 ])
 def test_malformed_header_isolated_to_affected_measurements_and_image(metric_workspace, field, value, detail):
@@ -153,7 +201,17 @@ def test_malformed_header_isolated_to_affected_measurements_and_image(metric_wor
     config.write_text(config.read_text() + "    ratings:\n      quality: {choices: [Good, Poor]}\n")
     path = config.parent / "001/A/01/raw.nii.gz"
     data = gzip.decompress(path.read_bytes())
-    if field == "compressed":
+    if field == "mgh_type":
+        config.write_text(config.read_text().replace(
+            '"{subject}/{session}/{run}/raw.nii.gz"',
+            '["{subject}/{session}/{run}/raw.nii.gz", "{subject}/{session}/{run}/raw.mgz"]'))
+        path.unlink()
+        path = path.with_name("raw.mgz")
+        nib.save(nib.MGHImage(np.ones((2, 2, 2), dtype=np.float32), np.eye(4)), path)
+        data = bytearray(gzip.decompress(path.read_bytes()))
+        np.frombuffer(data, dtype=nib.freesurfer.mghformat.header_dtype, count=1)["type"] = value
+        path.write_bytes(gzip.compress(data))
+    elif field == "compressed":
         # Invalid block type before NiBabel can even inspect the NIfTI header.
         compressed = bytearray(gzip.compress(data))
         compressed[10] |= 6
@@ -184,7 +242,9 @@ def test_malformed_header_isolated_to_affected_measurements_and_image(metric_wor
     assert geometry.status_code == 200
     assert set(geometry.json["headers"]) == {"mask"}
     assert detail in geometry.json["errors"]["raw"]
-    asset = client.get(f"/api/assets/{case['assets']['raw']}/{path.name}")
+    # The Interactive viewer requests a converted volume for FreeSurfer files.
+    asset = client.get(f"/api/volume/{case['id']}/image/raw.nii.gz" if path.suffix == ".mgz" else
+                       f"/api/assets/{case['assets']['raw']}/{path.name}")
     assert asset.status_code == 422 and detail in asset.json["error"]
     review = "/api/review/" + case["id"]
     rating = {"ratings":{"quality":{"label":"Good"}}, "review_revision":geometry.json["review_revision"]}
@@ -334,3 +394,19 @@ def test_csv_downloads_escape_formula_like_text_without_changing_source_values(m
     save(config.parent / "001/A/01/raw.nii.gz", np.full((2, 2, 2), 9))
     history = next(csv.DictReader(io.StringIO(client.get("/api/review-history.csv").text)))
     assert history["case_id"] == case["id"] and history["notes"] == "'=1+1"
+
+
+def test_csv_header_escaping_preserves_distinct_columns(metric_workspace):
+    config, state, cache = metric_workspace
+    (config.parent / "metadata.csv").write_text(
+        "id,visit,scan,=Site,'=Site,''=Site\n001,A,01,East,West,South\n")
+    client = create_app(config, None, state, cache).test_client()
+    name = client.get("/api/workspace").json["generated_metric_tables"]["MRI"]
+    client.post("/api/metrics/job", json={"task": name, "action": "start"})
+    table = wait_for_table(client, "/api/group/table?task=" + name).json
+    assert table["rows"][0]["values"]["=Site"] == "East"
+    csv_text = client.get("/api/metrics/export.csv", query_string={"task": name}).text
+    rows = csv.DictReader(io.StringIO(csv_text))
+    assert len(rows.fieldnames) == len(set(rows.fieldnames))
+    row = next(rows)
+    assert [row[k] for k in ("'''=Site", "'=Site", "''=Site")] == ["East", "West", "South"]

@@ -103,6 +103,67 @@ def test_temporal_measurements_stream_frames_with_defined_missing_value_behavior
         measure("temporal", files, ["bold"], check=cancel)
 
 
+@pytest.mark.parametrize("pair", [
+    [2**52, 2**52 + 1], [1., np.nextafter(1., 2.)], [1e225, 2e225], [1e-225, 2e-225],
+])
+def test_offset_and_scale_preserve_native_statistics(tmp_path, pair):
+    values = np.asarray(pair)
+    paths = {"scan": tmp_path / "scan.nii", "series": tmp_path / "series.nii",
+             "reference": save(tmp_path, "reference", np.array([0, 1]).reshape(1, 1, 2))}
+    for role, shape in (("scan", (1, 1, 2)), ("series", (1, 1, 1, 2))):
+        image = nib.Nifti1Image(values.reshape(shape), np.diag([2., 3., 4., 1.]), dtype=values.dtype)
+        image.header.set_xyzt_units("mm")
+        image.set_sform(image.affine, 1)
+        nib.save(image, paths[role])
+    # For two samples the population SD and IQR both equal half the gap.
+    gap = float(values[1] - values[0])
+    mean = float(values[0]) + gap / 2
+    for role in ("scan", "series"):
+        result = measure("image", paths, [role])["values"]
+        assert result["std"] == pytest.approx(gap / 2, rel=1e-12, abs=0)
+        assert result["mean"] == pytest.approx(mean, rel=1e-12, abs=0)
+        if role == "scan":
+            assert result["iqr"] == pytest.approx(gap / 2, rel=1e-12, abs=0)
+    assert measure("correlation", paths, ["scan", "reference"])["values"]["pearson_r"] == pytest.approx(1)
+    time = measure("temporal", paths, ["series"])["values"]
+    assert time["mean_tsnr"] == pytest.approx(mean / gap * np.sqrt(2))
+    assert time["mean_dvars"] == pytest.approx(gap, rel=1e-12, abs=0)
+
+
+def test_invalid_header_spacing_is_explained_alongside_valid_measurements(tmp_path):
+    image = nib.Nifti1Image(np.ones((2, 2, 2)), np.eye(4))
+    image.header.set_xyzt_units("mm")
+    image.header["pixdim"][2] = np.nan
+    nib.save(image, tmp_path / "sample.nii")
+    result = measure("image", {"scan": tmp_path / "sample.nii"}, ["scan"])
+    assert result["values"]["spacing_x"] == result["values"]["mean"] == 1
+    assert "spacing_y" not in result["values"]
+    assert "spacing_y is undefined" in result["notes"]
+
+
+def test_tsnr_counts_distinct_time_series_across_float64_range(tmp_path):
+    tiny = np.nextafter(0., 1.)
+    # Each pair has the same dimensionless ratio, including a zero baseline.
+    values = np.array([[tiny, 2 * tiny], [1., 2.], [4e307, 8e307],
+                       [0., tiny], [0., 1.], [0., 1e308]])
+    path = tmp_path / "series.nii"
+    nib.save(nib.Nifti1Image(values.reshape(6, 1, 1, 2), np.eye(4)), path)
+    result = measure("temporal", {"scan": path}, ["scan"])["values"]
+    assert result["tsnr_voxels"] == 6
+    assert result["mean_tsnr"] == pytest.approx(np.sqrt(2))
+
+
+def test_streaming_rms_and_frame_average_can_survive_overflowing_intermediates(tmp_path):
+    values = np.zeros((2, 2, 1, 3))
+    values[0, 0, 0] = [-1e308, 1e308, -1e308]
+    path = tmp_path / "series.nii"
+    nib.save(nib.Nifti1Image(values, np.eye(4)), path)
+    result = measure("temporal", {"scan": path}, ["scan"])["values"]
+    assert result["tsnr_voxels"] == 1 and result["dvars_pairs"] == 2
+    assert result["mean_tsnr"] == pytest.approx(-1 / np.sqrt(12))
+    assert result["max_dvars"] == result["mean_dvars"] == pytest.approx(1e308)
+
+
 def test_workspace_metric_groups_reference_configured_images(tmp_path):
     config = tmp_path / "workspace.yaml"
     config.write_text('''tasks:

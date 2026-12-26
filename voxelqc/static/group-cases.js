@@ -1,9 +1,15 @@
 import {identifierText} from "./chart-values.js";
 
-// Older workspaces and standalone files only supply a direct link.
+// Single-task tables can supply just a direct link.
 export function linkedCases(row) {
   if (Array.isArray(row.cases)) return row.cases;
   return row.case_id ? [{id:row.case_id, reviewable:row.reviewable}] : [];
+}
+
+// Standalone tables retain a primary ID for older clients, even when
+// separate image columns have different review decisions.
+export function directCase(row) {
+  return row.cases?.length > 1 ? null : row.case_id;
 }
 
 export function caseLabel(item) {
@@ -26,7 +32,7 @@ export function linkMessage(row) {
 
 export function showCaseLinks(container, row, address) {
   container.replaceChildren();
-  if (!row.cases?.length || row.case_id) return;
+  if (!row.cases?.length || directCase(row)) return;
   const sections = new Map();
   for (const item of row.cases) {
     if (!sections.has(item.task)) {

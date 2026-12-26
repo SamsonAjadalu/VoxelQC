@@ -1,9 +1,14 @@
+import json
+import shutil
+import sqlite3
 from copy import deepcopy
 
 import nibabel as nib
 import numpy as np
 import pytest
 
+from voxelqc.catalog import digest, version
+from voxelqc.reference_data import REFERENCE_FILES
 from voxelqc.server import create_app
 
 
@@ -42,6 +47,68 @@ tasks:
 
 def source_revisions(geometry, ids):
     return {layer: geometry["headers"][layer]["source_revision"] for layer in ids}
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_bundled_reference_preserves_reviews_across_installations(tmp_path, monkeypatch, legacy):
+    config = tmp_path / "review.yaml"
+    config.write_text("""
+tasks:
+  Registration:
+    images:
+      template: {name: MNI, reference: mni152-2009c-asym-2mm}
+      warped: {name: Warped, path: "{subject}/warped.nii.gz"}
+    default_underlay: template
+    default_overlays: [warped]
+""")
+    name = "mni152-2009c-asym-2mm"
+    (tmp_path / "001").mkdir()
+    scan = tmp_path / "001/warped.nii.gz"
+    template = tmp_path / "first.nii.gz"
+    image = nib.Nifti1Image(np.ones((4, 4, 4), dtype=np.float32), np.eye(4))
+    image.header.set_xyzt_units("mm")
+    nib.save(image, template)
+    shutil.copyfile(template, scan)
+    monkeypatch.setitem(REFERENCE_FILES, name, template)
+    state = tmp_path / "state"
+
+    def viewer():
+        return create_app(config, None, state, tmp_path / "cache").test_client()
+
+    first = viewer()
+    case, = first.get("/api/workspace").json["tasks"][0]["cases"]
+    url = "/api/review/" + case["id"]
+    geometry = "/api/geometry/" + case["id"]
+    view = {"mode": "mosaic", "display": "combined", "columns": 0, "zoom": 1,
+            "frames": {}, "mask": False, "settings": {},
+            "layers": {"underlay": "template", "overlays": ["warped"], "comparison": None,
+                       "selected": "warped", "settings": {}},
+            "offsets": {"combined": {"x": 0, "y": 0}}, "prepared": [],
+            "sources": source_revisions(first.get(geometry).json, ("template", "warped"))}
+    record = first.put(url, json={"status": "Flagged", "notes": "Check alignment", "evidence": view})
+    assert record.status_code == 200, record.json
+    if legacy:
+        # An older installation used the absolute reference path and file times.
+        old = deepcopy(record.json)
+        old["evidence"]["sources"]["template"] = digest(version(template))
+        old_revision = digest(("template", [("template", version(template)), ("warped", version(scan))]))
+        with sqlite3.connect(state / "reviews.sqlite") as db:
+            db.execute("UPDATE review_versions SET revision=?, record=?", (old_revision, json.dumps(old)))
+        assert viewer().get(url + "/context").json["record"] == record.json
+
+    copy = tmp_path / "second.nii.gz"
+    shutil.copyfile(template, copy)
+    monkeypatch.setitem(REFERENCE_FILES, name, copy)
+    second = viewer()
+    assert second.get(url + "/context").json["record"] == record.json
+    assert source_revisions(second.get(geometry).json, view["sources"]) == view["sources"]
+    assert second.put(url, json=record.json).status_code == 200
+    assert first.get(url + "/context").status_code == 200
+
+    # Changed template content must still invalidate the review.
+    nib.save(nib.Nifti1Image(np.zeros(image.shape, dtype=np.float32), np.eye(4)), copy)
+    assert second.get(url + "/context").json["record"] is None
+    assert "Check alignment" in second.get("/api/review-history.csv").text
 
 
 def test_named_saved_view_validates_active_layers_order_frames_and_sources(named_workspace):

@@ -1115,6 +1115,27 @@ function toggleReviewStatus(c, selected) {
   }
 }
 
+// A later 4D frame can still be using the first finite frame's intensity window.
+function* displayedWindows() {
+  for (const volume of volumes) {
+    for (const [index, id] of paneLayers(volume.role).entries()) {
+      const {low, high, signed} = volume.displayWindow(index);
+      if (!signed && Number.isFinite(low) && Number.isFinite(high) && low < high)
+        yield [id, {low, high}];
+    }
+  }
+}
+
+function legacyWindows() {
+  const settings = {};
+  for (const [role, {low, high}] of displayedWindows()) {
+    const prefix = role === "underlay" ? "underlay_" : "";
+    settings[prefix + "vmin"] = low;
+    settings[prefix + "vmax"] = high;
+  }
+  return settings;
+}
+
 function namedSnapshot(useDisplayedWindows = false) {
   const visible = displayedLayers();
   const comparison = ["overlay", "side_by_side"].includes(display) ? namedView.comparison : null;
@@ -1124,20 +1145,15 @@ function namedSnapshot(useDisplayedWindows = false) {
   const settings = Object.fromEntries(visible.filter(id => Object.hasOwn(layerSettings, id))
     .map(id => [id, layerSettings[id]]));
   if (useDisplayedWindows) {
-    for (const volume of volumes) {
-      paneLayers(volume.role).forEach((id, index) => {
-        const {low, high, signed} = volume.displayWindow(index);
-        if (!signed && Number.isFinite(low) && Number.isFinite(high) && low < high)
-          settings[id] = {...(Object.hasOwn(settings, id) ? settings[id] : {}), low, high};
-      });
-    }
+    for (const [id, window] of displayedWindows())
+      settings[id] = {...(Object.hasOwn(settings, id) ? settings[id] : {}), ...window};
   }
   return {underlay, checked, base:display === "grid" ? null : base, overlays, comparison,
     selected:selectedLayer(), settings};
 }
 
 function snapshotSettings() {
-  return Object.fromEntries(Object.entries({...task.settings, ...changes}).map(([key, value]) =>
+  return Object.fromEntries(Object.entries({...task.settings, ...viewChanges(display, changes)}).map(([key, value]) =>
     [key, Array.isArray(value) ? value.join(" ") : value]));
 }
 
@@ -1168,7 +1184,8 @@ function captureEvidence() {
   const timelineRevisions = Object.fromEntries(volumes.flatMap(volume => [...(volume.timelines ?? new Map())]
     .flatMap(([role, timeline]) => timeline.revision() ? [[role, timeline.revision()]] : [])));
   const named = usesNamedLayers();
-  return {display, positions, zoom, cameras, mask, settings:named ? snapshotSettings() : {...changes},
+  const settings = named ? snapshotSettings() : {...viewChanges(display, changes), ...legacyWindows()};
+  return {display, positions, zoom, cameras, mask, settings,
     ...supporting,
     ...resamplingEvidence(),
     ...(Object.keys(timelineRevisions).length ? {timeline_revisions:timelineRevisions} : {}),
@@ -1292,6 +1309,7 @@ async function openEvidence(c, evidence, output) {
     caseCameras.clear();
     for (const [role, camera] of Object.entries(evidence.cameras ?? {})) caseCameras.set(role, camera);
     volumeFrames.clear();
+    volumeFrameWindows.clear();
     for (const [role, number] of Object.entries(evidence.frames)) volumeFrames.set(role, number - 1);
     let restoredView = false, restoredFigure;
     const announceOpened = () => {
@@ -2575,12 +2593,17 @@ function editSettings(visibilityOnly = false) {
       }
       if (signal.aborted || !form.isConnected) return;
       if (!named && mode === "interactive" && useMask === maskOn && volumes.length === roles.length) {
-        const update = await Promise.all(volumes.map(volume =>
+        const panes = volumes.slice();
+        const validators = await Promise.all(panes.map(volume =>
           volume.prepareDisplay(prepared.get(volume.role), contrast?.role)));
         signal.throwIfAborted();
-        if (update.every(Boolean)) {
+        if (same(panes, volumes) && validators.every(Boolean)) {
+          const updates = validators.map((validate, index) => {
+            validatingRole = panes[index].role;
+            return validate();
+          });
           changes = draft;
-          for (const apply of update) apply();
+          for (const apply of updates) apply();
           if (contrast) restoreContrastFields(contrast.keys);
           else for (const field of form.querySelectorAll("[name]")) field.dataset.initial = field.value;
           return;
@@ -3678,7 +3701,8 @@ async function showView(prepared = new Map(), retryPosition = false, preserveSet
               ? Object.assign({}, ...volumes.map(volume => volume.frameSettings()))
               : mosaicFrames(selected.flatMap(pane => paneLayers(pane)));
             try {
-              const settings = { ...await validatedSettings(display, changes, copySignal) };
+              const windows = interactive && !named ? legacyWindows() : {};
+              const settings = { ...await validatedSettings(display, changes, copySignal), ...windows };
               copySignal.throwIfAborted();
               if (!named) for (const key of inactiveLayerSettings(display, settings.signed_overlay)) delete settings[key];
               const mask = maskOn && maskApplies(interactive);

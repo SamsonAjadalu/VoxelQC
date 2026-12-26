@@ -85,6 +85,69 @@ test("a replacement MRN cannot inherit an old review or bookmark and history sta
   });
 });
 
+test("standalone tables expose each volume and figure task for review and export", async ({page, request}, testInfo) => {
+  const {dataset_root} = await (await request.get("/api/workspace")).json();
+  const scan = await readFile(path.join(dataset_root, "001/visit-A/anat.nii.gz"));
+  await writeFile(testInfo.outputPath("t1.nii.gz"), scan);
+  await writeFile(testInfo.outputPath("bold.nii.gz"), scan);
+  await writeFile(testInfo.outputPath("qc.png"), png);
+  const csv = testInfo.outputPath("mixed.csv");
+  await writeFile(csv, "participant_id,anat,func,plot,score\n001,t1.nii.gz,bold.nii.gz,qc.png,4\n002,,,qc.png,5\n");
+  await serve(csv, async origin => {
+    const {tasks} = await (await page.request.get(origin + "/api/workspace")).json();
+    const figures = tasks.find(t => t.name === "Review images").cases;
+    await page.goto(origin);
+    await page.locator("#row-select").selectOption("0");
+    await expect(page.locator("#open-case")).toBeHidden();
+    await expect(page.locator("#case-links h3")).toHaveText(["Volume · anat", "Volume · func", "Review images"]);
+    await page.locator("#plot").press("Enter");
+    await expect(page.locator("#case-links a")).toHaveCount(3);
+    await page.getByRole("link", {name:"Review images · 001"}).click();
+    await expect(page.locator("#task")).toHaveValue("Review images");
+    await page.getByRole("button", {name:"Pass", exact:true}).click();
+    await page.getByRole("link", {name:"Back to Group QC"}).click();
+    await page.locator("#review-queue > summary").click();
+    await page.locator("#queue-column").selectOption("score");
+    await page.locator("#queue-min").fill("3");
+    await page.getByRole("button", {name:"Apply filter"}).click();
+    await expect(page.locator("#queue-open")).toBeDisabled();
+    // An older bookmark specified only the primary case, without task choices.
+    const bookmark = new URL(page.url());
+    bookmark.searchParams.delete("queue_choose");
+    bookmark.searchParams.set("queue_resume", "a".repeat(36));
+    bookmark.searchParams.set("queue_case", tasks[0].cases[0].id);
+    await page.goto(bookmark.href);
+    await expect(page.locator("#queue-choices input")).toHaveCount(3);
+    await expect(page.locator("#queue-choices input:checked")).toHaveCount(0);
+    await expect(page.locator("#queue-open")).toBeDisabled();
+    await expect(page.locator("#queue-resume")).toBeHidden();
+    await page.locator("#queue-all").click();
+    await expect(page.locator("#queue-preview")).toContainText("4 unique scans");
+    await expect(page.locator("#queue-preview")).toContainText("1 passed");
+    const download = page.waitForEvent("download");
+    await page.locator("#queue-export").click();
+    const exported = await readFile(await (await download).path(), "utf8");
+    expect(exported.trimEnd().split("\r\n")).toHaveLength(5);
+    for (const task of tasks) {
+      expect(exported).toContain(`"${task.name}"`);
+      for (const item of task.cases) expect(exported).toContain(item.id);
+    }
+    expect(exported).toContain(`"${figures[0].id}","Passed"`);
+    await page.locator("#queue-choices input[value='Volume · anat']").uncheck();
+    await page.locator("#queue-choices input[value='Volume · func']").uncheck();
+    await page.locator("#queue-open").click();
+    await expect(page.locator("#position")).toHaveText("1 of 2 in review queue");
+    await expect(page.locator("#task")).toHaveValue("Review images");
+    await page.getByRole("button", {name:"Next case"}).click();
+    await expect(page.locator("#identity")).toHaveText("002");
+    await page.getByRole("link", {name:"Back to Group QC"}).click();
+    await expect(page.locator("#open-case")).toBeVisible();
+    await page.locator("#queue-resume").click();
+    await expect(page.locator("#position")).toHaveText("2 of 2 in review queue");
+    expect(new URL(page.url()).searchParams.get("case")).toBe(figures[1].id);
+  });
+});
+
 test("legacy metadata shared by two tasks offers matching scans and never substitutes the other task", async ({page}, testInfo) => {
   for (const image of ["001-raw.png", "002-raw.png", "001-mask.png"]) await writeFile(testInfo.outputPath(image), png);
   await writeFile(testInfo.outputPath("scores.csv"), "sid,quality\n001,1.3\n002,2.2\n");
@@ -137,6 +200,54 @@ async function fitsViewport(page) {
   }));
   expect(dimensions.document).toBeLessThanOrEqual(dimensions.viewport + 1);
 }
+
+test("grouping and exact filters preserve distinct literal image paths", async ({page}, testInfo) => {
+  const csv = testInfo.outputPath("paths.csv");
+  await writeFile(csv, "id,plot,score\n001,qc.png,2\n002, qc.png,3\n");
+  for (const name of ["qc.png", " qc.png"]) await writeFile(testInfo.outputPath(name), png);
+  await serve(csv, async origin => {
+    await page.goto(origin);
+    await page.locator("#group-field").selectOption("plot");
+    await expect(page.locator("#legend")).toContainText('" qc.png" (1)');
+    await expect(page.locator("#legend")).toContainText("qc.png (1)");
+    await page.locator("#review-queue > summary").click();
+    await page.locator("#queue-column").selectOption("plot");
+    await expect(page.locator("#queue-values option")).toHaveCount(2);
+    await page.locator("#queue-value").fill(" qc.png");
+    await page.getByRole("button", {name:"Apply filter"}).click();
+    await expect(page.locator("#plot [data-queue-match]")).toHaveAttribute("data-row", "1");
+    await page.reload();
+    await expect(page.locator("#queue-value")).toHaveValue(" qc.png");
+    await page.emulateMedia({media:"print"});
+    await page.evaluate(() => window.dispatchEvent(new Event("beforeprint")));
+    expect(await page.locator("#group-report dl").innerText()).toContain('plot = " qc.png"');
+    await page.evaluate(() => window.dispatchEvent(new Event("afterprint")));
+    await page.emulateMedia({media:"screen"});
+    await page.locator("#queue-open").click();
+    await expect(page.locator("#position")).toHaveText("1 of 1 in review queue");
+    await expect(page.locator("#identity")).toHaveText("002");
+  });
+});
+
+test("table and queue exports keep distinct headers when escaping formula-like text", async ({page}, testInfo) => {
+  const csv = testInfo.outputPath("headers.csv");
+  await writeFile(csv, "id,=Site,'=Site,''=Site,review_status,score,plot\n001,=North,South,West,local,-2.5,qc.png\n");
+  await writeFile(testInfo.outputPath("qc.png"), png);
+  await serve(csv, async origin => {
+    await page.goto(origin);
+    await page.locator("#table-panel > summary").click();
+    await page.getByRole("checkbox", {name:"Select row 1 for review"}).check();
+    await page.locator("#queue-selection").click();
+    for (const id of ["table", "queue"]) {
+      const pending = page.waitForEvent("download");
+      await page.locator(`#${id}-export`).click();
+      const [headers, values] = (await readFile(await (await pending).path(), "utf8")).split("\r\n");
+      expect(headers).toContain(`"id","'''=Site","'=Site","''=Site","review_status","score","plot"`);
+      expect(values).toContain(`"001","'=North","South","West","local","-2.5","qc.png"`);
+      if (id === "queue") expect(headers).toContain('"_review_status"');
+    }
+  });
+});
 
 test("a CSV scatterplot can open the exact overlapping pipeline row and retain its state on return", async ({page, csvURL}) => {
   await page.setViewportSize({width:390, height:844});

@@ -179,6 +179,8 @@ with TemporaryDirectory(prefix="voxelqc-browser-") as d:
     missing_frame = np.full_like(gap, np.nan)
     image = nib.Nifti1Image(np.stack([missing_frame, gap, missing_frame, gap * 2], axis=3), np.eye(4))
     nib.save(image, series / "001-gaps.nii.gz")
+    image = nib.Nifti1Image(np.stack([np.full_like(gap, 40), gap], axis=3), np.eye(4))
+    nib.save(image, series / "001-flat.nii.gz")
     dense = root / "dataset" / "dense" / "001" / "visit-A"
     dense.mkdir(parents=True)
     x, y, z = np.ogrid[-16:16, -20:20, -35:35]
@@ -224,6 +226,14 @@ with TemporaryDirectory(prefix="voxelqc-browser-") as d:
                    '      overlay:\n        file: "series/{subject}-processed.tsv"\n'
                    '        frame_column: volume\n        frame_base: 0\n        traces: [{column: signal}]\n'
                    '  Time series with missing voxels:\n    underlay: "series/{subject}-gaps.nii.gz"\n'
+                   '    default_mode: interactive\n'
+                   '  Paired opening frames:\n'
+                   '    underlay: "series/{subject}-gaps.nii.gz"\n'
+                   '    overlay: "series/{subject}-flat.nii.gz"\n'
+                   '    underlay_name: Raw\n    overlay_name: Processed\n'
+                   '    default_mode: interactive\n    default_display: side_by_side\n'
+                   '  Flat opening frame:\n'
+                   '    images: {signal: {name: Signal, path: "series/{subject}-flat.nii.gz"}}\n'
                    '    default_mode: interactive\n'
                    '  Manual ratings:\n    underlay: "{subject}/{session}/anat.nii.gz"\n'
                    '    ratings:\n'

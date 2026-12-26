@@ -16,7 +16,7 @@ import nibabel
 from .catalog import digest, unique_columns
 from .config import IDS
 from .group_table import spreadsheet_row
-from .imaging import Cache, version
+from .imaging import Cache, image_identity, version
 from .metadata import case_dimensions
 from .metrics import METRIC_FIELDS, METRIC_VERSION, calculate_metrics, metric_column, required_images
 
@@ -32,6 +32,10 @@ def stamp(path):
         return list(version(path))
     except OSError:
         return [str(path), None]
+
+
+def metric_source(path):
+    return image_identity(stamp(path)) if path is not None else None
 
 
 def read_json(path):
@@ -109,7 +113,7 @@ class MetricPlan:
 
     def source_revisions(self, catalog, item):
         paths = self.paths(catalog, item)
-        return {role:stamp(paths.get(role)) for role in self.roles}
+        return {role:metric_source(paths.get(role)) for role in self.roles}
 
     def snapshot(self, catalog):
         inputs = []
@@ -289,7 +293,7 @@ class MetricJobs:
 
         def compute(path):
             result = calculate_metrics(spec, selected, check)
-            if any(stamp(selected.get(role)) != revisions[role] for role in used):
+            if any(metric_source(selected.get(role)) != revisions[role] for role in used):
                 raise ValueError("An input image changed during QC measurement")
             path.write_text(json.dumps(result, allow_nan=False), encoding="utf-8")
 
@@ -374,7 +378,16 @@ class MetricJobs:
     def export_csv(result):
         output = io.StringIO(newline="")
         writer = csv.writer(output)
-        writer.writerow(spreadsheet_row(["case_id", "metric_definition_version", "source_revision", *result["fields"]]))
+        fields = ["case_id", "metric_definition_version", "source_revision", *result["fields"]]
+        header = spreadsheet_row(fields)
+        # Escaping =Site must not overwrite an existing '=Site on CSV import.
+        reserved = set(fields)
+        for index, field in enumerate(fields):
+            if header[index] != field:
+                while header[index] in reserved:
+                    header[index] = "'" + header[index]
+                reserved.add(header[index])
+        writer.writerow(header)
         for row in result["rows"]:
             writer.writerow(spreadsheet_row([row["case_id"], result["version"], row["source_revision"],
                                              *(row["values"][field] for field in result["fields"])]))

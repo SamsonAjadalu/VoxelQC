@@ -55,7 +55,8 @@ test("three named layers draw in order and only the chosen layer's opacity chang
     const {volume, layers} = window.renderTest;
     const next = Object.fromEntries(layers.map(({id, settings}) => [id, settings]));
     next.top = {...next.top, opacity:0};
-    const apply = await volume.prepareDisplay({}, "top", next);
+    const validate = await volume.prepareDisplay({}, "top", next);
+    const apply = validate();
     apply();
   });
   const after = await pixelColors(page, canvas);

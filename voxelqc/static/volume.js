@@ -666,18 +666,20 @@ export async function mountVolume(canvas, location, layers, settings, signal, ti
   }
   async function readLayer(layer, index, frame, readSignal = signal) {
     const url = layer.frameUrl ? layer.frameUrl + frame + ".nii" : layer.url;
-    const window = windowFor(layer, index);
-    const [response, cmap] = await Promise.all([fetchData(url, {signal:readSignal}), colormap(nv, window.cmap)]);
+    const requested = windowFor(layer, index);
+    const [response, cmap] = await Promise.all([fetchData(url, {signal:readSignal}), colormap(nv, requested.cmap)]);
     const bytes = await readNiftiBuffer(response, layer.title, readSignal, textureLimit);
     const image = await NVImage.loadFromFile({
       file: new File([bytes], layer.name),
       name: layer.name,
       colormap: cmap,
-      opacity: window.opacity,
+      opacity: requested.opacity,
       ignoreZeroVoxels: true,
     });
     readSignal.throwIfAborted();
     if (!image.img?.length) throw new Error("Empty or unreadable NIfTI image");
+    // Contrast may have changed while this frame was fetched and decoded.
+    const window = windowFor(layer, index);
     let source = window.signed ? image : physicalDisplay(image, layer.title);
     let recalibrate = source !== image;
     let unavailable = false;
@@ -820,14 +822,19 @@ export async function mountVolume(canvas, location, layers, settings, signal, ti
         return {before, after};
       });
       if (updates.some(update => update && update.before.signed !== update.after.signed)) return;
-      const limits = updates.map((update, index) => {
-        if (!update || update.after.signed) return null;
-        const image = nv.volumes[index];
-        const range = frameWindows.get(layerKey(layers[index])) || automaticWindows[index] || [image.cal_min, image.cal_max];
-        return displayLimits(update.after, range, layers[index].title);
-      });
       const maps = await Promise.all(updates.map(update => update && !update.after.signed ? colormap(nv, update.after.cmap) : null));
-      return () => {
+      // A series can acquire its first usable range while another pane loads.
+      // Resolve ranges only once the caller has all palettes, before any pane changes.
+      return function validate() {
+        const limits = updates.map((update, index) => {
+          if (!update || update.after.signed) return null;
+          const image = nv.volumes[index];
+          const range = frameWindows.get(layerKey(layers[index])) || automaticWindows[index] || [image.cal_min, image.cal_max];
+          return displayLimits(update.after, range, layers[index].title);
+        });
+        return () => apply(limits);
+      };
+      function apply(limits) {
         settings = {...next};
         layerSettings = nextLayers;
         layers.forEach((layer, index) => {
@@ -854,7 +861,7 @@ export async function mountVolume(canvas, location, layers, settings, signal, ti
           layerOpacity[index] = displayOpacity(index, after, layerNotices[index], unavailableFrames[index], emptyFrames[index]);
         });
         updateLayers();
-      };
+      }
     },
     hasBinaryOverlay() {
       return layers.length === 2 && !layers[1].frameUrl && binaryMask(sourceVolumes[1]);

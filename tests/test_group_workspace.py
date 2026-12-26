@@ -220,6 +220,16 @@ def test_csv_opens_exact_assets_and_keeps_rows_without_images(tmp_path):
     assert all(r["case_id"] is None and r["preview"] is None for r in rows[2:])
     first, second = rows[:2]
     assert first["case_id"] != second["case_id"]
+    # The primary volume link remains available, but the figure has its own
+    # decision and must be eligible for the same row's review queue.
+    primary, figure = first["cases"]
+    assert (primary["task"], primary["id"]) == ("Volume · scan", first["case_id"])
+    assert figure["task"] == "Review images" and figure["id"] != second["case_id"]
+    assert [case["id"] for case in second["cases"]] == [second["case_id"]]
+    assert not any(row["cases"] for row in rows[2:])
+    context = "/api/review/" + figure["id"] + "/context"
+    revision = {"queue_revision": group["table_revision"]}
+    assert client.get(context, query_string=revision).status_code == 200
     assert client.get(first["preview"]).data == (root / "one space.jpg").read_bytes()
     assert client.get("/api/geometry/" + first["case_id"]).json["headers"]["underlay"]["shape"] == [6, 6, 6]
     assert b'app.js' in client.get("/?case=" + second["case_id"]).data
@@ -228,6 +238,9 @@ def test_csv_opens_exact_assets_and_keeps_rows_without_images(tmp_path):
     export = list(csv.DictReader(io.StringIO(client.get("/api/export.csv").get_data(as_text=True))))
     passed, = [record for record in export if record["status"] == "Passed"]
     assert (passed["table_row"], passed["case_id"], passed["source_table"]) == ("2", second["case_id"], table.name)
+    Image.new("RGB", (6, 6), color="blue").save(root / "one space.jpg")
+    assert client.get(context, query_string=revision).status_code == 409
+    assert client.get("/api/group/table").json["table_revision"] != group["table_revision"]
     # A changed measurement and reordered input keep reviews attached to unique resources.
     data[1][2] = 10
     write_rows(table, [header, *reversed(data)])
