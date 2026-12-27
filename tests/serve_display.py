@@ -139,6 +139,21 @@ def fixtures(root):
                 key = name + str(version) + suffix
                 save(key, np.full(x.shape, 5 if slope else 0, dtype=np.int16), version=version, endian=endian, scaling=(slope, 100))
                 task(key, "brain", key, vmin=0, vmax=100, **limits)
+    for degrees in (5, 32):
+        angle = np.deg2rad(degrees)
+        fine = np.eye(4)
+        fine[:2, :2] = [[np.cos(angle), -np.sin(angle)], [np.sin(angle), np.cos(angle)]]
+        coarse = fine @ np.diag([2, 2, 2, 1])
+        labels = np.arange(1, 1251, dtype=np.float32).reshape((25, 25, 2))
+        fine_labels = labels[np.ix_(*(np.minimum((np.arange(2*n) + 1) // 2, n-1) for n in labels.shape))]
+        # Extend one field past the high face, including additional integer
+        # texture coordinates. Out-of-bounds ties must stay transparent.
+        if degrees == 32:
+            fine_labels = np.pad(fine_labels, [(0, 4), (0, 4), (0, 0)])
+        save(f"fine{degrees}", np.full(fine_labels.shape, 60, dtype=np.int16), fine)
+        for name, values, affine in (("Native", labels, coarse), ("Reference", fine_labels, fine)):
+            save(name + str(degrees), values, affine)
+            task(name + str(degrees), f"fine{degrees}", name + str(degrees), vmin=0, vmax=1250, **limits)
     return tasks
 
 

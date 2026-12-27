@@ -1277,7 +1277,8 @@ def create_catalog_app(catalog, state, cache_dir, *, task_names=None):
                     previous_ratings.get(key) not in (expected_ratings.get(key), ratings.get(key))
                     for key in row["ratings"])
                 if review_conflict or rating_conflict:
-                    return jsonify(error="This review has changed since you opened it.", current=current), 409
+                    return jsonify(error="This review has changed since you opened it.", current=current,
+                                   generation=review_generation(con, catalog.namespace)), 409
             requires_image = (writes_review and status == "Passed" or
                               writes_ratings and any(ratings.get(key) is not None for key in row["ratings"]))
             if requires_image:

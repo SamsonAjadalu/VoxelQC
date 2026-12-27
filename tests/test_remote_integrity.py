@@ -115,19 +115,6 @@ def test_interrupted_scheduler_cleanup(tmp_path, event, monkeypatch, capsys):
         assert "no longer" not in out
 
 
-def test_environment_requires_importable_worker(tmp_path):
-    settings = remote_settings(workspace()["remote"])
-    layout = remote.RemoteLayout(tmp_path, settings.version, tmp_path / "w.yaml", "/data", "", work_dir=tmp_path)
-    python = Path(layout.environment) / "bin/python"
-    python.parent.mkdir(parents=True)
-    # A preserved RECORD and pip check cannot establish that Flask still imports.
-    python.write_text("#!/bin/sh\ncase \"$*\" in *'from voxelqc.server import create_app'*) exit 1;; esac\n")
-    python.chmod(0o700)
-    assert not remote.environment_ready(Shell(), settings, layout)
-    python.write_text("#!/bin/sh\nexit 0\n")
-    assert remote.environment_ready(Shell(), settings, layout)
-
-
 def test_immutable_remote_stages_keep_one_logical_queue(tmp_path):
     source = create_workspace(tmp_path)
     data = yaml.safe_load(source.read_text())

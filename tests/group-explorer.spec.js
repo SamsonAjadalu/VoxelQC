@@ -885,8 +885,8 @@ base("reusing the local port with changed standalone scores rejects the old tab'
 
 base("a delayed Group QC preview cannot show another participant's pixels", async ({page}, testInfo) => {
   const csv = testInfo.outputPath("previews.csv");
-  await writeFile(csv, "subject,quality,image\n01,80,red.png\n02,16,blue.png\n");
-  for (const color of ["red", "blue"]) {
+  await writeFile(csv, "subject,quality,image\n01,80,red.png\n02,16,blue.png\n03,50,green.png\n");
+  for (const color of ["red", "blue", "green"]) {
     const data = await page.evaluate(color => {
       const image = document.createElement("canvas");
       const context = image.getContext("2d");
@@ -930,8 +930,11 @@ base("a delayed Group QC preview cannot show another participant's pixels", asyn
     await expect.poll(() => pixels("blue")).toBeGreaterThan(5000);
     await choose(0);
     await expect.poll(() => pixels("red")).toBeGreaterThan(5000);
-    await page.route("**/blue.png*", route => route.abort(), {times:1});
-    await choose(1);
+    // WebKit can reuse an already-decoded blue image without another request.
+    // Use a third case to guarantee a real failing load.
+    await page.route("**/green.png*", route => route.abort(), {times:1});
+    await choose(2);
+    await expect(page.locator("#row-title")).toContainText("03");
     await expect(page.locator("#preview-error")).toBeVisible();
     expect(await pixels("red")).toBeLessThan(50);
     await choose(0);

@@ -480,3 +480,60 @@ test("a rejected second pane's range leaves the first pane untouched", async ({p
   await expect(high).toHaveAttribute("data-initial", "100");
   expect((await raw.screenshot()).equals(before)).toBe(true);
 });
+
+for (const failure of ["network", "conflict"]) {
+  test(`Open saved view ignores a replacement rejected by ${failure}`, async ({page, request, context}) => {
+    const {id, url, reset} = await openCleanCase(page, request, "Time series");
+    const button = (tab, name) => tab.getByRole("button", {name, exact:true});
+    const raw = tab => tab.getByRole("spinbutton", {name:"Raw frame", exact:true});
+    const reading = tab => tab.locator('#viewer [data-role="underlay"] .location');
+    const change = async (tab, frame) => {
+      await raw(tab).fill(String(frame));
+      await raw(tab).press("Enter");
+      await expect(reading(tab)).toContainText("Value " + 20 * frame);
+    };
+    const expected = failure === "network" ? 1 : 2;
+    try {
+      await button(page, "Interactive").click();
+      await expect(reading(page)).toContainText("Value 20");
+      await button(page, "Flag").click();
+      await page.locator("#flag-settings summary").click();
+      await expect(button(page, "Replace saved view")).toBeVisible();
+      if (failure === "conflict") {
+        const other = await context.newPage();
+        await other.goto("/?case=" + id);
+        await button(other, "Interactive").click();
+        await change(other, 2);
+        await other.locator("#flag-settings summary").click();
+        await button(other, "Replace saved view").click();
+        await expect(other.locator(".flag-evidence")).toContainText("Raw frame 2");
+        await other.close();
+      } else {
+        await page.route("**" + url, route => route.abort("connectionreset"), {times:1});
+      }
+      await change(page, failure === "network" ? 4 : 3);
+      await button(page, "Replace saved view").click();
+      const resolve = button(page, failure === "network" ? "Dismiss" : "Use saved review");
+      await expect(resolve).toBeVisible();
+      await button(page, "Next case").click();
+      await expect(button(page, "Pass")).toBeEnabled();
+      await button(page, "Previous case").click();
+      await expect(button(page, "Pass")).toBeEnabled();
+      await page.locator("#flag-settings summary").click();
+      await button(page, "Open saved view").click();
+      await expect(page.getByText("Saved view opened.", {exact:true})).toBeVisible();
+      const record = (await (await request.get(url + "/context")).json()).record;
+      expect(record.evidence.frames.underlay).toBe(expected);
+      const csv = await (await request.get("/api/export.csv")).text();
+      const row = csv.split("\r\n").find(line => line.includes(",Time series,001,"));
+      expect(row).toMatch(new RegExp('""frames"": \\{[^}]*""underlay"": ' + expected));
+      expect.soft(await raw(page).inputValue()).toBe(String(expected));
+      expect.soft(await reading(page).innerText()).toContain("Value " + 20 * expected);
+      await resolve.click();
+      expect(await page.locator(".flag-evidence").innerText()).toContain("Raw frame " + expected);
+      expect(await raw(page).inputValue()).toBe(String(expected));
+    } finally {
+      await reset();
+    }
+  });
+}

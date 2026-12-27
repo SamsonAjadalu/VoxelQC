@@ -45,6 +45,8 @@ if __name__ == "__main__":
     else:
         for name, color in (("a", "red"), ("b", "blue")):
             Image.new("RGB", (16, 16), color).save(folder / f"{name}.png")
+            if sys.argv[2] == "paired":
+                nib.save(nib.Nifti1Image(np.ones((3, 3, 3)), np.eye(4)), folder / f"{name}.nii")
     sys.argv = ["voxelqc", str(workspace), "--state", str(folder / "state"), "--cache", str(folder / "cache"),
                 "--port", "0"]
     main()

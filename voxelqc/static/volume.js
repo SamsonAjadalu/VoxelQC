@@ -18,7 +18,7 @@ async function colormap(nv, name) {
   return key;
 }
 
-function validateNiftiPayload(bytes, name, textureLimit) {
+function prepareNiftiPayload(bytes, name, textureLimit) {
   const view = new DataView(bytes);
   if (view.byteLength < 348) throw new Error(name + " has an incomplete NIfTI header.");
   const little = [348, 540].includes(view.getInt32(0, true));
@@ -46,6 +46,20 @@ function validateNiftiPayload(bytes, name, textureLimit) {
     throw new Error(name + " has an incomplete voxel payload.");
   if (sizes.some(size => size > textureLimit))
     throw new Error(`${name} exceeds this browser's 3D texture limit of ${textureLimit} voxels per axis.`);
+
+  // NiBabel ignores both fields for a disabled slope. NiiVue would replace
+  // only the slope, applying an invalid intercept to every sampled voxel.
+  // Normalize the browser's decoded copy before loading any layer or mask.
+  const slope = nifti2 ? view.getFloat64(176, little) : view.getFloat32(112, little);
+  if (slope === 0 || !Number.isFinite(slope)) {
+    if (nifti2) {
+      view.setFloat64(176, 1, little);
+      view.setFloat64(184, 0, little);
+    } else {
+      view.setFloat32(112, 1, little);
+      view.setFloat32(116, 0, little);
+    }
+  }
 }
 
 async function readNiftiBuffer(response, name, signal, textureLimit) {
@@ -64,7 +78,7 @@ async function readNiftiBuffer(response, name, signal, textureLimit) {
     }
   }
   signal.throwIfAborted();
-  validateNiftiPayload(bytes, name, textureLimit);
+  prepareNiftiPayload(bytes, name, textureLimit);
   return bytes;
 }
 
@@ -257,6 +271,12 @@ function nativeVoxel(source, mm) {
   const matrix = source.toRASvox;
   const native = source.permRAS.every((value, axis) => value === axis + 1) ? [x, y, z] :
     [0, 1, 2].map(i => matrix[i]*x + matrix[4+i]*y + matrix[8+i]*z + matrix[12+i]);
+  // mm2vox and the renderer both transform in float32. Allow eight
+  // float32 epsilons across the texture for exact native half-voxel ties.
+  for (const [axis, value] of native.entries()) {
+    const half = Math.floor(value) + .5;
+    if (Math.abs(value - half) <= source.hdr.dims[axis + 1] * 2**-20) native[axis] = half;
+  }
   if (native.some((value, axis) => !Number.isFinite(value) || value < -.5 || value > source.hdr.dims[axis + 1] - .5))
     return null;
   return native.map((value, axis) => Math.min(Math.floor(value + .5), source.hdr.dims[axis + 1] - 1));

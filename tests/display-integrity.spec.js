@@ -336,3 +336,91 @@ test("an enclosed nonfinite base voxel is black, never maximum signal", async ({
     expect((await exported(page)).equals(reference)).toBe(true);
   }
 });
+
+test("quantitative bands keep their fractional grayscale levels below a 1e-5 window width", async ({page}) => {
+  for (const name of ["Converted", "Limit", "Small", "SI"]) {
+    await show(page, name);
+    for (const image of [await pixels(page, await canvas(page).screenshot()), await pixels(page, await exported(page), 36)]) {
+      for (const level of [64, 128, 192, 255]) {
+        const count = image.gray.slice(level - 1, level + 2).reduce((a, b) => a + b);
+        expect(count, name + " gray level " + level).toBeGreaterThan(1000);
+      }
+    }
+  }
+});
+
+for (const suffix of ["", " auto", " overlay"]) {
+  test("a 257-voxel SI change remains visible in Interactive" + suffix + " and on reopen", async ({page}) => {
+    const pair = [];
+    for (const index of [0, 1]) {
+      await show(page, "SI" + suffix, index);
+      await setCoordinates(page, [26, 24, 20]);
+      await expect(reading(page)).toContainText(index ? /1\.999\d+e-9/ : /9\.999\d+e-10/);
+      pair.push(await exported(page));
+    }
+    expect(pair[0].equals(pair[1])).toBe(false);
+    await flag(page);
+    await page.reload();
+    await reopen(page);
+    expect((await exported(page)).equals(pair[1])).toBe(true);
+  });
+}
+
+test("Interactive oblique ties match native-order nearest samples and image support", async ({page}) => {
+  for (const degrees of [5, 32]) {
+    await show(page, "Reference" + degrees);
+    const expected = await exported(page);
+    await show(page, "Native" + degrees);
+    expect.soft((await exported(page)).equals(expected), degrees + " degree image").toBe(true);
+    const angle = degrees * Math.PI / 180;
+    for (const [x, y, z, value] of [[3, 0, 0, 101], [49, 49, 3, 1250], [12, 12, 2, 314]]) {
+      await setCoordinates(page, [x * Math.cos(angle) - y * Math.sin(angle), y * Math.cos(angle) + x * Math.sin(angle), z]);
+      expect.soft((await reading(page).textContent()).split(" / ").at(-1), [degrees, x, y, z].join()).toBe(String(value));
+    }
+  }
+});
+
+for (const format of ["1LE", "1BE", "2LE", "2BE"]) {
+  test("NIfTI " + format + " disabled scaling ignores its intercept and preserves an empty overlay", async ({page}) => {
+    await show(page, "Active" + format);
+    await expect(reading(page)).toContainText(" / 90");
+    const active = await pixels(page, await exported(page), 36);
+    await show(page, "Disabled" + format);
+    expect(await reading(page).textContent()).toContain(" / 0");
+    await expect(reading(page)).toContainText("contains no nonzero finite voxels");
+    const empty = await pixels(page, await exported(page), 36);
+    expect(empty.gray.slice(70, 140).reduce((a,b) => a + b)).toBeGreaterThan(10000);
+    expect(active.red).toBeGreaterThan(empty.red + 1000);
+  });
+}
+
+test("a standalone signed map hides zero and subthreshold values on either side of zero", async ({page}) => {
+  await page.setViewportSize({width:1360, height:920});
+  await show(page, "Signed");
+  await button(page, "View separately").click();
+  const map = canvas(page).last();
+  await expect(map).toHaveAttribute("aria-label", /Map orthogonal/);
+  await map.focus();
+  await setCoordinates(page, [26, 12, 10]);
+  await expect(reading(page).last()).toContainText("Value 0");
+  for (const frame of [1, 2]) {
+    if (frame === 2) {
+      const field = page.getByRole("spinbutton", {name:"Map frame", exact:true});
+      await field.press("ArrowUp");
+      await expect(field).toHaveValue("2");
+    }
+    // Equal-width slabs at the positive (red) and negative (green) thresholds.
+    // Red also includes the crosshair. If the other three slabs are red the
+    // ratio rises above four, even before counting the sagittal pane.
+    for (const result of [await pixels(page, await map.screenshot()), await pixels(page, await exported(page), 79)]) {
+      expect(result.green).toBeGreaterThan(1000);
+      expect(result.red).toBeGreaterThan(result.green * .9);
+      expect(result.red).toBeLessThan(result.green * 3);
+    }
+  }
+  const before = await exported(page);
+  expect((await flag(page)).frames.map).toBe(2);
+  await page.reload();
+  await reopen(page);
+  expect((await exported(page)).equals(before)).toBe(true);
+});

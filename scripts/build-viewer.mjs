@@ -17,10 +17,25 @@ function patchShader(source) {
     shader = shader.replaceAll(original, replacement);
   }
 
-  // Three-dimensional interpolation mixes RGB as well as alpha. Ensure a
-  // transparent base voxel cannot leak bright color into nearby anatomy.
+  // Interpolation mixes RGB as well as alpha. Ensure transparent padding
+  // cannot leak palette colors into nearby anatomy or a cropped layer.
   const alpha = "FragColor.a = texture(modulationVol, vx.xyz).r;";
-  replace(alpha, alpha + "\n\t\tif (layer < 1.0 && FragColor.a == 0.0) FragColor.rgb = vec3(0.0);");
+  replace(alpha, alpha + "\n\t\tif (FragColor.a == 0.0) FragColor.rgb = vec3(0.0);");
+
+  // Use the actual width in either sign's palette. Only a flat range
+  // needs the fallback; valid SI windows can be much narrower than 1e-5.
+  replace("max(0.00001, abs(mx - mn))", "(mx == mn ? 0.00001 : abs(mx - mn))", 2);
+
+  // Exact half-voxel ties land on integer texture boundaries. After the
+  // float32 world transform, snap those ties to the higher native texel's
+  // center, keeping the last support face inside. Match nativeVoxel().
+  const transform = "vec4 vx = vec4(TexCoord.xy, coordZ, 1.0) * mtx;";
+  replace(transform, transform + `
+    vec3 dims = vec3(textureSize(intensityVol, 0));
+    vec3 texel = vx.xyz * dims;
+    vec3 edge = clamp(round(texel), vec3(0.0), dims);
+    bvec3 tie = lessThanEqual(abs(texel - edge), dims * exp2(-20.0));
+    vx.xyz = mix(vx.xyz, (min(edge, dims - 1.0) + 0.5) / dims, tie);`);
   return source.slice(0, start) + shader + source.slice(end);
 }
 

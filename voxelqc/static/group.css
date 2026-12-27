@@ -41,6 +41,7 @@ main:has(#review-queue[open] #queue-resume:not([hidden])) #saved-queue:has(#save
 #case-links h3 { font-size: .95rem; }
 #case-links a { display: block; padding-block: .3rem; }
 #plot[data-queue-filtered] .point:not([data-queue-match]) { opacity: .38; }
+:is(#plot, .report-plot) .point[data-queue-match] { stroke: white; stroke-width: 1; opacity: 1; }
 #heat-table tr[data-queue-match] th { border-inline-start: 3px solid var(--accent); }
 #table-panel { grid-column: 1; }
 .table-tools { display: flex; flex-wrap: wrap; align-items: start; justify-content: space-between; gap: .45rem; }
@@ -53,6 +54,9 @@ main:has(#review-queue[open] #queue-resume:not([hidden])) #saved-queue:has(#save
 #data-scroll { max-height: 21rem; overflow: auto; border: 1px solid var(--edge); border-radius: .35rem; }
 #data-table { border-collapse: collapse; width: 100%; text-align: left; font-size: .85rem; font-variant-numeric: tabular-nums; }
 #data-table :is(td,th) { padding: .32rem .6rem; border-bottom: 1px solid var(--edge); white-space: nowrap; }
+/* Preserve copyable category values used by exact review filters. */
+#data-table td, #heat-table tbody td { white-space: pre; }
+#row-title, #row-values, #mobile-row, .legend-key, #group-report dd { white-space: pre-wrap; }
 #data-table th { background: #25282a; position: sticky; top: 0; }
 #data-table td:first-child { text-align: center; }
 #data-table tbody tr { cursor: pointer; }

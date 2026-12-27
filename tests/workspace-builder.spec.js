@@ -352,6 +352,22 @@ test("rating names are distinct and a text rating called Unscored is separate fr
     await page.locator("#rating-settings summary").click();
     await expect(field.locator("option:checked")).toHaveText("Unscored");
     expect((await choose("Unscored (clear rating)")).ratings).toBeUndefined();
+    expect((await choose("High")).ratings.confidence.label).toBe("High");
+    const second = await page.context().newPage();
+    await second.goto(page.url());
+    await second.locator("#rating-settings summary").click();
+    const sent = second.waitForResponse(r => r.request().method() === "PUT" && r.url().includes("/api/review/"));
+    await second.getByLabel("Confidence", {exact:true}).selectOption({label:"Unscored"});
+    expect((await sent).status()).toBe(200);
+    const conflict = await choose("Unscored (clear rating)");
+    expect(conflict.current.ratings.confidence.label).toBe("Unscored");
+    const comparisons = page.locator("#review-errors dl > div");
+    await expect(comparisons).toHaveCount(2);
+    expect(await comparisons.first().innerText()).toContain("Confidence · Unscored");
+    expect(await comparisons.last().innerText()).toContain("Confidence · Unscored (clear rating)");
+    await button("Use saved review").click();
+    await expect(field.locator("option:checked")).toHaveText("Unscored");
+    await second.close();
   } finally {
     await stop();
     rmSync(root, {recursive:true, force:true});

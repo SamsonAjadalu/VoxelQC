@@ -403,8 +403,9 @@ function modified(event) {
 }
 function navigateRows(event) {
   if (!renderedRows.length || modified(event)) return;
-  const target = event.target.closest("tr[data-row]");
-  const selected = target ? Number(target.dataset.row) : state.row;
+  // Hover can change the visible row after the keyboard focused a
+  // different one. Activation must follow the inspector and marker.
+  const selected = state.row;
   if (event.key === "Enter") {
     event.preventDefault();
     if (!missingBookmark) activate(renderedRows.includes(selected) ? selected : renderedRows[0]);
@@ -644,9 +645,14 @@ function drawScatter(points, keepLegend) {
   const dx = extent(points.map(p=>p.x)), dy = extent(points.map(p=>p.y));
   gridAxis(dx,left,right,bottom,"x",bottom-top,width<450);
   gridAxis(dy,bottom,top,left,"y",right-left,false);
-  const dots = document.createDocumentFragment();
-  for (const {row,x,y} of points) drawPoint(row,mix(left,right,fraction(x,dx)),mix(bottom,top,fraction(y,dy)),dots);
-  plot.append(dots);
+  // Coincident reference dots can accumulate enough opacity to hide
+  // a match. Paint matches last without changing keyboard/picker order.
+  const dots = document.createDocumentFragment(), matches = document.createDocumentFragment();
+  for (const {row,x,y} of points) {
+    drawPoint(row, mix(left,right,fraction(x,dx)), mix(bottom,top,fraction(y,dy)),
+      reviewQueue.matches(row) ? matches : dots);
+  }
+  plot.append(dots, matches);
   renderedRows = points.map(p=>p.row);
   drawMarker();
 }
@@ -1101,9 +1107,12 @@ async function setup(persistQueue) {
       location.assign(caseURL(entry.id, saveState("queue"), token));
     },
     onChange() {
-      reviewQueue.highlight(plot, byId("heat-table"));
+      if (state.mode === "scatter" || state.mode === "pca") renderChart({keepLegend:true});
+      else {
+        reviewQueue.highlight(plot, byId("heat-table"));
+        selectRow(state.row);
+      }
       dataTable.highlight();
-      selectRow(state.row);
       saveState();
     },
   });
@@ -1333,7 +1342,10 @@ for (const kind of ["focusin","pointermove","click"]) {
     const i = heatRow(event);
     if (i===null) return;
     if (kind==="click") activate(i);
-    else if (!missingBookmark && i!==state.row) selectRow(i);
+    else if (!missingBookmark && i!==state.row) {
+      selectRow(i);
+      if (kind === "pointermove" && heat.contains(document.activeElement)) focusChart();
+    }
   });
 }
 byId("heat-scroll").addEventListener("keydown",navigateRows);

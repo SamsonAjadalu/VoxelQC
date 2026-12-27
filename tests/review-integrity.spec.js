@@ -557,3 +557,192 @@ reviewTest("a context delayed until after a rating reply still delivers a newer 
     expect(await exportedScoreRow(request)).toContain("Passed");
     expect(await status(page).textContent()).toBe("Passed");
   });
+
+for (const failures of [0, 1, 2]) {
+  reviewTest(`the first offline retry still controls the first rating after ${failures} failed retries`,
+    async ({page, scan, request}) => {
+      await scan.open();
+      await page.route("**" + scan.url, route => route.abort("connectionreset"));
+      const retry = button(page, "Retry save");
+      await page.locator("#rating-settings summary").click();
+      await page.getByLabel("Head motion", {exact:true}).selectOption({label:"10 — Severe"});
+      await expect(retry).toHaveCount(1);
+      await page.getByLabel("Confidence", {exact:true}).selectOption({label:"5"});
+      await expect(retry).toHaveCount(2);
+      for (let i = 0; i < failures; i++) {
+        await retry.first().click();
+        await expect(retry).toHaveCount(2);
+      }
+      const action = page.locator("#review-errors > div").first();
+      expect.soft(await action.innerText()).toContain("Head motion · 10 — Severe");
+      await expect(retry.first()).toHaveAccessibleDescription(/Head motion · 10 — Severe.*Manual ratings/);
+      await page.unroute("**" + scan.url);
+      const sent = scan.write();
+      await retry.first().click();
+      const response = await sent;
+      expect(response.status()).toBe(200);
+      expect.soft(response.request().postDataJSON().ratings).toEqual({motion:{score:10, label:"Severe"}});
+      await button(page, "Dismiss").click();
+      await page.reload();
+      await expect(button(page, "Pass")).toBeEnabled();
+      expect((await scan.context()).record.ratings).toEqual({motion:{score:10, label:"Severe"}});
+      expect(await exportedScoreRow(request)).toContain(",10,Severe,");
+    });
+}
+
+reviewTest("an offline retry keeps its case and task across two failed flags", async ({page, scan, request}) => {
+  const model = await (await request.get("/api/workspace")).json();
+  const other = model.tasks.find(t => t.name === "Anatomy").cases.find(c => c.key[1] === "visit-B");
+  const url = "/api/review/" + other.id;
+  const original = model.reviews[other.id];
+  try {
+    expect((await request.put(url, {data:blank})).status()).toBe(200);
+    await scan.open();
+    await page.route("**/api/review/*", route => route.abort("connectionreset"));
+    const retry = button(page, "Retry save");
+    await button(page, "Flag").click();
+    await expect(retry).toHaveCount(1);
+    await page.locator("#task").selectOption("Anatomy");
+    await expect(button(page, "Pass")).toBeEnabled();
+    await button(page, "Flag").click();
+    await expect(retry).toHaveCount(2);
+    await retry.first().click();
+    await expect(retry).toHaveCount(2);
+    const first = page.locator("#review-errors > div").first();
+    expect.soft(await first.innerText()).toContain("001 / visit-B (Manual ratings)");
+    await page.unroute("**/api/review/*");
+    const submitted = page.waitForResponse(r => r.request().method() === "PUT");
+    await retry.first().click();
+    expect.soft((await submitted).url()).toContain(scan.url);
+    await button(page, "Dismiss").click();
+    const reviews = (await (await request.get("/api/workspace")).json()).reviews;
+    expect(reviews[other.id]).toBeUndefined();
+    expect((await scan.context()).record.status).toBe("Flagged");
+    expect(await exportedScoreRow(request)).toContain(",Flagged,");
+  } finally {
+    await request.put(url, {data:{...blank, ...original}});
+  }
+});
+
+for (const choice of ["Use saved review", "Save proposed review"]) {
+  reviewTest(`a conflict shows both saved positions before choosing ${choice}`, async ({page, scan, context, request}) => {
+    const other = await context.newPage();
+    const open = async tab => {
+      await tab.goto("/?case=" + scan.url.split("/").at(-1));
+      await button(tab, "Interactive").click();
+      await button(tab, "Viewer").click();
+      await expect(button(tab, "Pass")).toBeEnabled();
+    };
+    const write = async (tab, action) => {
+      const sent = tab.waitForResponse(r => r.url().endsWith(scan.url) && r.request().method() === "PUT");
+      await button(tab, action).click();
+      return sent;
+    };
+    await open(page);
+    expect((await write(page, "Flag")).status()).toBe(200);
+    await open(other);
+    for (const [tab, direction] of [[other, "Move superior"], [page, "Move right"]]) {
+      await button(tab, direction).click();
+      await tab.locator("#flag-settings summary").click();
+    }
+    expect((await write(other, "Replace saved view")).status()).toBe(200);
+    const conflict = await write(page, "Replace saved view");
+    expect(conflict.status()).toBe(409);
+    const actual = (await conflict.json()).current.evidence.positions;
+    const proposed = conflict.request().postDataJSON().evidence.positions;
+    expect(actual).not.toEqual(proposed);
+    const comparisons = page.locator("#review-errors dl > div");
+    await expect(comparisons).toHaveCount(2);
+    for (const [index, positions] of [actual, proposed].entries()) {
+      const coords = Object.values(positions)[0];
+      expect.soft(await comparisons.nth(index).innerText()).toContain(coords.join(", "));
+    }
+    if (choice === "Save proposed review") expect((await write(page, choice)).status()).toBe(200);
+    else await button(page, choice).click();
+    await expect(page.locator("#review-errors")).toBeEmpty();
+    const selected = choice === "Use saved review" ? actual : proposed;
+    expect((await scan.context()).record.evidence.positions).toEqual(selected);
+    expect(await exportedScoreRow(request)).toContain(Object.values(selected)[0].join(", "));
+    await other.close();
+  });
+}
+
+const leavingWarns = page => page.evaluate(() =>
+  !window.dispatchEvent(new Event("beforeunload", {cancelable:true})));
+
+reviewTest("export warns about another case's unsaved draft after reload and returns to the exact scan",
+  async ({page, scan, request, context}) => {
+    await scan.update({status:"Flagged", reason:"Other", notes:"Saved text"});
+    await scan.open();
+    await page.locator("#flag-settings summary").click();
+    await page.getByLabel("Optional notes").fill("Unsaved artifact");
+    await button(page, "Next case").click();
+    await expect(button(page, "Pass")).toBeEnabled();
+    expect.soft(await leavingWarns(page)).toBe(true);
+    await page.reload();
+    await expect(button(page, "Pass")).toBeEnabled();
+    const download = page.waitForEvent("download");
+    await page.locator("#csv").click();
+    const text = readFileSync(await (await download).path(), "utf8");
+    expect(text).toContain(",Manual ratings,001,visit-B,,Flagged,Other,Saved text,");
+    expect(text).not.toContain("Unsaved artifact");
+    expect(await page.locator("#csv-status").innerText()).toContain("1 unsaved draft");
+    expect(await leavingWarns(page)).toBe(true);
+    const fresh = await context.newPage();
+    await fresh.goto(page.url());
+    await expect(button(fresh, "Pass")).toBeEnabled();
+    expect(await leavingWarns(fresh)).toBe(false);
+    await expect(fresh.locator("#csv-status")).not.toContainText("unsaved draft");
+    await fresh.close();
+    await page.locator("#query").fill("002");
+    await button(page, "Open draft · 001 / visit-B (Manual ratings)").click();
+    await expect(page.locator("#identity")).toHaveText("001 / visit-B");
+    await expect(page.getByLabel("Optional notes")).toBeVisible();
+    await expect(page.getByLabel("Optional notes")).toHaveValue("Unsaved artifact");
+    await button(page, "Save details").click();
+    await expect(page.locator("#csv-status")).not.toContainText("unsaved draft");
+    expect(await leavingWarns(page)).toBe(false);
+    expect(await exportedScoreRow(request)).toContain(",Flagged,Other,Unsaved artifact,");
+  });
+
+reviewTest("draft recovery after scan replacement keeps previous text read-only", async ({page, scan}) => {
+  await scan.update({status:"Flagged"});
+  await scan.open();
+  await page.locator("#flag-settings summary").click();
+  await page.getByLabel("Optional notes").fill("Previous acquisition");
+  await button(page, "Next case").click();
+  await expect(button(page, "Pass")).toBeEnabled();
+  scan.replace();
+  expect(await page.locator("#csv-status").innerText()).toContain("1 unsaved draft");
+  await button(page, "Open draft · 001 / visit-B (Manual ratings)").click();
+  await expect(page.getByText("Previous acquisition", {exact:true})).toBeVisible();
+  await expect(status(page)).toHaveText("Unreviewed");
+  await expect(button(page, "Pass")).toBeEnabled();
+  await button(page, "Flag").click();
+  await page.locator("#flag-settings summary").click();
+  await expect(page.getByLabel("Optional notes")).toHaveValue("");
+  expect((await scan.context()).record.notes).toBe("");
+});
+
+for (const resolve of ["Dismiss", "Use saved review"]) {
+  reviewTest(`a context refreshed during a pending decision survives ${resolve}`, async ({page, scan, request}) => {
+    await scan.update({status:"Flagged", notes:"Original"});
+    await scan.open();
+    await page.locator("#flag-settings summary").click();
+    await page.getByLabel("Optional notes").fill("Local note");
+    if (resolve === "Dismiss") {
+      await page.route("**" + scan.url, route => route.abort(), {times:1});
+    } else {
+      await scan.update({status:"Flagged", notes:"Conflict"});
+    }
+    await button(page, "Save details").click();
+    await expect(button(page, resolve)).toBeVisible();
+    await scan.update({status:"Passed"});
+    await revisit(page);
+    await button(page, resolve).click();
+    await expect(page.locator("#review-errors")).toBeEmpty();
+    expect((await scan.context()).record.status).toBe("Passed");
+    expect(await exportedScoreRow(request)).toContain(",Passed,");
+    expect(await status(page).textContent()).toBe("Passed");
+  });
+}

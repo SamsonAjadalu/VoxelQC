@@ -606,7 +606,6 @@ function selectors() {
 }
 function updateSavedReview(c, result) {
   const prior = status(c);
-  delete c.reviewConflictSnapshot;
   model.reviews[c.id] = result;
   if (!task.cases.includes(c) && !reviewQueue?.has(c.id)) return;
   const filter = $("filter").value;
@@ -636,7 +635,7 @@ function removeReviewError(key) {
   const focused = error.contains(document.activeElement);
   error.remove();
   if (focused) {
-    const next = $("review-errors").querySelector("button") ||
+    const next = $("review-errors").querySelector("button") ? $("case-toolbar") :
       $("reviewbar").querySelector("[aria-pressed=true]") || $("reviewbar").querySelector("button") || $("task");
     next.focus({preventScroll:true});
   }
@@ -798,7 +797,7 @@ function beginReviewView(c, signal, geometryLoaded) {
 }
 function flagDraftPrefix(c) {
   // The same dataset and port can be reopened with another reviewer's --state.
-  return `voxelqc.flagDraft:${model.workspace_key}:${c.id}:`;
+  return `voxelqc.flagDraft:${model.workspace_key}:` + (c ? c.id + ":" : "");
 }
 function flagDraftKey(c) {
   return flagDraftPrefix(c) + c.reviewContext?.revision;
@@ -817,6 +816,53 @@ function storedDraft(key) {
   }
   return flagDrafts.get(key);
 }
+function restoreDraftLinks() {
+  try {
+    const prefix = flagDraftPrefix();
+    for (const key of Object.keys(sessionStorage)) if (key.startsWith(prefix)) storedDraft(key);
+  } catch { /* In-memory drafts are still available. */ }
+  updateDraftLinks();
+}
+function updateDraftLinks() {
+  const prefix = flagDraftPrefix();
+  const ids = new Set();
+  for (const [key, draft] of flagDrafts) if (draft) ids.add(key.slice(prefix.length).split(":")[0]);
+  const links = $("draft-links");
+  links.replaceChildren();
+  links.hidden = !ids.size;
+  updateUnsavedCount();
+  if (!ids.size) return;
+  for (const t of model.tasks) {
+    for (const c of t.cases) {
+      if (!ids.has(c.id)) continue;
+      const title = `Open draft · ${identity(c)} (${t.name})`;
+      if (reviewQueue && !reviewQueue.has(c.id)) {
+        // Never insert an unrelated case into a fixed Group QC selection.
+        const query = new URLSearchParams({case:c.id, workspace_key:model.workspace_key});
+        if (model.workspace_instance) query.set("workspace_instance", model.workspace_instance);
+        links.append(el("a", title + " outside this queue", {href:"/?" + query}));
+      } else links.append(button(title, () => openDraft(t, c)));
+      ids.delete(c.id);
+    }
+  }
+  if (ids.size) links.append(el("small", "Some drafts belong to cases no longer in this workspace."));
+}
+async function openDraft(t, c) {
+  if (!reviewQueue) {
+    $("query").value = $("filter").value = "";
+    if (!pipelineAlerts(c).length) pipelineQueue = false;
+  }
+  rememberCase(c);
+  switchTask(t.name, c);
+  if (narrowLayout.matches) setSidebar(false);
+  // A replacement scan must only expose an older draft for copying.
+  const context = await c.reviewContextPending;
+  if (item !== c || !context || reviewView?.context !== context) return;
+  const panels = [...$("reviewbar").querySelectorAll("[data-previous-draft]")];
+  if (flagDraft(c) && status(c) === "Flagged") panels.unshift($("flag-settings").firstElementChild);
+  for (const panel of panels) panel.open = true;
+  panels[0]?.firstElementChild.focus();
+}
 function earlierDrafts(c) {
   const prefix = flagDraftPrefix(c);
   const keys = new Set(flagDrafts.keys());
@@ -827,11 +873,13 @@ function earlierDrafts(c) {
 }
 function setFlagDraft(c, draft) {
   const key = flagDraftKey(c);
+  const changed = Boolean(flagDrafts.get(key)) !== Boolean(draft);
   flagDrafts.set(key, draft);
   try {
     if (draft) sessionStorage.setItem(key, JSON.stringify(draft));
     else sessionStorage.removeItem(key);
   } catch { /* Keep the latest edit in memory. */ }
+  if (changed) updateDraftLinks();
   if (item === c) {
     const indicator = $("flag-settings").querySelector("[data-flag-draft]");
     if (indicator) indicator.hidden = !draft;
@@ -840,18 +888,48 @@ function setFlagDraft(c, draft) {
 function sameFlagDetails(a, b) {
   return a?.reason === (b?.reason ?? "") && a?.notes === (b?.notes ?? "");
 }
+function reviewAction(record, taskName) {
+  if (!record.ratings) return record.status;
+  const [id] = Object.keys(record.ratings);
+  const criterion = model.tasks.find(t => t.name === taskName).options.ratings.find(r => r.id === id);
+  return `${criterion.name} · ${ratingLabel(record.ratings[id], criterion.choices)}`;
+}
+function placeReviewError(key, error) {
+  // Retrying removes an error while its request is in flight. Insert a
+  // subsequent failure in the original intent order, even across tasks.
+  const keys = [...reviewIntents.keys()];
+  const next = keys.slice(keys.indexOf(key) + 1).map(id => $("review-error-" + id)).find(Boolean);
+  $("review-errors").insertBefore(error, next ?? null);
+}
 function showPendingReview(c, record, taskName) {
   const id = "pending-review-" + intentKey(c, record);
   const pending = $(id) || el("div", null, {id});
-  pending.replaceChildren(el("span", `Pending · ${record.status ?? "ratings"} · ${identity(c)} (${taskName})`));
+  pending.replaceChildren(el("span", `Pending · ${reviewAction(record, taskName)} · ${identity(c)} (${taskName})`));
+  if (record.evidence) pending.append(el("span", " · View awaiting confirmation"));
   if (record.reason) pending.append(el("span", " · " + record.reason));
   if (record.notes) pending.append(el("p", record.notes));
   if (!pending.isConnected) $("review-pending").append(pending);
 }
+function describeEvidenceChanges(section, value, other, fields = []) {
+  // Compare nested settings by field, ignoring JSON object order. Keep the
+  // actual values so close but distinct crosshair or camera positions remain
+  // distinguishable even when their short frame labels match.
+  if (value === other) return;
+  const object = v => v && typeof v === "object" && !Array.isArray(v);
+  if (object(value) && object(other)) {
+    for (const key of new Set([...Object.keys(value), ...Object.keys(other)]))
+      describeEvidenceChanges(section, own(value, key), own(other, key), [...fields, key]);
+    return;
+  }
+  if (JSON.stringify(value) === JSON.stringify(other)) return;
+  const position = fields[0] === "positions";
+  const label = fields.map((field, index) =>
+    position && !index ? "Position (mm)" : field.replaceAll("_", " ")).join(" · ");
+  const detail = position && Array.isArray(value) ? value.join(", ") : JSON.stringify(value) ?? "Not set";
+  section.append(el("dd", label + " · " + detail));
+}
 function showReviewConflict(c, taskName, record, expected, current) {
-  // Each conflict compares against its own snapshot. A later conflict or
-  // confirmed save can supersede it while the reviewer is deciding.
-  c.reviewConflictSnapshot = current;
+  if (item === c && record.evidence) review();
   // The conflict comparison below shows the full proposal alongside the saved record.
   const key = intentKey(c, record);
   $("pending-review-" + key)?.remove();
@@ -859,7 +937,7 @@ function showReviewConflict(c, taskName, record, expected, current) {
   const proposed = { ...current, ...record };
   const changedRatings = Object.keys(record.ratings ?? {});
   if (changedRatings.length) proposed.ratings = {...current.ratings, ...record.ratings};
-  function describe(title, r) {
+  function describe(title, r, other) {
     const section = el("div");
     section.append(el("dt", title), el("dd", r.status));
     if (r.status === "Flagged" || r.reason || r.notes) {
@@ -868,9 +946,11 @@ function showReviewConflict(c, taskName, record, expected, current) {
       section.append(el("dd", r.reason || "No reason selected"), notes);
     }
     if (r.evidence) section.append(el("dd", evidenceLabel(r.evidence, reviewTask)));
+    else if (other.evidence) section.append(el("dd", "No saved view"));
+    if (r.evidence && other.evidence) describeEvidenceChanges(section, r.evidence, other.evidence);
     for (const id of changedRatings) {
       const criterion = reviewTask.options.ratings.find(criterion => criterion.id === id);
-      section.append(el("dd", `${criterion.name} · ${ratingLabel(r.ratings?.[id])}`));
+      section.append(el("dd", `${criterion.name} · ${ratingLabel(r.ratings?.[id], criterion.choices)}`));
     }
     return section;
   }
@@ -878,12 +958,15 @@ function showReviewConflict(c, taskName, record, expected, current) {
   const draftWasSubmitted = () => (Object.hasOwn(record, "reason") || Object.hasOwn(record, "notes")) &&
     sameFlagDetails(flagDraft(c), {...expected, ...record});
   const comparison = el("dl", null, {class: "metadata"});
-  comparison.append(describe("Saved review", current), describe("Proposed review", proposed));
+  comparison.append(describe("Saved review", current, proposed), describe("Proposed review", proposed, current));
   error.append(
     el("strong", `Review changed for ${identity(c)} (${taskName}).`),
     comparison,
     button("Use saved review", () => {
-      const latest = c.reviewConflictSnapshot ?? model.reviews[c.id];
+      // A revisit, save or second conflict can supply a newer snapshot
+      // while this proposal is pending. Only the proposal keeps its original
+      // comparison for optimistic concurrency.
+      const latest = c.reviewContext.record ?? emptyReview();
       clearReviewIntent(key);
       const draft = flagDraft(c);
       if (!record.ratings && draft) {
@@ -910,7 +993,14 @@ function showReviewConflict(c, taskName, record, expected, current) {
       save(c, record, taskName, current);
     }),
   );
-  $("review-errors").append(error);
+  placeReviewError(key, error);
+}
+function confirmedRecord(c, record, generation) {
+  const context = c.reviewContext;
+  if (generation != null && Number(generation) < context.generation) return context.record ?? emptyReview();
+  if (generation != null) context.generation = Number(generation);
+  context.record = record;
+  return record;
 }
 async function persist(c, record, taskName, expected, contextPromise, operationId) {
   const key = intentKey(c, record);
@@ -929,13 +1019,9 @@ async function persist(c, record, taskName, expected, contextPromise, operationI
       body: JSON.stringify({...record, expected, ...queueParameters(c), review_revision:context.revision, operation_id:operationId}),
       signal: deadline,
     });
-    let result = await response.json();
+    const returned = await response.json();
     if (context.revision !== c.reviewContext?.revision) return;
-    const generation = response.headers.get("X-VoxelQC-Review-Generation");
-    if (generation !== null) {
-      if (Number(generation) < c.reviewContext.generation) result = c.reviewContext.record ?? emptyReview();
-      else Object.assign(c.reviewContext, {generation:Number(generation), record:result});
-    }
+    const result = confirmedRecord(c, returned, response.headers.get("X-VoxelQC-Review-Generation"));
     // A retry can return a newer review. Only advance a follow-up edit by
     // the changes this request submitted, never by another reviewer's work.
     const {review_frame, ...changes} = record;
@@ -949,7 +1035,7 @@ async function persist(c, record, taskName, expected, contextPromise, operationI
   } catch (e) {
     if (reviewIntents.get(key) !== record) return;
     if (e.status === 409 && e.body?.current) {
-      showReviewConflict(c, taskName, record, expected, e.body.current);
+      showReviewConflict(c, taskName, record, expected, confirmedRecord(c, e.body.current, e.body.generation));
       return;
     }
     const error = $(errorId) || el("div", null, {id:errorId, class:"toolbar"});
@@ -963,8 +1049,9 @@ async function persist(c, record, taskName, expected, contextPromise, operationI
     const staleInputs = e.status === 409 && /review inputs changed/i.test(e.message);
     if (staleInputs && item === c && task.name === taskName) scanChanged(reviewView, e.message);
     let timelineReloaded = false;
-    const feedback = el("span", unconfirmed ? message :
-      `Could not save ${record.status ?? "ratings"} for ${identity(c)} (${taskName}). ${message}`);
+    const action = `${reviewAction(record, taskName)} for ${identity(c)} (${taskName})`;
+    const feedback = el("span", unconfirmed ? `${action}. ${message}` : `Could not save ${action}. ${message}`,
+      {id:errorId + "-target"});
     const guidance = el("span", staleInputs ? "The attempted review was not saved. Reopen the case and review the current scan." :
       staleTimeline ? "Reload the timeline, inspect it, then save the current view." :
       staleFigure ? "Reopen or close the supporting figure, then save the current view." :
@@ -1051,10 +1138,13 @@ async function persist(c, record, taskName, expected, contextPromise, operationI
       button("Dismiss", () => {
         clearReviewIntent(key);
         removeReviewError(key);
-        if (item === c && record.ratings) review();
+        if (c.reviewContext) updateSavedReview(c, c.reviewContext.record ?? emptyReview());
+        else if (item === c) review();
       }),
     );
-    $("review-errors").append(error);
+    for (const control of error.querySelectorAll("button"))
+      control.setAttribute("aria-describedby", feedback.id);
+    placeReviewError(key, error);
   } finally {
     activeReviewSave = undefined;
   }
@@ -1063,10 +1153,7 @@ function clearReviewIntent(key) {
   reviewIntents.delete(key);
   reviewBaselines.delete(key);
   $("pending-review-" + key)?.remove();
-  if (!reviewIntents.size) {
-    window.removeEventListener("beforeunload", warnBeforeLeavingReview);
-    $("group-navigation-status").textContent = "";
-  }
+  if (!reviewIntents.size) $("group-navigation-status").textContent = "";
   updateUnsavedCount();
 }
 function pendingSave(c, key, expected) {
@@ -1090,7 +1177,6 @@ function save(c, record, taskName = task.name, expected, contextPromise = c.revi
     record = {...record, evidence:queued.evidence};
   if (c === item && task.kind === "mri" && (record.status === "Passed" || record.ratings) && !record.review_frame)
     record = {...record, review_frame:(volumeFrames.get(c.reviewContext?.required_role) ?? 0) + 1};
-  window.addEventListener("beforeunload", warnBeforeLeavingReview);
   reviewIntents.set(key, record);
   reviewBaselines.set(key, expected);
   showPendingReview(c, record, taskName);
@@ -1312,7 +1398,7 @@ async function openEvidence(c, evidence, output) {
       if (changedSources) throw new Error("An image used by this saved view has changed or is unavailable.");
       throw new Error("This saved view belongs to an earlier version of the review inputs.");
     }
-    if (!reviewIntents.has(c.id) && JSON.stringify(context.record?.evidence) !== JSON.stringify(evidence)) {
+    if (JSON.stringify(context.record?.evidence) !== JSON.stringify(evidence)) {
       reviewView.error = "The saved review changed. Reload this case to see its current review.";
       syncReviewReadiness();
       throw new Error("This saved view has changed in another session.");
@@ -1479,14 +1565,20 @@ function review() {
     });
     bar.append(archived);
   }
-  for (const draft of c.previousDrafts ?? []) {
+  function readOnlyDraft(title, draft) {
     const text = el("p", [draft.reason, draft.notes].filter(Boolean).join("\n"));
     text.style.whiteSpace = "pre-wrap";
-    bar.append(panel("Unsaved draft from a previous scan", text));
+    const details = panel(title, text);
+    details.dataset.previousDraft = "";
+    bar.append(details);
   }
+  for (const draft of c.previousDrafts ?? []) readOnlyDraft("Unsaved draft from a previous scan", draft);
+  if (s !== "Flagged" && flagDraft(c)) readOnlyDraft("Unsaved flag draft", flagDraft(c));
   syncReviewReadiness();
   const pendingReview = reviewIntents.get(c.id);
-  const record = {...model.reviews[c.id], ...pendingReview};
+  // Pending details remain editable, but Open saved view must always be
+  // bound to a server-confirmed snapshot, including during reconciliation.
+  const record = {...model.reviews[c.id], ...pendingReview, evidence:c.reviewContext?.record?.evidence};
   if (s === "Flagged" && task.kind === "mri" && !record.evidence)
     bar.append(el("span", "No saved view. Use Flag details to capture it.", {class:"muted", role:"status"}));
   if (focusedAction) {
@@ -1920,7 +2012,10 @@ function applyFilter() {
     render(true);
     return;
   }
-  selectCase(rows.find(c => anchor && same(c.key, anchor)) || rows[0]);
+  // Two table observations can share every subject, visit and run field.
+  selectCase(rows.find(c => c.id === anchorCaseId) ||
+    rows.find(c => anchorRow && c.table_row === anchorRow) ||
+    rows.find(c => anchor && same(c.key, anchor)) || rows[0]);
 }
 function defaultsForDisplay() {
   const roles = Object.keys(item.assets)
@@ -2893,6 +2988,11 @@ function downloadBlob(blob, filename) {
 }
 function updateUnsavedCount() {
   const count = reviewIntents.size;
+  const drafts = [...flagDrafts.values()].filter(Boolean).length;
+  if (count || drafts) window.addEventListener("beforeunload", warnBeforeLeavingReview);
+  else window.removeEventListener("beforeunload", warnBeforeLeavingReview);
+  $("csv-drafts").textContent = drafts
+    ? `${drafts} unsaved ${drafts === 1 ? "draft" : "drafts"} in this tab. CSV includes saved reviews only.` : "";
   $("csv-unsaved").textContent = count
     ? `${count} review ${count === 1 ? "change remains" : "changes remain"} unsaved.` : "";
 }
@@ -4017,6 +4117,7 @@ async function start() {
       $("queue-notice").textContent = "This review queue is unavailable. Return to Group QC to start it again.";
     }
   }
+  restoreDraftLinks();
   const restored = !caseId && reviewTasks.find(t => t.name === caseAddress.get("review_task"));
   const anchorId = restored ? caseAddress.get("anchor_case") : caseId;
   const priorCase = anchorId && reviewTasks.find(t => t.scope === "case" && t.cases.some(c => c.id === anchorId));

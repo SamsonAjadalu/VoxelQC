@@ -67,7 +67,7 @@ export function createGroupQueue(data, query, label, {exactFields, categoryCell,
         if (values.size === 100) break;
       }
       suggestions.append(...Array.from(values).sort().map(value =>
-        new Option(exactFields.has(column) ? identifierText(value) : value, value)));
+        new Option(identifierText(value), value)));
       whitespaceHint.hidden = ![...values].some(value => value.includes("\\"));
     }
   }

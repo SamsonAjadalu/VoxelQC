@@ -1,8 +1,13 @@
 import {columnLabels} from "./column-labels.js";
 import {identifierText} from "./chart-values.js";
 
-export function ratingLabel(choice) {
-  if (choice == null) return "Unscored";
+export function ratingLabel(choice, choices = []) {
+  if (choice == null) {
+    const labels = choices.map(value => identifierText(ratingLabel(value)));
+    let clear = "Unscored";
+    while (labels.includes(clear)) clear += " (clear rating)";
+    return clear;
+  }
   if (choice.score == null) return choice.label;
   if (choice.label == null) return String(choice.score);
   return `${choice.score} — ${choice.label}`;
@@ -36,9 +41,7 @@ export function showRatings(container, caseId, criteria, values, onChange) {
       select.id = `rating-field-${index}`;
       title.htmlFor = select.id;
       const labels = choices.map(choice => identifierText(ratingLabel(choice)));
-      let clear = "Unscored";
-      while (labels.includes(clear)) clear += " (clear rating)";
-      select.append(new Option(clear, ""));
+      select.append(new Option(ratingLabel(null, choices), ""));
       choices.forEach((choice, i) => select.add(new Option(labels[i], choiceKey(choice))));
       field.append(title, select);
       fields.append(field);

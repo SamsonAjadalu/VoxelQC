@@ -59,9 +59,14 @@ export function showPreview(data, entries, unresolved, reviews, needsChoice) {
     item.textContent = text;
     list.append(item);
   }
-  for (const entry of entries) {
+  const labels = entries.map(entry => [entry.task, caseLabel(entry)].filter(Boolean).join(" · "));
+  const frequency = new Map();
+  for (const label of labels) frequency.set(label, (frequency.get(label) ?? 0) + 1);
+  for (const [index, entry] of entries.entries()) {
     const status = reviews ? reviews[entry.id]?.status || "Unreviewed" : "Checking decision…";
-    add([entry.task, caseLabel(entry) || `Row ${entry.row+1}`, status].filter(Boolean).join(" · "));
+    const label = labels[index];
+    const row = !label || frequency.get(label) > 1 ? `Row ${entry.row+1}` : "";
+    add([label, row, status].filter(Boolean).join(" · "));
   }
   for (const index of unresolved) add(`Row ${index+1} · ${linkMessage(data.rows[index]) || "No unique match"}`);
 }

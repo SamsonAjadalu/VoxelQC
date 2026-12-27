@@ -22,7 +22,8 @@ def viewer_wheel(directory, *, incomplete=False):
     info = "voxelqc-1.0.dist-info"
     files = {
         "voxelqc/__init__.py": "",
-        "voxelqc/server.py": "def create_app(): pass",
+        "voxelqc/server.py": "import viewer_dependency\ndef create_app(): pass",
+        "viewer_dependency.py": "# outside the VoxelQC source manifest",
         "voxelqc/templates/case-unavailable.html": "page",
         "voxelqc/references/template.nii.gz": "atlas",
         f"{info}/WHEEL": "Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
@@ -93,6 +94,13 @@ def test_repair_missing_pip_and_missing_or_truncated_assets(tmp_path):
     remote.install_environment(shell, settings, layout)
     assert remote.environment_ready(shell, settings, layout)
     app = next(env.glob("lib/python*/site-packages/voxelqc/static/app.js"))
+    dependency = app.parents[2] / "viewer_dependency.py"
+    data = dependency.read_bytes()
+    dependency.unlink()
+    assert not remote.environment_ready(shell, settings, layout)
+    assert not remote.ensure_environment(shell, settings, layout, ask=lambda _: "no")
+    dependency.write_bytes(data)
+    assert remote.environment_ready(shell, settings, layout)
     for path in ("references/template.nii.gz", "templates/case-unavailable.html"):
         asset = app.parents[1] / path
         original = asset.read_bytes()
