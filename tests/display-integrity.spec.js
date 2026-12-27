@@ -65,7 +65,13 @@ async function flag(page) {
 
 async function reopen(page) {
   const open = button(page, "Open saved view");
-  if (!await open.isVisible()) await page.getByText("Flag details (optional)", {exact:true}).click();
+  // Reload can finish before the case, review and exported canvas are ready.
+  // Wait for the evidence before deciding whether the disclosure needs a click.
+  await expect(button(page, "Export image")).toBeVisible();
+  await expect(page.locator('#flag-settings [data-view-action="open"]')).toBeAttached();
+  const details = page.locator("#flag-settings details");
+  if (!await details.evaluate(node => node.open)) await details.locator("summary").click();
+  await expect(open).toBeVisible();
   await open.click();
   await expect(page.getByText("Saved view opened.", {exact:true})).toBeVisible();
 }

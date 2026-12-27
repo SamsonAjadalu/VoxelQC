@@ -1,5 +1,5 @@
 const {test, expect} = require("@playwright/test");
-const { openViewer, setCoordinates } = require("./viewer-controls.cjs");
+const { openViewer, setCoordinates, enableClipboard } = require("./viewer-controls.cjs");
 
 async function openCleanCase(page, request, name) {
   const model = await (await request.get("/api/workspace")).json();
@@ -209,9 +209,25 @@ test("flagging again captures the newly loaded Interactive frame and restores it
   await expect(raw).toHaveValue("3");
   await expect(button("Export image")).toBeVisible();
   expect((await flag()).evidence.frames.underlay).toBe(3);
+
+  // Finish loading between pointerdown and pointerup on the saved-view button.
+  // The readiness notice must not move the button out from under the pointer.
+  const loading = Promise.withResolvers();
+  await page.route("**/api/mosaic/**", async route => {
+    await loading.promise;
+    await route.continue();
+  });
   await page.reload();
+  await expect(page.locator('#flag-settings [data-view-action="open"]')).toBeAttached();
   await page.getByText("Flag details (optional)", {exact:true}).click();
-  await button("Open saved view").click();
+  await expect(page.locator("#review-readiness")).toBeVisible();
+  const open = button("Open saved view");
+  await open.hover();
+  await page.mouse.down();
+  loading.resolve();
+  await expect(button("Export image")).toBeVisible();
+  await expect(page.locator("#review-readiness")).toBeHidden();
+  await page.mouse.up();
   await expect(page.getByText("Saved view opened.", {exact:true})).toBeVisible();
   await expect(raw).toHaveValue("3");
 });
@@ -261,7 +277,7 @@ test("the voxel plot stops announcing the previous landmark value during a new r
 });
 
 test("saving a later 4D frame preserves the displayed contrast across a cold reopen", async ({page, request, context}) => {
-  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  await enableClipboard(context);
   const {url, reset} = await openCleanCase(page, request, "Time series with missing voxels");
   const button = name => page.getByRole("button", {name, exact:true});
   const frame = page.getByRole("spinbutton", {name:"Underlay frame", exact:true});
@@ -537,3 +553,52 @@ for (const failure of ["network", "conflict"]) {
     }
   });
 }
+
+test("a held Flag click survives viewport restoration from the preceding flagged scan", async ({page, request}) => {
+  await page.setViewportSize({width:815, height:730});
+  const model = await (await request.get("/api/workspace")).json();
+  const [first, second] = model.tasks.find(task => task.name === "Time series").cases;
+  const button = name => page.getByRole("button", {name, exact:true});
+  const review = scan => "/api/review/" + scan.id;
+  const reset = async () => {
+    for (const scan of [first, second]) {
+      const response = await request.put(review(scan), {data:{status:"Unreviewed", reason:"", notes:"", evidence:null}});
+      expect(response.ok()).toBe(true);
+    }
+  };
+  await reset();
+  try {
+    await page.goto("/?case=" + first.id);
+    await button("Interactive").click();
+    await button("Combined").click();
+    await expect(button("Export image")).toBeVisible();
+    await button("Flag").click();
+    await expect(page.locator('#flag-settings [data-view-action="open"]')).toBeAttached();
+    // Preserve part of the previous scan above the viewport. Its collapsed flag
+    // details occupy a reserved row until the next scan finishes loading.
+    await page.evaluate(() => window.scrollTo(0, 68));
+    await expect.poll(() => page.evaluate(() => scrollY)).toBe(68);
+    const held = Promise.withResolvers();
+    await page.route("**/api/volume/" + second.id + "/overlay/frame/0.nii", route => held.resolve(route), {times:1});
+    await button("Next case").click();
+    const route = await held.promise;
+    await expect(button("Pass")).toBeDisabled();
+    await button("Flag").hover();
+    await page.mouse.down();
+    try {
+      await route.continue();
+      await expect(button("Pass")).toBeEnabled();
+      await expect(page.locator("html")).not.toHaveClass(/changing-case/);
+    } finally {
+      await page.mouse.up();
+    }
+    await expect(page.locator("#reviewbar strong")).toHaveText("Flagged");
+    const record = async scan => (await (await request.get(review(scan) + "/context")).json()).record;
+    await expect.poll(() => record(second)).toMatchObject({
+      status:"Flagged", evidence:{frames:{underlay:1, overlay:1}},
+    });
+    expect((await record(first)).status).toBe("Flagged");
+  } finally {
+    await reset();
+  }
+});

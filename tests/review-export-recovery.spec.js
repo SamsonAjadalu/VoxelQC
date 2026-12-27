@@ -115,6 +115,7 @@ test("CSV failure keeps the workspace open and retry downloads the saved records
   let captureRetry;
   const retried = new Promise(resolve => { captureRetry = resolve; });
   await page.route("**/api/review/*", route => captureRetry(route), {times:1});
+  await expect(button(page, "Pass")).toBeEnabled();
   await button(page, "Retry save").press("Enter");
   const retry = await retried;
   await expect(button(page, "Pass")).toBeFocused();
@@ -163,5 +164,39 @@ test("CSV export includes reviews queued while the first save is still pending",
   } finally {
     gate.resolve();
     await request.put(url, {data:original});
+  }
+});
+
+test("a keyboard retry while the image is loading retains safe focus on the case toolbar", async ({page, request}) => {
+  const data = await (await request.get("/api/workspace")).json();
+  const id = data.tasks.find(t => t.name === "Anatomy").cases[0].id;
+  const started = Promise.withResolvers(), paint = Promise.withResolvers();
+  const retried = Promise.withResolvers();
+  await page.route("**/api/mosaic/**", async route => {
+    started.resolve();
+    await paint.promise;
+    await route.continue();
+  });
+  await page.route("**/api/review/" + id, route =>
+    route.fulfill({status:503, json:{error:"Offline"}}), {times:1});
+  try {
+    await page.goto("/?case=" + id);
+    await started.promise;
+    await button(page, "Flag").click();
+    await expect(button(page, "Retry save")).toBeVisible();
+    await page.route("**/api/review/" + id, route => retried.resolve(route), {times:1});
+    await button(page, "Retry save").press("Enter");
+    const retry = await retried.promise;
+    await expect(button(page, "Pass")).toBeDisabled();
+    await expect(page.locator("#case-toolbar")).toBeFocused();
+    paint.resolve();
+    await expect(button(page, "Pass")).toBeEnabled();
+    await expect(page.locator("#case-toolbar")).toBeFocused();
+    await retry.fulfill({json:{status:"Flagged", reason:"", notes:""}});
+    await expect(page.locator("#reviewbar strong")).toHaveText("Flagged");
+    await page.keyboard.press("ArrowRight");
+    await expect(page.locator("#identity")).toHaveText("001 / visit-B");
+  } finally {
+    paint.resolve();
   }
 });

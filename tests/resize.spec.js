@@ -32,6 +32,9 @@ test("resizing a magnified comparison retains each pane's image location", async
       return Math.max(...current.flatMap((xy, i) => xy.map((v, axis) => Math.abs(v - original[i][axis]))));
     }).toBeLessThan(0.004);
   }
+  await page.getByRole("button", {name:"Fit", exact:true}).click();
+  for (const pane of await panes.all())
+    await expect.poll(() => pane.evaluate(node => node.scrollWidth - node.clientWidth)).toBe(0);
 });
 
 test("the focused second scan stays visible when a comparison stacks", async ({page}) => {
@@ -46,6 +49,11 @@ test("the focused second scan stays visible when a comparison stacks", async ({p
   await page.setViewportSize({width:375, height:600});
   await expect(canvas).toBeFocused();
   await expect(canvas).toBeInViewport({ratio:0.6});
+  await expect.poll(() => canvas.evaluate(node => {
+    const rect = node.getBoundingClientRect();
+    const center = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+    return center === node;
+  })).toBe(true);
   // A sliver of the scan can still be visible after the reader scrolls away.
   // The next resize should honor that scroll position.
   await page.evaluate(() => window.scrollTo(0, 0));

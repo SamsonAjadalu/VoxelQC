@@ -1,6 +1,11 @@
 const { test, expect } = require("@playwright/test");
 
 test("keyboard search exposes visits in a collapsed group and reports the active sort", async ({page}) => {
+  // With reduced keyboard navigation, macOS WebKit skips buttons on Tab.
+  // Determine the native shortcut independently of VoxelQC's focus order.
+  await page.setContent("<select></select><button>Next</button>");
+  await page.locator("select").press("Tab");
+  const tab = await page.locator("button").evaluate(button => button.matches(":focus")) ? "Tab" : "Alt+Tab";
   await page.goto("/");
   const group = page.locator("#cases details").filter({has: page.locator("summary", {hasText:"001"})});
   await group.locator("summary").press("Enter");
@@ -11,7 +16,12 @@ test("keyboard search exposes visits in a collapsed group and reports the active
   await expect(visits).toHaveCount(2);
   await expect(visits.first()).toBeVisible();
   await expect(visits.last()).toBeVisible();
+  await query.dispatchEvent("keydown", {key:"Escape", isComposing:true});
+  await expect(query).toHaveValue("001");
   await query.press("Escape");
+  await expect(query).toHaveValue("");
+  await expect(query).toBeFocused();
+  await expect(page.locator("#review-summary-scope")).toHaveText("Current QC task");
   await expect(group).not.toHaveAttribute("open", "");
   const statusFilter = page.getByRole("combobox", {name:"Review status"});
   await statusFilter.selectOption("Unreviewed");
@@ -21,16 +31,33 @@ test("keyboard search exposes visits in a collapsed group and reports the active
 
   const sort = page.getByRole("combobox", {name:"Sort by"});
   await sort.selectOption("expert_rating");
-  await sort.press("Tab");
+  await sort.press(tab);
   const direction = page.getByRole("button", {name:"Sort direction"});
   await expect(direction).toBeFocused();
   await expect(direction).toHaveAccessibleDescription("Ascending");
   await direction.press("Enter");
   await expect(direction).toHaveAccessibleDescription("Descending");
-  await direction.press("Tab");
+  await direction.press(tab);
   await expect(visits.first()).toBeFocused();
   const metric = await visits.first().locator(".metric").innerText();
   await expect(visits.first()).toHaveAccessibleDescription("Unreviewed, expert_rating " + metric);
+});
+
+test("Escape in a narrow case search closes the drawer without clearing its filter", async ({page}) => {
+  await page.setViewportSize({width:560, height:820});
+  await page.goto("/");
+  const cases = page.getByRole("button", {name:"Cases", exact:true});
+  await cases.click();
+  const query = page.getByRole("searchbox", {name:"Find case"});
+  await query.fill("001");
+  await query.dispatchEvent("keydown", {key:"Escape", isComposing:true});
+  await expect(query).toBeFocused();
+  await query.press("Escape");
+  await expect(cases).toBeFocused();
+  await expect(page.locator("#case-sidebar")).toBeHidden();
+  await cases.click();
+  await expect(query).toHaveValue("001");
+  await expect(page.locator("#cases button.case")).toHaveCount(2);
 });
 
 test("review summary counts the search cohort and updates when a review is saved", async ({page, request}) => {
@@ -147,4 +174,72 @@ test("viewer column choices survive a tab restart and stay scoped to the task", 
   await expect(restored.locator("#metadata dt", {hasText:"expert_rating"})).toHaveCount(0);
   await restored.locator("#task").selectOption("Motion QC");
   await expect(restored.locator("#metadata dt", {hasText:"expert_rating"})).toHaveCount(1);
+});
+
+test("a loading Mosaic does not move the metadata chooser out from under a click", async ({page}) => {
+  const started = Promise.withResolvers(), paint = Promise.withResolvers();
+  await page.route("**/api/mosaic/**", async route => {
+    started.resolve();
+    await paint.promise;
+    await route.continue();
+  });
+  await page.goto("/");
+  await started.promise;
+  const toggle = page.locator("#metadata details details summary");
+  await expect(page.locator("#review-readiness")).toBeVisible();
+  await toggle.hover();
+  await page.mouse.down();
+  paint.resolve();
+  await expect(page.locator("#pass-review")).toBeEnabled();
+  await page.mouse.up();
+  await expect(page.locator("#viewer")).toHaveCSS("overflow", "visible");
+  await expect(page.locator("#review-readiness")).toBeHidden();
+  const field = page.getByRole("checkbox", {name:"expert_rating"});
+  await expect(field).toBeChecked();
+  await field.uncheck();
+  await expect(page.locator("#metadata dt", {hasText:"expert_rating"})).toHaveCount(0);
+});
+
+test("leaving a flagged visit keeps a pressed metadata checkbox at the same position", async ({page, request}) => {
+  await page.setViewportSize({width:1280, height:1280});
+  const cases = (await (await request.get("/api/workspace")).json()).tasks.find(t => t.name === "Anatomy").cases;
+  const review = c => "/api/review/" + c.id;
+  const flag = async (c, status) => {
+    const response = await request.put(review(c), {data:{status, notes:"", reason:"", evidence:null}});
+    expect(response.ok()).toBe(true);
+  };
+  await flag(cases[0], "Flagged");
+  await flag(cases[1], "Unreviewed");
+  const started = Promise.withResolvers(), paint = Promise.withResolvers();
+  try {
+    await page.goto("/?case=" + cases[0].id);
+    const chooser = page.locator("#metadata details details summary");
+    const field = page.getByRole("checkbox", {name:"expert_rating", exact:true});
+    await expect(page.locator("#pass-review")).toBeEnabled();
+    await expect(page.locator("#flag-settings summary")).toBeVisible();
+    await chooser.click();
+    await field.uncheck();
+    await page.route("**/api/mosaic/**", async route => {
+      started.resolve();
+      await paint.promise;
+      await route.continue();
+    }, {times:1});
+    await page.getByRole("button", {name:"Next case"}).click();
+    await started.promise;
+    await expect(field).not.toBeChecked();
+    await field.hover();
+    await page.mouse.down();
+    paint.resolve();
+    await expect(page.getByRole("button", {name:"Export image"})).toBeVisible();
+    await expect(page.locator("html")).not.toHaveClass(/changing-case/);
+    await page.mouse.up();
+    await expect(field).toBeChecked();
+    await expect(page.locator("#flag-settings")).toBeHidden();
+    await page.reload();
+    await expect(page.locator("#pass-review")).toBeEnabled();
+    await expect(page.locator("#metadata dt", {hasText:"expert_rating"})).toHaveCount(1);
+  } finally {
+    paint.resolve();
+    await flag(cases[0], "Unreviewed");
+  }
 });

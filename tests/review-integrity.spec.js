@@ -746,3 +746,80 @@ for (const resolve of ["Dismiss", "Use saved review"]) {
     expect(await status(page).textContent()).toBe("Passed");
   });
 }
+
+for (const rejected of ["notes", "reason"]) {
+  reviewTest(`a reason or note edit after a refreshed conflict never resends accepted ${rejected}`,
+    async ({page, scan, request}) => {
+      await scan.update({status:"Flagged", reason:"Other", notes:"Initial"});
+      await scan.open();
+      await page.locator("#flag-settings summary").click();
+      const fields = {notes:page.getByLabel("Optional notes"), reason:page.getByLabel("Flag reason")};
+      const edit = key => key === "notes" ? fields.notes.fill("Local") : fields.reason.selectOption("");
+      const edited = rejected === "notes" ? "reason" : "notes";
+      await edit(rejected);
+      const first = {status:"Flagged", [rejected]:"Peripheral"};
+      await scan.update(first);
+      await button(page, "Save details").click();
+      await expect(button(page, "Use saved review")).toBeVisible();
+      await edit(edited);
+      await scan.update({...first, [rejected]:"Critical"});
+      await scan.rate("Complete");
+      await expect(page.locator("#review-pending")).toBeEmpty();
+      await button(page, "Use saved review").click();
+      await expect(fields[rejected]).toHaveValue("Critical");
+      // The other reviewer restores the earlier wording before we save
+      // the unrelated field. An old precondition could silently match it.
+      await scan.update(first);
+      const saved = scan.write();
+      await button(page, "Save details").click();
+      const response = await saved;
+      expect.soft(response.request().postDataJSON()).not.toHaveProperty(rejected);
+      expect(response.request().postDataJSON().expected[rejected]).toBe("Critical");
+      // The decision and its details are one conflict unit. Both changed
+      // since confirmation, so require an explicit resolution before writing.
+      expect(response.status()).toBe(409);
+      expect((await scan.context()).record).toMatchObject(first);
+      const confirm = scan.write();
+      await button(page, "Save proposed review").click();
+      expect((await confirm).status()).toBe(200);
+      const expected = {...first, [edited]:edited === "notes" ? "Local" : ""};
+      expect.soft((await scan.context()).record).toMatchObject(expected);
+      expect(await exportedScoreRow(request)).toContain(`,Flagged,${expected.reason},${expected.notes},`);
+    });
+}
+
+for (const action of ["Pass", "Flag"]) {
+  reviewTest(`a queued detail save followed by ${action} retires only the committed draft`,
+    async ({page, scan, request}) => {
+      await scan.update({status:"Flagged", notes:"First"});
+      await scan.open();
+      await page.locator("#flag-settings summary").click();
+      const notes = page.getByLabel("Optional notes");
+      await notes.fill("Corrected");
+      const pending = Promise.withResolvers();
+      await page.route("**" + scan.url, route => pending.resolve(route), {times:1});
+      await page.locator("#rating-settings summary").click();
+      await page.getByLabel("Coverage", {exact:true}).selectOption({label:"Partial"});
+      const held = await pending.promise;
+      await page.locator("#rating-settings summary").click();
+      await button(page, "Save details").click();
+      await button(page, action).click();
+      await held.continue();
+      await expect(page.locator("#review-pending")).toBeEmpty();
+      expect((await scan.context()).record).toMatchObject({
+        status:action === "Pass" ? "Passed" : "Unreviewed", notes:"Corrected",
+      });
+      expect.soft(await page.locator("#csv-status").innerText()).not.toContain("unsaved draft");
+      await scan.update({status:"Flagged", notes:"First"});
+      await page.reload();
+      await page.locator("#flag-settings summary").click();
+      expect.soft(await notes.inputValue()).toBe("First");
+      await page.getByLabel("Flag reason").selectOption("Other");
+      const saved = scan.write();
+      await button(page, "Save details").click();
+      const result = await saved;
+      expect(result.status()).toBe(200);
+      expect.soft(result.request().postDataJSON()).not.toHaveProperty("notes");
+      expect(await exportedScoreRow(request)).toContain(",Flagged,Other,First,");
+    });
+}

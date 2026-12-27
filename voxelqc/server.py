@@ -417,8 +417,12 @@ def create_catalog_app(catalog, state, cache_dir, *, task_names=None):
             remember_criterion_definitions(con, catalog)
             con.execute("""CREATE TABLE IF NOT EXISTS workspace_review_sources
                         (workspace TEXT PRIMARY KEY, revision TEXT, generation INTEGER)""")
-            manifest_revision = digest(sorted((id, sorted(item["assets"].items()))
-                                               for id, (task, item) in catalog.cases.items() if task["scope"] == "case"))
+            # Concurrent Slurm workers have immutable YAML copies. The older
+            # worker cannot observe changed scales or metadata bindings by
+            # checking its own files, even though both share review storage.
+            cases = sorted((id, sorted(item["assets"].items()))
+                           for id, (task, item) in catalog.cases.items() if task["scope"] == "case")
+            manifest_revision = digest((snapshot, cases))
             con.execute("""INSERT INTO workspace_review_sources VALUES(?,?,1)
                         ON CONFLICT(workspace) DO UPDATE SET revision=excluded.revision, generation=generation+1
                         WHERE revision != excluded.revision""", (scope, manifest_revision))
@@ -462,8 +466,8 @@ def create_catalog_app(catalog, state, cache_dir, *, task_names=None):
         with closing(sqlite3.connect(db)) as con:
             if require_current:
                 assert_current_source()
-                con.execute("BEGIN")
-                assert_current_table(con)
+            con.execute("BEGIN")
+            assert_current_table(con)
             records = con.execute("SELECT id,revision,record FROM review_versions WHERE dataset=?",
                                   (catalog.namespace,))
             by_case = {}

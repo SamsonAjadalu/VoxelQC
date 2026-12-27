@@ -144,6 +144,12 @@ test("opening flag evidence restores a mask outline and a pinned comparison side
   await request.put(`/api/review/${id}`, {data:{status:"Unreviewed", reason:"", notes:"", evidence:null}});
   await page.emulateMedia({reducedMotion:"reduce"});
   await page.goto(`/?case=${id}`);
+  async function expandFlagDetails() {
+    await expect(button("Export image")).toBeVisible();
+    await expect(page.locator('#flag-settings [data-view-action="open"]')).toBeAttached();
+    if (!await page.locator("#flag-settings details").evaluate(node => node.open))
+      await page.getByText("Flag details (optional)", {exact:true}).click();
+  }
   const outline = button("Mask outline");
   await outline.click();
   await expect(outline).toHaveAttribute("aria-pressed", "true");
@@ -151,7 +157,7 @@ test("opening flag evidence restores a mask outline and a pinned comparison side
   await button("Flag").click();
   expect(await (await flag).json()).toMatchObject({status:"Flagged", evidence:{appearance:{combined:"overlay-outline"}}});
   await page.reload();
-  await page.getByText("Flag details (optional)", {exact:true}).click();
+  await expandFlagDetails();
   const replace = button("Replace saved view");
   await expect(button("Save details")).toBeVisible();
   await expect(replace).toBeVisible();
@@ -166,7 +172,7 @@ test("opening flag evidence restores a mask outline and a pinned comparison side
   await saved;
   await expect(replace).toBeFocused();
   await page.reload();
-  await page.getByText("Flag details (optional)", {exact:true}).click();
+  await expandFlagDetails();
   await button("Open saved view").click();
   await expect(page.locator(".image-comparison")).toContainText("B · Overlay");
 });

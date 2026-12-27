@@ -1,5 +1,5 @@
 const { test, expect } = require("@playwright/test");
-const { coordinate, openViewer, setCoordinates } = require("./viewer-controls.cjs");
+const { coordinate, openViewer, setCoordinates, activateFocused } = require("./viewer-controls.cjs");
 const task = (p, name) => p.locator("#task").selectOption(name);
 const b = (p, name) => p.getByRole("button", { name, exact: true });
 const view = (p) => p.locator("#viewer");
@@ -307,7 +307,9 @@ test("workspace reflows while resizing with settings, source details and paired 
   await b(p, "Cases").click();
   await p.getByText(/Choose columns/).click();
   const column = p.locator(".column-choices input").first();
-  await column.uncheck();
+  await expect(column).toBeChecked();
+  await activateFocused(column);
+  await expect(column).not.toBeChecked();
   await expect(column).toBeFocused();
   await column.check();
   await b(p, "Viewer").click();
@@ -453,7 +455,7 @@ test("linked slice controls, coordinates and display changes preserve the inspec
     await expect(frames.last().locator(".location")).toContainText("X 0.0 Y 2.4 Z 4.3");
   }
   const right = b(p, "Move right");
-  await right.click();
+  await activateFocused(right);
   await expect(right).toBeFocused();
   for (const frame of await frames.all())
     await expect(frame.locator(".location")).toContainText("X 2.0 Y 2.4 Z 4.3");
@@ -641,10 +643,10 @@ test("a review completed after navigation updates the original row and task coun
   await started;
   await b(p, "Next case").click();
   const destination = await p.locator("#identity").textContent();
-  await b(p, "Viewer").click();
+  await activateFocused(b(p, "Viewer"));
   release();
   await expect(b(p, "Viewer")).toBeFocused();
-  await b(p, "Cases").click();
+  await activateFocused(b(p, "Cases"));
   await expect(b(p, original)).toHaveAttribute("aria-description", "Passed");
   await expect(b(p, original).locator(".dot")).toHaveText("✓");
   await expect(passed).toHaveText(String(before + 1));
@@ -797,10 +799,9 @@ test("drag pans a magnified mosaic and Fit restores its origin", async ({page: p
   await expect.poll(offsets).toEqual([0, 0]);
 });
 
-test("a magnified touch drag pans the volume without moving its linked landmark", async ({page: p}) => {
+const touchTest = require("./touch-input.cjs");
+touchTest("a magnified touch drag pans the volume without moving its linked landmark", async ({page: p, touchOn}) => {
   await p.setViewportSize({width:430, height:932});
-  const session = await p.context().newCDPSession(p);
-  await session.send("Emulation.setTouchEmulationEnabled", {enabled:true});
   await visit(p);
   await task(p, "Statistical map");
   await b(p, "Interactive").click();
@@ -815,7 +816,7 @@ test("a magnified touch drag pans the volume without moving its linked landmark"
   const before = await first.screenshot();
   const box = await first.boundingBox();
   const x = box.x + box.width * 0.24, y = box.y + box.height * 0.25;
-  const touch = (type, points) => session.send("Input.dispatchTouchEvent", {type, touchPoints:points});
+  const touch = touchOn(first);
   await touch("touchStart", [{x,y}]);
   await touch("touchMove", [{x:x+30,y:y+12}]);
   await touch("touchEnd", []);
@@ -825,7 +826,6 @@ test("a magnified touch drag pans the volume without moving its linked landmark"
   await touch("touchStart", [{x,y}]);
   await touch("touchEnd", []);
   await expect(locations.first()).not.toContainText("X 0.3 Y 2.4 Z 4.3");
-  await session.detach();
 });
 
 test("a zoomed scan keeps focus, scroll and framing until its replacement finishes loading", async ({page: p}) => {

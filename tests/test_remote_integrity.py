@@ -137,3 +137,43 @@ def test_immutable_remote_stages_keep_one_logical_queue(tmp_path):
     assert second != first
     assert load(*open_stage(False)) == second
     assert load(*open_stage(True, tmp_path / "other.yaml")) is None
+
+
+def test_concurrent_stages_cannot_submit_retired_ratings(tmp_path):
+    source = create_workspace(tmp_path)
+    data = yaml.safe_load(source.read_text())
+    data["dataset"] = {"root": str(tmp_path)}
+
+    def open_stage(choices):
+        data["tasks"]["Anatomy"]["ratings"] = {"motion": {"name": "Motion", "choices": choices}}
+        contents = yaml.safe_dump(data)
+        layout = remote.RemoteLayout(tmp_path, "0.2.0", source, str(tmp_path), contents, work_dir=tmp_path)
+        staged = Path(layout.config)
+        staged.parent.mkdir(parents=True, exist_ok=True)
+        if not staged.exists():
+            staged.write_text(contents)
+        client = create_app(staged, None, layout.state, layout.cache).test_client()
+        workspace = client.get("/api/workspace").json
+        url = "/api/review/" + workspace["tasks"][0]["cases"][0]["id"]
+        revision = client.get(url + "/context").json["revision"]
+        headers = {"X-VoxelQC-Workspace": workspace["workspace_key"],
+                   "X-VoxelQC-Source-Snapshot": workspace["source_snapshot"], "Sec-Fetch-Site":"same-origin"}
+
+        def rate(score):
+            return client.put(url, headers=headers, json={
+                "review_revision": revision, "ratings": {"motion": {"score":score}}})
+
+        return client, url, rate
+
+    older, _, rate_old = open_stage([0, 1])
+    open_stage([0, 1])
+    assert rate_old(0).status_code == 200
+    current, url, rate_new = open_stage([10, 20])
+    assert rate_new(1).status_code == 422
+    assert rate_old(1).status_code == 409
+    for endpoint in (url + "/context", "/api/export.csv", "/api/review-history.csv", "/api/workspace"):
+        assert older.get(endpoint).status_code == 409
+    assert current.get(url + "/context").json["record"]["ratings"]["motion"]["score"] == 0
+    assert rate_new(20).status_code == 200
+    reopened, _, _ = open_stage([10, 20])
+    assert reopened.get(url + "/context").json["record"]["ratings"]["motion"]["score"] == 20

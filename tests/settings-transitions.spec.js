@@ -1,5 +1,5 @@
 const { test, expect } = require("@playwright/test");
-const { coordinate, setCoordinates } = require("./viewer-controls.cjs");
+const { coordinate, setCoordinates, activateFocused } = require("./viewer-controls.cjs");
 
 const button = (page, name) => page.getByRole("button", {name, exact: true});
 
@@ -76,7 +76,7 @@ test("Mosaic contrast reset keeps the rendered slice choices and unapplied setti
   await expect(image).not.toHaveAttribute("src", initialSrc);
   await page.getByText("Options", {exact:true}).click();
   await count.fill("8");
-  await button(page, "Reset contrast").click();
+  await activateFocused(button(page, "Reset contrast"));
   await expect(darkest).toHaveValue(initialRange);
   await expect(count).toHaveValue("8");
   await expect(button(page, "Reset contrast")).toBeFocused();
@@ -104,7 +104,7 @@ test("named Mosaic contrast reset preserves unrelated drafts and the applied sli
   await count.fill("8");
   await title.fill("Unsubmitted title");
   const reset = button(page, "Reset contrast");
-  await reset.click();
+  await activateFocused(reset);
   await expect(high).toHaveValue("100");
   await expect(count).toHaveValue("8");
   await expect(title).toHaveValue("Unsubmitted title");
@@ -287,7 +287,7 @@ test("settings validation errors received while closed stay available when reope
   const title = page.getByLabel("Mosaic title", {exact: true});
   await title.fill("Pending correction");
   const request = await applyAndHold(page, "**/api/mosaic/**");
-  await button(page, "Viewer").click();
+  await activateFocused(button(page, "Viewer"));
   await request.fulfill({status: 422, json: {error: "Invalid title"}});
   await expect(page.locator("#settings-error")).toHaveText("Invalid title");
   await expect(button(page, "Viewer")).toBeFocused();

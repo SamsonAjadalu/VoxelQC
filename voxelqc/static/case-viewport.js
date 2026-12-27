@@ -115,6 +115,9 @@ export function holdCaseViewport(viewer, preferredPane) {
         node.classList.remove("case-reserve");
         node.style.removeProperty("--case-height");
       });
+      // Preserve the control currently being pressed over the outgoing scan's position.
+      if (nav.matches(":active") || document.querySelector("#flag-settings:active, #metadata:active"))
+        restore = false;
       if (restore && startY > 0 && stillHere && paneTop !== undefined && target)
         window.scrollBy(0, target.getBoundingClientRect().top - paneTop);
       if (restore && refocus && document.activeElement === viewer)
@@ -144,7 +147,15 @@ export function keepImageCenter(scroll, img, signal, onResize) {
       zoomWidth: img.style.width,
     };
   }
+  // During a two-column to stacked reflow WebKit briefly measures both
+  // panes at half the new width. Keep their pan ranges until we can read
+  // the original offsets, then let CSS size each image at its new width.
+  function holdWidth() {
+    if (img.classList.contains("magnified"))
+      img.style.minWidth = Math.floor(img.getBoundingClientRect().width) + "px";
+  }
   let size = measure();
+  holdWidth();
   let left = scroll.scrollLeft, top = scroll.scrollTop;
   const center = (offset, viewport, image) =>
     image > viewport ? (offset + viewport / 2) / image : 0.5;
@@ -152,7 +163,12 @@ export function keepImageCenter(scroll, img, signal, onResize) {
   let y = center(top, size.height, size.imageHeight);
 
   function update() {
+    const priorLeft = scroll.scrollLeft;
+    const layout = size.zoomWidth !== img.style.width || size.width !== scroll.clientWidth ||
+      size.height !== scroll.clientHeight;
+    if (layout) img.style.minWidth = "";
     const next = measure();
+    if (layout) holdWidth();
     if (!next.imageWidth || !next.imageHeight) return;
     if (next.zoomWidth !== size.zoomWidth) {
       // Magnification is an explicit action. Keep its normal starting position.
@@ -162,11 +178,12 @@ export function keepImageCenter(scroll, img, signal, onResize) {
                next.imageWidth !== size.imageWidth || next.imageHeight !== size.imageHeight) {
       // A pan followed immediately by a resize can arrive in one paint. Ignore
       // offsets the browser merely clamped to the new scrollable area.
-      if (scroll.scrollLeft !== Math.min(left, scroll.scrollWidth - next.width))
-        x = center(scroll.scrollLeft, size.width, size.imageWidth);
+      if (priorLeft !== Math.min(left, Math.max(0, size.imageWidth - next.width)))
+        x = center(priorLeft, size.width, size.imageWidth);
       if (scroll.scrollTop !== Math.min(top, scroll.scrollHeight - next.height))
         y = center(scroll.scrollTop, size.height, size.imageHeight);
-      scroll.scrollTo(x * next.imageWidth - next.width / 2, y * next.imageHeight - next.height / 2);
+      scroll.scrollTo(Math.round(x * next.imageWidth - next.width / 2),
+        Math.round(y * next.imageHeight - next.height / 2));
     } else {
       // Preserve an axis's target if a narrow/short image temporarily clamps it.
       if (scroll.scrollLeft !== left) x = center(scroll.scrollLeft, next.width, next.imageWidth);
@@ -229,15 +246,19 @@ export function linkMosaicScroll(first, second, secondStart, signal) {
 
 // When side-by-side panes become stacked, the focused second scan can move
 // below the screen even though the keyboard still controls it.
-export function keepFocusedScanVisible(viewer, nav) {
+export function keepFocusedScanVisible(viewer, nav, sidebar) {
   let width = innerWidth, height = innerHeight, visibleScan;
   let scheduled = false;
   const activeScan = () => viewer.contains(document.activeElement) &&
     document.activeElement.matches("canvas, .image-scroll") ? document.activeElement : null;
+  function visibleBottom() {
+    const drawer = sidebar.getBoundingClientRect();
+    return drawer.height && getComputedStyle(sidebar).position === "fixed" ? drawer.top : innerHeight;
+  }
   function visible(scan) {
     const rect = scan.getBoundingClientRect();
     const top = Math.max(0, nav.getBoundingClientRect().bottom);
-    const pixels = Math.min(innerHeight, rect.bottom) - Math.max(top, rect.top);
+    const pixels = Math.min(visibleBottom(), rect.bottom) - Math.max(top, rect.top);
     return pixels > Math.min(48, rect.height / 2);
   }
   function remember() {
@@ -253,8 +274,12 @@ export function keepFocusedScanVisible(viewer, nav) {
     requestAnimationFrame(() => {
       width = innerWidth;
       height = innerHeight;
-      if (visibleScan && activeScan() === visibleScan && !visible(visibleScan))
-        visibleScan.scrollIntoView({block:"center", inline:"nearest"});
+      if (visibleScan && activeScan() === visibleScan && !visible(visibleScan)) {
+        // Center inside the usable viewport. Native scrollIntoView may put
+        // the scan behind the sticky toolbar when both scroll paddings apply.
+        const rect = visibleScan.getBoundingClientRect();
+        window.scrollBy(0, Math.round(rect.top + rect.height / 2 - (nav.offsetHeight + visibleBottom()) / 2));
+      }
       scheduled = false;
       remember();
     });

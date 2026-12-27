@@ -1,3 +1,4 @@
+const { enableClipboard } = require("./viewer-controls.cjs");
 const { test, expect } = require("@playwright/test");
 
 async function enterFrame(field, frame) {
@@ -6,7 +7,7 @@ async function enterFrame(field, frame) {
 }
 
 test("Frame controls and the voxel graph choose each run's Mosaic frame", async ({page, context}) => {
-  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  await enableClipboard(context);
   await page.setViewportSize({width:430, height:820});
   await page.goto("/");
   const button = name => page.getByRole("button", {name, exact:true});
@@ -174,7 +175,7 @@ test("frame boundaries retain keyboard control and flagging freezes the image be
 });
 
 test("missing frames can be traversed but not passed, and reopening preserves contrast", async ({page, context}) => {
-  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  await enableClipboard(context);
   await page.goto("/");
   await page.getByRole("combobox", {name:"QC task"}).selectOption("Time series with missing voxels");
   const frame = page.getByRole("spinbutton", {name:"Underlay frame", exact:true});

@@ -18,26 +18,67 @@ async function expectLivePage(page, range) {
   ))).toEqual(Array(6).fill(false));
 }
 
-test("18 checked images page through healthy Interactive canvases and all remain in Mosaic", async ({ page }) => {
-  test.setTimeout(75_000);
-  const evictions = [];
+function contextWarnings(page) {
+  const warnings = [];
   page.on("console", message => {
     if (/too many active webgl contexts|oldest context will be lost/i.test(message.text()))
-      evictions.push(message.text());
+      warnings.push(message.text());
   });
+  return warnings;
+}
+
+// WebKit can count explicitly lost contexts until garbage collection. Measure
+// the same five pages of six in a blank tab, with no application code.
+async function disposalBaseline(page) {
+  const blank = await page.context().newPage();
+  const warnings = contextWarnings(blank);
+  try {
+    await blank.evaluate(() => {
+      for (let i = 0; i < 5; i++) {
+        const batch = Array.from({length: 6}, () => document.createElement("canvas").getContext("webgl2"));
+        for (const gl of batch) {
+          gl.getExtension("WEBGL_lose_context").loseContext();
+          if (!gl.isContextLost()) throw new Error("Control context did not retire");
+        }
+      }
+    });
+    return warnings;
+  } finally {
+    await blank.close();
+  }
+}
+
+test("18 checked images page through healthy Interactive canvases and all remain in Mosaic", async ({ page, browserName }) => {
+  test.setTimeout(75_000);
+  const warnings = contextWarnings(page);
+  async function leavePage(control) {
+    const outgoing = await panes(page).locator("canvas").elementHandles();
+    expect(outgoing).toHaveLength(6);
+    await control.click();
+    for (const canvas of outgoing) {
+      expect(await canvas.evaluate(node => !node.isConnected && node.getContext("webgl2")?.isContextLost())).toBe(true);
+      await canvas.dispose();
+    }
+  }
 
   await page.goto("/");
+  await page.evaluate(() => {
+    window.liveLosses = [];
+    document.addEventListener("webglcontextlost", event => {
+      if (event.target.isConnected) window.liveLosses.push(event.target.getAttribute("aria-label"));
+    }, true);
+  });
   await page.locator("#task").selectOption(gridTask);
   const previous = button(page, "Previous images"), next = button(page, "Next images");
   await expectLivePage(page, "1–6");
   await expect(previous).toBeDisabled();
   await expect(button(page, "Inspect Map 01")).toBeVisible();
   await expect(button(page, "Inspect Map 06")).toBeVisible();
-  await next.click();
+  await leavePage(next);
   await expectLivePage(page, "7–12");
   await expect(button(page, "Inspect Map 07")).toBeVisible();
   await expect(button(page, "Inspect Map 12")).toBeVisible();
-  await next.click();
+  await leavePage(next);
   await expectLivePage(page, "13–18");
   await expect(button(page, "Inspect Map 13")).toBeVisible();
   await expect(button(page, "Inspect Map 18")).toBeVisible();
@@ -46,20 +87,28 @@ test("18 checked images page through healthy Interactive canvases and all remain
   await page.setViewportSize({ width: 390, height: 844 });
   await expectLivePage(page, "13–18");
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
-  await previous.click();
+  await leavePage(previous);
   await expectLivePage(page, "7–12");
-  await previous.click();
+  await leavePage(previous);
   await expectLivePage(page, "1–6");
   await expect(previous).toBeDisabled();
-  expect(evictions).toEqual([]);
 
-  await button(page, "Mosaic").click();
+  await leavePage(button(page, "Mosaic"));
   await expect(next).toBeHidden();
   const mosaics = panes(page).locator("img");
   await expect(mosaics).toHaveCount(18);
   await expect.poll(() => mosaics.evaluateAll(images =>
     images.filter(image => image.complete && image.naturalWidth > 0).length,
   )).toBe(18);
+  expect(await page.evaluate(() => window.liveLosses)).toEqual([]);
+  if (browserName === "webkit" && warnings.length) {
+    const baseline = await disposalBaseline(page);
+    console.info("WebGL warnings", {viewer: warnings.length, blank: baseline.length, message: warnings[0]});
+    // Collection can reduce the count. Any extra or different warning fails.
+    expect(warnings).toEqual(baseline.slice(0, warnings.length));
+  } else {
+    expect(warnings).toEqual([]);
+  }
 });
 
 test("a lost WebGL context can be retried without replacing the other grid panes", async ({ page }) => {

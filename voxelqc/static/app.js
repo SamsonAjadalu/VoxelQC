@@ -637,7 +637,9 @@ function removeReviewError(key) {
   if (focused) {
     const next = $("review-errors").querySelector("button") ? $("case-toolbar") :
       $("reviewbar").querySelector("[aria-pressed=true]") || $("reviewbar").querySelector("button") || $("task");
-    next.focus({preventScroll:true});
+    // A retry can finish before Pass is available. Keep keyboard navigation
+    // on the toolbar without transferring activation to a different decision.
+    (next.disabled ? $("case-toolbar") : next).focus({preventScroll:true});
   }
 }
 function updateFlagFields(c, review, previous) {
@@ -652,7 +654,9 @@ function updateFlagFields(c, review, previous) {
   }
 }
 function mergeSavedFlag(c, saved, submitted) {
-  if (saved.status !== "Flagged") return;
+  // A queued detail save can travel with a later Pass or clear. Retire
+  // committed fields even when the details panel is no longer shown.
+  if (saved.status !== "Flagged" && !Object.hasOwn(submitted, "reason") && !Object.hasOwn(submitted, "notes")) return;
   // A score or saved view may return a newer note from another reviewer.
   // Refresh untouched inputs, retaining the original baseline for local edits.
   const draft = flagDraft(c);
@@ -972,17 +976,22 @@ function showReviewConflict(c, taskName, record, expected, current) {
       if (!record.ratings && draft) {
         // Reject each submitted field independently. Editing a reason during
         // the conflict must not keep the rejected note (or vice versa).
-        const next = {...draft, superseded:{...draft.superseded}};
+        // A retained edit was compared with the record in the dialog.
+        // A later refresh only advances fields the reviewer did not edit.
+        const next = {...draft, expected:{...current}, superseded:{...draft.superseded}};
         for (const field of ["reason", "notes"]) {
-          if (Object.hasOwn(record, field) && draft[field] === record[field]) {
-            next[field] = latest[field];
+          const submitted = Object.hasOwn(record, field);
+          const untouched = !draft.superseded?.[field] && draft[field] === draft.expected[field];
+          if (submitted ? draft[field] === record[field] : untouched) {
+            // The accepted value and its baseline must come from the
+            // same snapshot. An unrelated edit keeps its original baseline.
+            next[field] = next.expected[field] = latest[field];
             delete next.superseded[field];
           }
         }
         setFlagDraft(c, sameFlagDetails(next, latest) ? null : next);
       }
       mergeSavedFlag(c, latest, {});
-      if (!record.ratings && flagDraft(c)) setFlagDraft(c, {...flagDraft(c), expected:current});
       updateSavedReview(c, latest);
       removeReviewError(key);
     }),
@@ -1555,9 +1564,9 @@ function review() {
     flag,
   );
   bar.append(reload);
-  // Keep the loading notice after all controls. Hiding it must not move
-  // a button between the start and end of a tap.
-  $("case-toolbar").append(el("small", "", {id:"review-readiness", class:"muted"}));
+  // Put the notice below the flag controls so finishing a load cannot move
+  // an action out from under a pointer between press and release.
+  flags.after(el("small", "", {id:"review-readiness", class:"muted"}));
   if (c.reviewContext?.previous) {
     const archived = el("a", "Previous reviews", {
       href:reviewHistoryURL(),
@@ -2110,7 +2119,9 @@ function closeSidebar() {
 function uncoverDrawerFocus({target}) {
   if (!narrowLayout.matches || !sidebarOpen || !(target instanceof HTMLElement)) return;
   const sidebar = $("case-sidebar");
-  if (sidebar.contains(target) || target.closest("dialog[open]")) return;
+  // WebKit can focus the viewer itself on mousedown over a child button.
+  // Scrolling this whole container would move the button before mouseup.
+  if (target === $("viewer") || sidebar.contains(target) || target.closest("dialog[open]")) return;
   const rect = target.getBoundingClientRect();
   const drawer = sidebar.getBoundingClientRect();
   if (!drawer.height || !rect.width || !rect.height || rect.bottom <= drawer.top ||
@@ -3685,8 +3696,9 @@ async function showView(prepared = new Map(), retryPosition = false, preserveSet
             status === "no-finite" ? "contains no finite voxels" : "contains no nonzero finite voxels"}.`);
         if (messages.length) frame.append(el("figcaption", messages.join(" · "), {class:"location", role:"status"}));
         const offset = resumePosition && imageOffsets.get(r);
-        if (offset) scroll.scrollTo(offset.x * (scroll.scrollWidth - scroll.clientWidth),
-          offset.y * (scroll.scrollHeight - scroll.clientHeight));
+        // WebKit truncates fractional offsets, including near-integer round trips.
+        if (offset) scroll.scrollTo(Math.round(offset.x * (scroll.scrollWidth - scroll.clientWidth)),
+          Math.round(offset.y * (scroll.scrollHeight - scroll.clientHeight)));
         if (linkedMosaics)
           mosaicStarts.set(scroll, {scrollLeft:scroll.scrollLeft, scrollTop:scroll.scrollTop});
       } else {
@@ -4043,8 +4055,37 @@ async function start() {
     apply:height => sidebar.style.setProperty("--drawer-height", `${height}px`),
     reset:() => sidebar.style.removeProperty("--drawer-height"),
   });
+  // Keep the loading pane's space until a click on the fields beneath it
+  // completes, even if the first image finishes decoding during the press.
+  $("metadata").addEventListener("pointerdown", event => {
+    const viewer = $("viewer");
+    if (!event.isPrimary || event.button !== 0 || (!caseViewport && !viewer.querySelector(".empty"))) return;
+    const pressed = new AbortController();
+    // A case change also releases the space held for the preceding visit's
+    // flag details and other panels. Keep those rows until the same release.
+    const rows = [...viewer.parentElement.querySelectorAll(":scope > .case-reserve, #review-readiness")]
+      .filter(row => row.offsetHeight);
+    for (const row of rows) {
+      row.style.setProperty("--press-height", row.getBoundingClientRect().height + "px");
+      row.classList.add("hold-space");
+    }
+    viewer.style.height = viewer.getBoundingClientRect().height + "px";
+    viewer.style.overflow = "clip";
+    function release() {
+      pressed.abort();
+      for (const row of rows) {
+        row.classList.remove("hold-space");
+        row.style.removeProperty("--press-height");
+      }
+      viewer.style.removeProperty("height");
+      viewer.style.removeProperty("overflow");
+    }
+    window.addEventListener("blur", release, {signal:pressed.signal});
+    for (const type of ["pointerup", "pointercancel"])
+      window.addEventListener(type, release, {capture:true, signal:pressed.signal});
+  });
   bindToolbarMenus($("case-toolbar"));
-  keepFocusedScanVisible($("viewer"), $("case-toolbar"));
+  keepFocusedScanVisible($("viewer"), $("case-toolbar"), sidebar);
   new ResizeObserver(refreshMosaicLayout).observe($("viewer"));
   new ResizeObserver(() => {
     document.documentElement.style.setProperty("--case-nav-height", $("case-toolbar").offsetHeight + "px");
@@ -4077,6 +4118,7 @@ async function start() {
   document.addEventListener("click", focusCaseWorkspace);
   // Let an open dialog or an in-progress frame edit handle Escape first.
   document.addEventListener("keydown", (e) => {
+    if (e.isComposing) return;
     if (e.key === "Escape" && !e.defaultPrevented && sidebarOpen && $("case-sidebar").getBoundingClientRect().height &&
         !e.target.closest("dialog[open], details.layer-dropdown[open]")) {
       const desktopControl = !e.target.matches("input, textarea, select") &&
@@ -4084,6 +4126,11 @@ async function start() {
       if (narrowLayout.matches || desktopControl) {
         e.preventDefault();
         closeSidebar();
+      } else if (e.target === $("query") && e.target.value) {
+        // WebKit leaves search inputs unchanged on Escape.
+        e.preventDefault();
+        e.target.value = "";
+        applyFilter();
       }
     }
   });

@@ -1,12 +1,11 @@
-const { test, expect } = require("@playwright/test");
+const { expect } = require("@playwright/test");
+const test = require("./touch-input.cjs");
 const { openViewer } = require("./viewer-controls.cjs");
 const { createHash } = require("node:crypto");
 const { readFile } = require("node:fs/promises");
 
-test("two-finger zoom preserves the linked landmark and matches sidebar magnification", async ({ page }) => {
+test("two-finger zoom preserves the linked landmark and matches sidebar magnification", async ({ page, touchOn }) => {
   await page.setViewportSize({ width: 412, height: 915 });
-  const session = await page.context().newCDPSession(page);
-  await session.send("Emulation.setTouchEmulationEnabled", { enabled: true });
   const button = name => page.getByRole("button", { name, exact: true });
   await page.goto("/");
   await page.getByRole("combobox", { name: "QC task" }).selectOption("Statistical map");
@@ -30,7 +29,7 @@ test("two-finger zoom preserves the linked landmark and matches sidebar magnific
     const box = await canvas.boundingBox();
     const x = box.x + box.width * 0.26, y = box.y + box.height * 0.28;
     const points = radius => [{ x: x - radius, y, id: 1 }, { x: x + radius, y, id: 2 }];
-    const touch = (type, touchPoints) => session.send("Input.dispatchTouchEvent", { type, touchPoints });
+    const touch = touchOn(canvas);
     await touch("touchStart", [points(start)[0]]);
     // Let the first touch reach the image before the second finger lands.
     await canvas.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
@@ -60,13 +59,10 @@ test("two-finger zoom preserves the linked landmark and matches sidebar magnific
   await expect(zoom).toHaveValue("1");
   expect(await locations.allTextContents()).toEqual(landmark);
   expect(await pixels()).toEqual(fitted);
-  await session.detach();
 });
 
-test("one finger still rotates a magnified 3D volume", async ({page}) => {
+test("one finger still rotates a magnified 3D volume", async ({page, touchOn}) => {
   await page.setViewportSize({width:780, height:420});
-  const session = await page.context().newCDPSession(page);
-  await session.send("Emulation.setTouchEmulationEnabled", {enabled:true});
   await page.goto("/");
   await page.getByRole("combobox", {name:"QC task"}).selectOption("Statistical map");
   await page.getByRole("button", {name:"Interactive", exact:true}).click();
@@ -81,7 +77,7 @@ test("one finger still rotates a magnified 3D volume", async ({page}) => {
   await canvas.scrollIntoViewIfNeeded();
   const box = await canvas.boundingBox();
   const x = Math.round(box.x + box.width/2), y = Math.round(box.y + box.height/2);
-  const touch = (type, touchPoints) => session.send("Input.dispatchTouchEvent", {type, touchPoints});
+  const touch = touchOn(canvas);
   await touch("touchStart", [{x, y, id:1}]);
   await touch("touchMove", [{x:x+24, y:y+10, id:1}]);
   await touch("touchMove", [{x:x+47, y:y+24, id:1}]);

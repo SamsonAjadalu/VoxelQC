@@ -120,7 +120,8 @@ main > label[for=task] { font-size: .8rem; margin-bottom: -.45rem; }
 .layer-overlay-row button { text-align: start; overflow-wrap: anywhere; }
 .changing-case { overflow-anchor: none; }
 main > .case-reserve { min-height: var(--case-height); }
-main > .case-reserve:is(:empty, [hidden]) { display: block !important; visibility: hidden; }
+main > .hold-space { min-height: var(--press-height); }
+main > :is(.case-reserve, .hold-space):is(:empty, [hidden]) { display: block !important; visibility: hidden; }
 .toolbar, .row, .form-actions { display: flex; align-items: center; flex-wrap: wrap; gap: .4rem; }
 #selectors label { display: flex; align-items: center; flex-wrap: wrap; gap: .35rem; max-width: 100%; }
 #selectors select { max-width: min(100%, 16rem); }
@@ -264,7 +265,7 @@ footer { margin-top: .75rem; }
   .layout { grid-template-columns: minmax(0,1fr); }
   #case-sidebar { position: fixed; z-index: 4; inset: auto .55rem .55rem; height: var(--drawer-height, auto);
     max-height: min(var(--drawer-height, min(31dvh, 275px)), 70dvh);
-    overscroll-behavior: contain; box-shadow: 0 -5px 26px #0009; }
+    scroll-padding-top: 3rem; overscroll-behavior: contain; box-shadow: 0 -5px 26px #0009; }
   .drawer-tools { display: flex; justify-content: flex-end; position: sticky; z-index: 1; top: -.85rem;
     margin: -.85rem -.85rem .35rem; padding: .2rem .65rem; background: #1c1e20; }
   .drawer-tools button { font-size: .85rem; }
