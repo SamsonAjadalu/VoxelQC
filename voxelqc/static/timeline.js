@@ -11,6 +11,20 @@ function svg(tag, attributes) {
   return element;
 }
 
+// Reserve a unit at each end for stroke width. Drawing, cursor placement
+// and pointer selection must use the same frame domain on long runs.
+function frameScale(frames) {
+  const span = plotWidth - 2;
+  const end = frames - 1;
+  const x = i => end ? 1 + i * span / end : plotWidth / 2;
+  function pick(event) {
+    const box = event.currentTarget.getBoundingClientRect();
+    const position = (event.clientX - box.left) * plotWidth / box.width;
+    return Math.max(0, Math.min(end, Math.round((position - 1) * end / span)));
+  }
+  return {x, pick};
+}
+
 function pathFor(trace, x) {
   if (trace.kind === "marker") {
     return trace.values.map((value, i) => value ? `M${x(i)},5V39` : "").join("");
@@ -29,7 +43,9 @@ function pathFor(trace, x) {
       return "";
     }
     const point = `${previous ? "L" : "M"}${x(i)},${high === low ? 22 : 39 - 34 * fraction(value, [low, high])}`;
-    const sample = previous ? point : point + "h0.01";
+    // A zero-length segment with round caps draws an isolated measurement
+    // at a consistent screen size without connecting it across either gap.
+    const sample = !previous && trace.values[i + 1] == null ? point + "h0" : point;
     previous = true;
     return sample;
   }).join("");
@@ -50,7 +66,7 @@ export function mountVoxelTrace(url, title, frames, frame, target, select, voxel
   plot.append(trace, cursor);
   node.append(heading, plot);
   let data, visible = false, last, timer, request;
-  const x = i => 1 + i * 598 / (frames - 1);
+  const {x, pick} = frameScale(frames);
   function update() {
     plot.setAttribute("aria-valuenow", frame + 1);
     if (!data) {
@@ -65,11 +81,7 @@ export function mountVoxelTrace(url, title, frames, frame, target, select, voxel
     plot.setAttribute("aria-valuetext", text);
     for (const attr of ["x1","x2"]) cursor.setAttribute(attr, x(frame));
   }
-  function choose(event) {
-    const box = plot.getBoundingClientRect();
-    select(Math.round((event.clientX - box.left) * (frames - 1) / box.width));
-  }
-  plot.onclick = choose;
+  plot.onclick = event => select(pick(event));
   plot.onkeydown = event => {
     if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
     const pending = target();
@@ -151,7 +163,7 @@ export function mountTimeline(url, title, frame, targetFrame, select, signal, fe
     try {
       const data = await (await fetchData(url, {signal})).json();
       signal.throwIfAborted();
-      const x = i => Math.min(plotWidth - 1, Math.max(1, i * plotWidth / (data.frames - 1)));
+      const {x, pick} = frameScale(data.frames);
       const source = document.createElement("p");
       source.className = "muted";
       source.textContent = data.source;
@@ -168,10 +180,7 @@ export function mountTimeline(url, title, frame, targetFrame, select, signal, fe
         const line = svg("path", {d:pathFor(trace, x), class:trace.kind === "marker" ? "timeline-markers" : "timeline-trace"});
         const cursor = svg("line", {y1:0, y2:plotHeight, class:"timeline-cursor"});
         plot.append(line, cursor);
-        plot.addEventListener("click", event => {
-          const box = plot.getBoundingClientRect();
-          select(Math.round((event.clientX - box.left) * (data.frames - 1) / box.width));
-        });
+        plot.addEventListener("click", event => select(pick(event)));
         plot.addEventListener("keydown", event => {
           if (event.altKey || event.ctrlKey || event.metaKey) return;
           const pending = targetFrame();

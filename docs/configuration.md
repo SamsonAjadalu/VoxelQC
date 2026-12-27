@@ -107,7 +107,7 @@ tasks:
     default_overlays: [mask]
 ```
 
-When `default_underlay` is omitted, the first declared image starts as the underlay. Set `default_underlay: null` to start without a base. `default_overlays` lists the images checked at startup and defaults to an empty list. Later compatible overlays in YAML draw on top. A task whose images all use fixed paths opens directly without case navigation. Analysis maps and reference images are examples.
+When `default_underlay` is omitted, the first declared image starts as the underlay. Set `default_underlay: null` to start without a base. `default_overlays` lists the images checked at startup and defaults to an empty list. With an underlay selected, an explicit `default_display: underlay` clears these checks on startup and reset. Later compatible overlays in YAML draw on top. A task whose images all use fixed paths opens directly without case navigation. Analysis maps and reference images are examples.
 
 To convert an older YAML task, move its former `underlay` path to `images.t1.path` and its former `overlay` path to `images.mask.path` in the example above. If the names describe different images, use IDs and display names that match those sources. Move any separate `mask` field into its own entry, and update timeline keys to refer to their image IDs. Set the starting selections with `default_underlay` and `default_overlays`. The Viewer can reassign the roles. An image entered as a mask is selected as a layer, with its own visibility controls.
 
@@ -168,7 +168,7 @@ The MRI images determine which cases exist. Supporting figures follow their decl
 | --- | --- |
 | `default_mode` | `mosaic` (default) or `interactive`. An explicit Mosaic or Interactive choice follows the reviewer across MRI tasks for the current workspace session. |
 | `default_display` | `underlay`, `overlay`, `combined`, or `side_by_side`. Named layers also accept `grid` to start in **View separately**. VoxelQC can combine compatible pairs. Differing grids can be viewed separately. |
-| `n_slices`, `min_active_percent`, `min_active_voxels` | Automatic axial selection defaults to 10 requested slices, 1% minimum relative activity, and 10 minimum mask voxels. The overlay drives activity for a pair. A binary mask uses voxel counts. |
+| `n_slices`, `min_active_percent`, `min_active_voxels` | Named images use the base or linked reference image for stable axial positions (10 requested slices, 1% minimum relative activity). If all selected slices miss an overlay, choose a manual position. Only legacy pairs use overlay activity or an explicit selection mask with a minimum voxel count (default 10). |
 | `sagittal_mm`, `coronal_mm`, `axial_mm` | Lists of manual positions in millimetres. Labels give the world coordinates of slice centres. An oblique Mosaic follows acquisition planes after canonical orientation. |
 | `underlay_cmap`, `overlay_cmap`, `overlay_alpha` | Default to gray, jet, and 0.5 opacity. Matplotlib colormaps and the renderer's `dark_to_bright_red` colormap are supported. |
 | `underlay_vmin`, `underlay_vmax`, `vmin`, `vmax` | Underlay and overlay contrast limits. Set both overlay limits together. |

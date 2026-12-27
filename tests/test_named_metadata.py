@@ -345,3 +345,67 @@ def test_shared_visit_attributes_do_not_override_same_named_run_metrics(tmp_path
     assert combined["match_summary"]["incomplete"] == 1
     incomplete = next(r for r in combined["rows"] if r["match_status"] == "Incomplete key")
     assert not incomplete["cases"] and not incomplete["values"]["mean_fd"]
+
+
+@pytest.mark.parametrize(("joined", "legacy"), [(False, False), (True, False), (False, True)])
+def test_inherited_missing_markers_follow_source_rows_not_run_counts(tmp_path, joined, legacy):
+    (tmp_path / "participants.csv").write_text(
+        "id,score,site\n001,failed,1\n002,102,East\n003,88,West\n004,NaN,NA\n"
+        "005,N/A,NA\n006,,North\n007,145,South\n")
+    source = {"file":"participants.csv", "subject_column":"id"}
+    metadata = source if legacy else {"Participants":source}
+    if joined:
+        metadata["Runs"] = {"file":"runs.csv", "subject_column":"id", "run_column":"run"}
+    task = {"images":{"scan":{"name":"Raw", "path":"{subject}/{run}.nii"}},
+            "metrics":{"Signal":{"type":"image", "image":"scan"}}}
+    config = tmp_path / "workspace.yaml"
+    config.write_text(yaml.safe_dump({"tasks":{"MRI":task}, "metadata":metadata}))
+    runs = []
+    for i in range(1, 8):
+        runs.append((f"{i:03}", "1"))
+    for count in (1, 6):
+        runs.extend(("001", str(i)) for i in range(2, count+1))
+        for subject, run in runs:
+            save(tmp_path / subject / f"{run}.nii", np.ones((3, 3, 3)))
+        (tmp_path / "runs.csv").write_text("id,run,score\n" + "".join(f"{a},{b},1\n" for a,b in runs))
+        client = open_workspace(tmp_path, config)
+        name = client.get("/api/workspace").json["generated_metric_tables"]["MRI"]
+        views = [table(client, name)] if joined else []
+        views.append(measure(client, name))
+        views.append(table(open_workspace(tmp_path, config), name))
+        for view in views:
+            schema = {col["name"]:col for col in view["fields"]}
+            score = next(k for k in schema if k.endswith("score") and (not joined or k != "score"))
+            assert schema[score].get("numeric_markers") is True
+            assert not schema["site"].get("numeric_markers")
+            assert [row["cases"][0]["subject"] for row in view["rows"]
+                    if row["values"][score] in ("NaN", "N/A", "")] == ["004", "005", "006"]
+            assert [row["cases"][0]["subject"] for row in view["rows"]
+                    if row["values"]["site"] == "NA"] == ["004", "005"]
+
+
+@pytest.mark.parametrize("order", [("Cohort", "Runs"), ("Runs", "Cohort")])
+def test_joined_metric_export_and_provenance_use_one_source_map(tmp_path, order):
+    for subject in ("P01", "P02"):
+        save(tmp_path / f"{subject}/1.nii", np.ones((2, 2, 2)))
+    (tmp_path / "people.csv").write_text("id,motion\nP01,0.1\nP02,0.9\n")
+    (tmp_path / "runs.csv").write_text("id,run,motion\nP01,1,0.9\nP02,1,0.1\n")
+    tables = {"Cohort":{"file":"people.csv", "subject_column":"id"},
+              "Runs":{"file":"runs.csv", "subject_column":"id", "run_column":"run"}}
+    config = tmp_path / "workspace.yaml"
+    task = {"images":{"scan":{"name":"Raw", "path":"{subject}/{run}.nii"}},
+            "metrics":{"Signal":{"type":"image", "image":"scan"}}}
+    config.write_text(yaml.safe_dump({"tasks":{"MRI":task}, "metadata":{k:tables[k] for k in order}}, sort_keys=False))
+    client = open_workspace(tmp_path, config)
+    measured = measure(client, "Runs")
+    rows = export(client, "Runs")
+    manifest = client.get("/api/metrics/provenance.json", query_string={"task":"Runs"}).json
+    for chart, csv_row, record in zip(measured["rows"], rows, manifest["rows"], strict=True):
+        assert chart["case_id"] == csv_row["case_id"] == record["case_id"]
+        assert record["values"]["motion"] == csv_row["motion"] == chart["values"]["motion"]
+        assert chart["values"].items() <= record["values"].items()
+    motions = {definition["source"]:key for key, definition in manifest["field_sources"].items()
+               if definition["column"] == "motion"}
+    assert set(motions) == {"Cohort", "Runs"}
+    assert motions["Runs"] == "motion"
+    assert [row[motions["Cohort"]] for row in rows] == ["0.1", "0.9"]

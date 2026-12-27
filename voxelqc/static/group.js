@@ -7,7 +7,7 @@ import {createRowPicker} from "./group-row-picker.js";
 import {bindSavedQueue} from "./group-saved-queue.js";
 import {createGroupQueue} from "./group-queue-controls.js";
 import {columnLabels} from "./column-labels.js";
-import {axisTicks, categoryValue, formatNumber as fmt, fraction, identifierText, interpolateValue, mix, parseNumber as number} from "./chart-values.js";
+import {axisTicks, categoryValue, formatNumber as fmt, fraction, identifierText, interpolateValue, mix, numericMarkers, parseNumber as number} from "./chart-values.js";
 import {createNavigationHistory, currentPath} from "./navigation-history.js";
 import {bindGroupReport} from "./group-report.js";
 import {migrateBrowserStorage} from "./browser-storage.js";
@@ -304,10 +304,18 @@ function selectRow(index) {
   const scopedPreview = row.preview?.startsWith("/api/assets/") && data.workspace_key
     ? row.preview + "?" + previewParams : row.preview;
   if ((preview.getAttribute("src") || "") !== (scopedPreview || "")) {
+    // Browsers may keep painting the last decoded image while a new src
+    // loads. A fresh element prevents the previous row's pixels (and late
+    // error events) from following the selection.
+    const image = document.createElement("img");
+    image.id = preview.id;
+    image.alt = preview.alt;
+    image.hidden = true;
+    image.onload = () => { image.hidden = false; };
+    image.onerror = () => { if (image.isConnected) show("preview-error", true); };
     show("preview-error", false);
-    show("preview-image", true);
-    if (scopedPreview) preview.src = scopedPreview;
-    else preview.removeAttribute("src");
+    preview.replaceWith(image);
+    if (scopedPreview) image.src = scopedPreview;
   }
   show("preview", !!row.preview);
   const id = directCase(row);
@@ -1013,8 +1021,7 @@ async function setup(persistQueue) {
   const fields = data.fields.map(f=>f.name);
   numeric = data.numeric_fields || data.fields.filter(f=>f.kind==="metric").map(f=>f.name);
   buildRowNames();
-  markerFields = new Set(data.fields.filter(f => f.kind === "metric" ||
-    (f.kind === "category" && f.numeric_markers)).map(f => f.name));
+  markerFields = new Set(data.fields.filter(numericMarkers).map(f => f.name));
   // Whitespace can identify a different participant or a different file.
   exactFields = new Set(data.fields.filter(f => f.kind === "identifier" || f.kind === "path").map(f => f.name));
   missingCells = new Set(data.missing_cells);
@@ -1235,10 +1242,6 @@ rowInspector.addEventListener("click",event=>{
     event.preventDefault();
     void openMeasuredCase(link.href);
   }
-});
-byId("preview-image").addEventListener("error",event=>{
-  if (!event.target.hasAttribute("src")) return;
-  show("preview-error",true); show("preview-image",false);
 });
 function plotPoint(event) {
   if (!positions.length) return null;

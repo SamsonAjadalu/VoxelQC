@@ -1,4 +1,5 @@
 import csv
+import hashlib
 import io
 import json
 import re
@@ -19,7 +20,7 @@ from werkzeug.exceptions import HTTPException
 
 from .catalog import Catalog, digest, resolve_path, source_stamp
 from .config import mosaic
-from .group_table import spreadsheet_row
+from .group_table import MISSING_CELLS, spreadsheet_row
 from .group_workspace import (GroupExplorer, TableCatalog, group_table_choices, required_review_role, workspace_key,
                               workspace_tables)
 from .imaging import (Cache, geometry, header, image_identity, image_values, named_geometry, series_frame, settings_for,
@@ -29,7 +30,8 @@ from .pipeline_flags import workspace_flags
 from .ratings import rating_export_columns, rating_export_values
 from .ratings import apply_rating_updates
 from .review_evidence import INTERACTIVE_GRID_PAGE_SIZE, validate_evidence
-from .state import create_review_versions, mark_reviewed_tasks, remember_review_identities, remember_workspace_tasks, save_review_version
+from .state import (create_review_versions, mark_reviewed_tasks, remember_review_identities,
+                    remember_workspace_tasks, review_generation, save_review_version)
 from .timeline import load_timeline
 
 
@@ -268,7 +270,7 @@ def migrate_table_reviews(con, catalog):
         if con.execute("SELECT 1 FROM review_case_identities WHERE dataset=? AND id=?",
                        (namespace, current)).fetchone():
             continue
-        for table in ("review_versions", "review_case_identities", "table_figure_revisions"):
+        for table in ("review_versions", "review_case_identities", "table_figure_revisions", "table_review_labels"):
             con.execute(f"UPDATE {table} SET id=? WHERE dataset=? AND id=?", (current, namespace, old))
         versioned.remove(old)
         versioned.add(current)
@@ -282,6 +284,36 @@ def migrate_table_reviews(con, catalog):
             f"{unmatched} saved table review(s) could not be matched to a current case. "
             "The review database retains them. Check that the original observations still exist."
         )
+
+
+def review_owner(con, catalog):
+    """Bind immutable Slurm stages to one logical owner under the launch lock.
+
+    Keep the existing owner path when upgrading so that table keys, queue
+    fingerprints and scale history are unchanged. Never use this alias to
+    read files or check the active stage for changes.
+    """
+    path, state = catalog.config, catalog.review_state
+    if (state.name != "state" or path.parent != state.parent / "configs"
+            or state.parent.parent.name != "workspaces" or not re.fullmatch(r"[0-9a-f]{64}\.yaml", path.name)):
+        return path
+    con.execute("CREATE TABLE IF NOT EXISTS remote_owner (id INTEGER PRIMARY KEY, config TEXT NOT NULL)")
+    row = con.execute("SELECT config FROM remote_owner WHERE id=1").fetchone()
+    if row:
+        return Path(row[0])
+    # Only an unambiguous old queue can be adopted. Preserve divergent
+    # records for recovery, without silently picking a stale selection.
+    stages = {Path(p) for p, in con.execute("SELECT DISTINCT config FROM workspace_task_names")
+              if Path(p).parent == path.parent}
+    scopes = {key for key, in con.execute("SELECT workspace FROM saved_review_queues")}
+    queued = [p for p in stages if digest((str(p), str(catalog.root), str(state)))[:24] in scopes]
+    if len(queued) > 1:
+        catalog.warnings.append("Multiple older remote queues found. Start a new selection to continue.")
+        owner = path.parent / "workspace.yaml"
+    else:
+        owner = queued[0] if queued else min(stages, default=path)
+    con.execute("INSERT INTO remote_owner VALUES(1,?)", (str(owner),))
+    return owner
 
 
 def create_app(config, root, state, cache_dir, *, progress=None):
@@ -301,6 +333,16 @@ def create_catalog_app(catalog, state, cache_dir, *, task_names=None):
 
     if sources_changed() or (standalone and catalog.bindings_changed()):
         raise ValueError(source_message)
+    # Bind a tab to the QC information it was shown, even if the port,
+    # workspace and scan revision are reused by a new worker. Remote launches
+    # may restage identical YAML under a different filename. Hash those bytes,
+    # and reuse the existing stamps for large tables, inventories and flags.
+    stamps = dict(catalog.source_stamps)
+    configuration = None
+    if not standalone:
+        stamps.pop(catalog.config)
+        configuration = hashlib.sha256(catalog.config.read_bytes()).hexdigest()
+    snapshot = digest((configuration, sorted(stamps.values())))
     sources = workspace_tables(catalog)
     table_choices, table_aliases = group_table_choices(catalog, sources)
     named_tables = getattr(catalog, "named_tables", {})
@@ -325,7 +367,6 @@ def create_catalog_app(catalog, state, cache_dir, *, task_names=None):
     # Resolve once so the database and the browser both follow the same root.
     state = resolve_path(state)
     catalog.review_state = state
-    scope = workspace_key(catalog)
     table_paths = {name: catalog.root / spec["file"] for name, spec in sources.items()}
     if standalone:
         table_paths[None] = catalog.config
@@ -354,6 +395,14 @@ def create_catalog_app(catalog, state, cache_dir, *, task_names=None):
         con.execute("""CREATE TABLE IF NOT EXISTS review_ratings
                     (dataset TEXT, id TEXT, ratings TEXT NOT NULL, PRIMARY KEY(dataset,id))""")
         create_review_versions(con)
+        previous = getattr(catalog, "previous_namespace", catalog.namespace)
+        if previous != catalog.namespace and con.execute(
+                "SELECT 1 FROM reviews WHERE dataset=? UNION ALL SELECT 1 FROM review_versions WHERE dataset=? LIMIT 1",
+                (previous, previous)).fetchone():
+            catalog.warnings.append("A prior history exists under the requested spelling. "
+                                    "It remains separate. Verify the review history before continuing.")
+        catalog.owner = review_owner(con, catalog)
+        scope = workspace_key(catalog)
         if standalone:
             migrate_table_reviews(con, catalog)
         else:
@@ -518,6 +567,9 @@ def create_catalog_app(catalog, state, cache_dir, *, task_names=None):
             supplied_instance = request.headers.get("X-VoxelQC-Workspace-Instance", request.args.get("workspace_instance"))
             if supplied_instance != instance and (supplied_instance is not None or browser_tab and not bootstrap and not palette):
                 abort(409, "The workspace was edited or reopened. Reload this page to use the current configuration.")
+        supplied_snapshot = request.headers.get("X-VoxelQC-Source-Snapshot")
+        if (supplied_snapshot is not None or browser_tab and request.endpoint == "review") and supplied_snapshot != snapshot:
+            abort(409, "The workspace or QC data changed. Reload this page before reviewing the current inputs.")
         if not palette:
             assert_current_source()
         if request.path in {"/api/workspace", "/api/group/table", "/api/group/pca", "/api/group/queue",
@@ -696,14 +748,14 @@ def create_catalog_app(catalog, state, cache_dir, *, task_names=None):
         _, result = metrics.inspect(name)
         if result is None or (request.args.get("revision") is not None and request.args["revision"] != result["revision"]):
             abort(409, "Current QC metrics are unavailable. Compute them in Group QC.")
-        return result
+        explorer = generated_explorer(name, result)
+        if explorer.observations:
+            return explorer.observations.export(result)
+        return {**result, "field_sources":explorer.field_sources}
 
     @app.get("/api/metrics/export.csv")
     def metric_export():
         result = generated_result()
-        name = request.args.get("task")
-        if name in named_tables:
-            result = generated_explorer(name, result).observations.export(result)
         return Response(metrics.export_csv(result), mimetype="text/csv",
                         headers={"Content-Disposition":"attachment; filename=voxelqc_metrics.csv"})
 
@@ -835,9 +887,11 @@ def create_catalog_app(catalog, state, cache_dir, *, task_names=None):
         assert_current_source()
         assert_current_bindings()
         return jsonify(**manifest, group_tables=all_tables, group_table_for_task=table_aliases,
+                       missing_cells=sorted(MISSING_CELLS),
                        generated_metric_tables=metrics.by_task, review_coverage=coverage,
                        pipeline_flags=pipeline_flags, interactive_grid_page_size=INTERACTIVE_GRID_PAGE_SIZE,
                        workspace_key=scope, workspace_instance=app.config.get("WORKSPACE_INSTANCE"),
+                       source_snapshot=snapshot,
                        review_history_available=history_available,
                        standalone_table=standalone, reviews=saved, review_note_limit=REVIEW_NOTE_LIMIT,
                        config_file=str(catalog.config), dataset_root=str(catalog.root), colormaps=list(mosaic.matplotlib.colormaps))
@@ -1065,12 +1119,13 @@ def create_catalog_app(catalog, state, cache_dir, *, task_names=None):
             con.execute("BEGIN")
             assert_current_table(con)
             current = versioned_review(con, id, revision)
+            sequence = review_generation(con, catalog.namespace)
             previous = con.execute("""SELECT EXISTS(SELECT 1 FROM review_versions
                                    WHERE dataset=? AND id=? AND revision!=?) OR EXISTS(
                                    SELECT 1 FROM reviews WHERE dataset=? AND id=?)""",
                                    (catalog.namespace, id, revision, catalog.namespace, id)).fetchone()[0]
         return jsonify(revision=revision, required_role=required_review_role(task, paths),
-                       record=current, previous=bool(previous))
+                       record=current, previous=bool(previous), generation=sequence)
 
     @app.get("/api/review-history.csv")
     def review_history():
@@ -1081,8 +1136,13 @@ def create_catalog_app(catalog, state, cache_dir, *, task_names=None):
                          "evidence", "ratings"])
 
         def add(id, revision, status, reason, notes, evidence, ratings):
-            task, item = catalog.cases.get(id, ({}, {}))
-            identity = identities.get(id, (task.get("name", ""), *item.get("key", ("", "", ""))))
+            if standalone:
+                # Neither the first identity nor today's row tells us which
+                # inferred subject the reviewer saw in an older table.
+                identity = labels.get((id, revision), (identities.get(id, ("",))[0], "", "", ""))
+            else:
+                task, item = catalog.cases.get(id, ({}, {}))
+                identity = identities.get(id, (task.get("name", ""), *item.get("key", ("", "", ""))))
             writer.writerow(spreadsheet_row([id, *identity,
                                              revision, status, reason, notes, evidence or "", ratings or ""]))
 
@@ -1091,6 +1151,8 @@ def create_catalog_app(catalog, state, cache_dir, *, task_names=None):
             assert_current_table(con)
             identities = {row[0]:row[1:] for row in con.execute(
                 "SELECT id,task,subject,session,run FROM review_case_identities WHERE dataset=?", (catalog.namespace,))}
+            labels = {(row[0], row[1]):row[2:] for row in con.execute(
+                "SELECT id,revision,task,subject,session,run FROM table_review_labels WHERE dataset=?", (catalog.namespace,))}
             for row in con.execute(REVIEW_SELECT, (catalog.namespace,)):
                 add(row[0], "Unknown", *row[1:])
             if standalone:
@@ -1113,6 +1175,11 @@ def create_catalog_app(catalog, state, cache_dir, *, task_names=None):
         # Make these visible in both downloads without changing the saved text.
         return Response(out.getvalue().encode("utf-8", errors="backslashreplace"), mimetype="text/csv",
                         headers={"Content-Disposition": f"attachment; filename={filename}"})
+
+    def confirmed_review(con, record):
+        response = jsonify(record)
+        response.headers["X-VoxelQC-Review-Generation"] = str(review_generation(con, catalog.namespace))
+        return response
 
     @app.put("/api/review/<id>")
     def review(id):
@@ -1182,7 +1249,7 @@ def create_catalog_app(catalog, state, cache_dir, *, task_names=None):
                 if previous:
                     if previous != (fingerprint,):
                         abort(409, "This operation ID already belongs to a different review change.")
-                    return jsonify(current)
+                    return confirmed_review(con, current)
             status = row["status"] if writes_review else current["status"]
             desired = {**current, **details, "status": status}
             if "evidence" in row and row["evidence"] is None:
@@ -1239,14 +1306,15 @@ def create_catalog_app(catalog, state, cache_dir, *, task_names=None):
             if revision != review_source(task, paths):
                 abort(409, "The review inputs changed during the save. Reopen the current case.")
             assert_current_source()
-            stored = save_review_version(con, catalog.namespace, id, revision, desired)
+            label = (task["name"], *catalog.cases[id][1]["key"]) if standalone else None
+            stored = save_review_version(con, catalog.namespace, id, revision, desired, table_label=label)
             if operation is not None:
                 con.execute("INSERT INTO review_operations VALUES(?,?,?)", (*receipt, fingerprint))
             if stored:
                 remember_review_identities(con, catalog.namespace, catalog.cases, (id,))
                 if not standalone:
                     mark_reviewed_tasks(con, catalog, (task["name"],))
-        return jsonify(desired)
+            return confirmed_review(con, desired)
 
     @app.get("/api/export.csv")
     def export():
@@ -1255,7 +1323,9 @@ def create_catalog_app(catalog, state, cache_dir, *, task_names=None):
         writer = csv.writer(out)
         header = ["dataset", "task", "subject", "session", "run", "status", "reason", "notes"]
         if standalone:
-            header.extend(["source_table", "table_row", "case_id"])
+            header.extend(["source_table", "table_row"])
+        # Spreadsheet escaping can give distinct identifiers identical text.
+        header.append("case_id")
         pipeline_columns = ["pipeline_flagged", "pipeline_flags"] if has_flag_lists else []
         rating_columns = rating_export_columns(catalog.tasks.values(), records.values())
         writer.writerow(spreadsheet_row([*header, "evidence", *pipeline_columns, *rating_columns]))
@@ -1266,7 +1336,8 @@ def create_catalog_app(catalog, state, cache_dir, *, task_names=None):
                 details = (record["reason"], record["notes"]) if status == "Flagged" else ("", "")
                 row = [catalog.root.name, task["name"], *item["key"], status, *details]
                 if standalone:
-                    row.extend([catalog.config.name, item["table_row"], id])
+                    row.extend([catalog.config.name, item["table_row"]])
+                row.append(id)
                 evidence = record.get("evidence") if status == "Flagged" else None
                 row.append(json.dumps(evidence, sort_keys=True) if evidence else "")
                 if has_flag_lists:

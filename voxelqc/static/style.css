@@ -314,7 +314,7 @@ footer { margin-top: .75rem; }
 .timeline-label { display: flex; flex-wrap: wrap; justify-content: space-between; gap: .25rem .75rem; font-size: .85rem; }
 .run-timeline svg + .timeline-label { margin-top: .35rem; }
 .timeline-trace, .timeline-markers, .timeline-cursor { fill: none; stroke-width: 1.5; vector-effect: non-scaling-stroke; }
-.timeline-trace { stroke: #8bd2db; }
+.timeline-trace { stroke: #8bd2db; stroke-linecap: round; }
 .timeline-markers { stroke: #f2b99c; }
 .timeline-cursor { stroke: #f8f8f8; }
 .voxel-trace { margin: .4rem .65rem; }

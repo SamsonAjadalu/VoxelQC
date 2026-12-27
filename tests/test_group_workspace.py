@@ -1034,3 +1034,106 @@ def test_pca_declines_stale_row_positions_after_an_input_restart(tmp_path):
     assert "Reload Group QC" in stale.json["error"]
     query["table_revision"] = restarted.get("/api/group/table").json["table_revision"]
     assert restarted.get("/api/group/pca", query_string=query).status_code == 200
+
+
+@pytest.mark.parametrize("inferred", [False, True])
+def test_history_uses_the_label_at_each_review_even_after_a_clear_and_reorder(tmp_path, inferred):
+    for name in ("a", "b"):
+        Image.new("RGB", (3, 3), "red").save(tmp_path / f"{name}.png")
+    table = tmp_path / "scores.csv"
+
+    def reopen(reverse):
+        columns = ["specimen_id", "patient_id"] if inferred else []
+        if reverse:
+            columns.reverse()
+        data = [{"specimen_id":"Tube" + name, "patient_id":"Patient" + name, "image":name + ".png"}
+                for name in ("ba" if reverse else "ab")]
+        header = [*columns, "image"]
+        write_rows(table, [header, *[[row[key] for key in header] for row in data]])
+        return client_for(table)
+
+    client = reopen(False)
+    case = client.get("/api/group/table").json["rows"][0]["case_id"]
+    url = "/api/review/" + case
+    assert put_current_review(client, url, json={"status":"Flagged"}).status_code == 200
+    assert put_current_review(client, url, json={"status":"Unreviewed"}).status_code == 200
+    assert client.get(url + "/context").json["record"] is None
+    labels = []
+    for reverse, color in ((True, "blue"), (False, "green")):
+        client = reopen(reverse)
+        note = "review " + str(len(labels) + 1)
+        assert put_current_review(client, url, json={"status":"Flagged", "notes":note}).status_code == 200
+        active = next(row for row in csv.DictReader(io.StringIO(client.get("/api/export.csv").text))
+                      if row["case_id"] == case)
+        labels.append((active["subject"], note))
+        Image.new("RGB", (3, 3), color).save(tmp_path / "a.png")
+    assert [label for label, _ in labels] == (["Patienta", "Tubea"] if inferred else ["Row 2", "Row 1"])
+    client = client_for(table)
+    assert client.get(url + "/context").json["record"] is None
+    history = csv.DictReader(io.StringIO(client.get("/api/review-history.csv").text))
+    assert sorted((row["subject"], row["notes"]) for row in history if row["case_id"] == case) == sorted(labels)
+
+
+def test_legacy_table_history_keeps_a_review_without_guessing_a_display_label(tmp_path):
+    image, table = tmp_path / "scan.png", tmp_path / "results.csv"
+    Image.new("RGB", (3, 3), "red").save(image)
+    write_rows(table, [["image"], [image.name]])
+    client = client_for(table)
+    case = client.get("/api/group/table").json["rows"][0]["case_id"]
+    assert put_current_review(client, "/api/review/" + case, json={"status":"Flagged", "notes":"Old"}).status_code == 200
+    with sqlite3.connect(tmp_path / "state/reviews.sqlite") as con:
+        # Pre-upgrade stores only know the label on the first write, which might have been cleared.
+        con.execute("DROP TABLE IF EXISTS table_review_labels")
+        con.execute("UPDATE review_case_identities SET subject='Row 7'")
+    Image.new("RGB", (3, 3), "blue").save(image)
+    history, = csv.DictReader(io.StringIO(client_for(table).get("/api/review-history.csv").text))
+    assert (history["case_id"], history["task"], history["subject"], history["notes"]) == (case, "Review images", "", "Old")
+
+
+@pytest.mark.parametrize("mode", ["workspace", "task", "preset"])
+def test_single_task_legacy_table_links_all_runs_for_unambiguous_keys(tmp_path, mode):
+    for path in ("A/1.png", "A/2.png", "B/1.png", "C/1.png"):
+        target = tmp_path / path
+        target.parent.mkdir(exist_ok=True)
+        Image.new("L", (3, 3)).save(target)
+    (tmp_path / "scores.csv").write_text("id,score\nA,9\nB,4\nC,3\nC,7\n,1\n")
+    config = tmp_path / "workspace.yaml"
+    task = 'tasks:\n  Images:\n    figures: [{path: "{subject}/{run}.png"}]\n'
+    metadata = 'metadata: {file: scores.csv, subject_column: id}\n'
+    if mode == "task":
+        task += "    " + metadata
+    else:
+        task = metadata + task
+    if mode == "preset":
+        task += "group_qc:\n  Scores: {case_task: Images}\n"
+    config.write_text(task)
+    client = client_for(config)
+    name = "Scores" if mode == "preset" else "Images"
+    table = client.get("/api/group/table", query_string={"task":name}).json
+    first, second, *unresolved = table["rows"]
+    assert first["case_id"] is None
+    assert [item["run"] for item in first.get("cases", [])] == ["1", "2"]
+    assert second["case_id"] == second["cases"][0]["id"]
+    assert all(not row["case_id"] and not row["cases"] for row in unresolved)
+    query = {"queue_task":name, "queue_revision":table["table_revision"]}
+    for case in client.get("/api/workspace").json["tasks"][0]["cases"]:
+        response = client.get("/api/review/" + case["id"] + "/context", query_string=query)
+        assert response.status_code == (409 if case["key"][0] == "C" else 200)
+
+
+def test_workspace_export_keeps_stable_case_ids_across_spreadsheet_escaping(tmp_path):
+    for subject in ("@site17", "'@site17", "''@site17"):
+        Image.new("L", (3, 3)).save(tmp_path / (subject + ".png"))
+    config = tmp_path / "workspace.yaml"
+    config.write_text('tasks:\n  Images:\n    figures: [{path: "{subject}.png"}]\n')
+    client = client_for(config)
+    cases = client.get("/api/workspace").json["tasks"][0]["cases"]
+    assert len(cases) == 3
+    expected = {}
+    for case, status in zip(cases, ["Flagged", "Passed", "Unreviewed"], strict=True):
+        result = put_current_review(client, "/api/review/" + case["id"], json={"status":status})
+        assert result.status_code == 200
+        expected[case["id"]] = status
+    exported = list(csv.DictReader(io.StringIO(client_for(config).get("/api/export.csv").text)))
+    assert len(exported) == 3 and all(row["subject"].startswith("'") for row in exported)
+    assert {row.get("case_id"):row["status"] for row in exported} == expected

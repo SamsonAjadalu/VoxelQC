@@ -20,6 +20,7 @@ from pathlib import Path, PurePosixPath
 
 import yaml
 
+from .catalog import resolve_path
 from .config import read_workspace_options
 from .remote_config import remote_document
 from .remote_transport import TLSRelay, check_viewer, client_tls, loopback_listener, make_credentials
@@ -151,7 +152,7 @@ class RemoteLayout:
         self.job_name = "voxelqc-" + self.session_id[:20]
         self.base = home / ".local/share/voxelqc/remote"
         self.environment = self.base / "environments" / version
-        identity = sha(str(source.resolve()) + "\n" + dataset)[:24]
+        identity = sha(str(resolve_path(source)) + "\n" + dataset)[:24]
         # The staged YAML and its permanent copy must share a filesystem for atomic linking.
         self.work_dir = PurePosixPath(work_dir)
         self.private = self.work_dir / ".voxelqc"
@@ -174,9 +175,24 @@ def workspace_layout(ssh, home, settings, source, dataset, contents):
     # Check existing histories in the same read-only call as the dataset preflight.
     script = (f"test -d {q(dataset)} && test -r {q(dataset)} && test -x {q(dataset)} || "
               f"{{ printf 'Dataset folder is unavailable: %s\\n' {q(dataset)} >&2; exit 1; }}\n")
-    for layout in layouts.values():
-        script += (f"if test -f {q(layout.state / 'reviews.sqlite')}; then "
-                   f"echo VOXELQC_HISTORY={layout.state.parent.name}; fi\n")
+    # test -f alone also returns false for inaccessible databases. Distinguish
+    # an absent history from a failed lookup before choosing any alternative.
+    script += load_module(settings) + "if command -v python3.12 >/dev/null 2>&1; then py=python3.12; else py=python3; fi\n"
+    probe = """import os, stat, sys
+for identity, path in zip(sys.argv[1::2], sys.argv[2::2]):
+    try:
+        info = os.stat(path)
+    except FileNotFoundError:
+        if os.path.islink(path):
+            raise
+        continue
+    if not stat.S_ISREG(info.st_mode) or not os.access(path, os.R_OK):
+        sys.exit("Review history is inaccessible: " + path)
+    print("VOXELQC_HISTORY=" + identity)
+"""
+    arguments = [str(value) for layout in layouts.values()
+                 for value in (layout.state.parent.name, layout.state / "reviews.sqlite")]
+    script += '"$py" -IB -c ' + q(probe) + ' ' + shlex.join(arguments) + '\n'
     lines = set(ssh.shell(script).stdout.splitlines())
     histories = [path for path, layout in layouts.items() if f"VOXELQC_HISTORY={layout.state.parent.name}" in lines]
     if len(histories) == 1:
@@ -228,6 +244,7 @@ for name, (digest, size) in files.items():
         actual = urlsafe_b64encode(sha256(path.read_bytes()).digest()).decode().rstrip("=")
         if digest != "sha256=" + actual:
             sys.exit(1)
+from voxelqc.server import create_app
 """
     return (f"{python} -IB -c {q(code)} {q(settings.version)} >/dev/null 2>&1 && "
             f"{python} -IB -m pip --disable-pip-version-check check >/dev/null 2>&1")
@@ -566,10 +583,17 @@ def recover_job(ssh, layout, user):
 def cleanup(ssh, layout, user, job, attempted):
     if attempted:
         try:
-            job = job or recover_job(ssh, layout, user)
+            # Lost sbatch acknowledgement can precede acceptance. A missing
+            # job is inconclusive even after a few bounded recovery probes.
+            for delay in (0, 1, 2, 4):
+                if job:
+                    break
+                if delay:
+                    time.sleep(delay)
+                job = recover_job(ssh, layout, user)
             if job is not None:
                 result = ssh.run(["scancel", job], allow_failure=True)
-                if result.returncode and "Invalid job id" not in result.stderr and queue_status(ssh, job) is not None:
+                if result.returncode:
                     raise RemoteError(command_error(result))
                 deadline = time.monotonic() + 20
                 while (status := queue_status(ssh, job)) is not None and time.monotonic() < deadline:
@@ -579,7 +603,7 @@ def cleanup(ssh, layout, user, job, attempted):
                 else:
                     print(f"Cancellation requested for Slurm job {job}; its last state was {status[0]}.", flush=True)
             else:
-                print(f"No active Slurm job found for session {layout.job_name}.", flush=True)
+                raise RemoteError("Submission acknowledgement was lost. Check squeue for this session.")
         except (OSError, RemoteError, subprocess.TimeoutExpired) as exc:
             identifier = job or layout.job_name
             print(f"Could not confirm cancellation of Slurm job {identifier}: {exc}", file=sys.stderr, flush=True)
@@ -621,6 +645,7 @@ async def serve_session(ssh, layout, job, details, listener, tunnel_port, contex
 
 
 def launch_remote(settings, document, source, *, root=None, port=None, ask=input, command=None):
+    source = source.resolve()
     backend = remote_document(document, root)
     # Keep the exact spelling to select legacy histories, but give equivalent
     # roots the same staged config path (part of the saved queue's identity).

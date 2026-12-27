@@ -1,19 +1,24 @@
-import {parseNumber} from "./chart-values.js";
+import {numericMarkers, parseNumber, trimCell} from "./chart-values.js";
 
 function csvCell(raw, headers) {
   const value = String(raw ?? "");
   // Preserve numeric values, and keep spreadsheet formula-like text inert.
   let text = value;
-  if (/^[\s\uFEFF]*[=+@＝＋＠－-]|^[\t\r\n]/.test(value) && parseNumber(value) === null) {
+  if (/^[\s\u0085\u001c-\u001f]*[=+@＝＋＠－-]|^[\t\r\n]/.test(value) && parseNumber(value) === null) {
     // The source may already contain the escaped header, e.g. both =Site and '=Site.
     do { text = "'" + text; } while (headers?.has(text));
   }
   return `"${text.replaceAll('"', '""')}"`;
 }
 
-export function downloadCSV(lines, filename) {
+export function downloadCSV(lines, filename, data) {
   const headers = new Set(lines[0]);
-  const rows = lines.map((row, i) => row.map(value => csvCell(value, i === 0 ? headers : null)).join(","));
+  const measured = new Set(data.fields.filter(numericMarkers).map(field => field.name));
+  const signedMissing = new Set(data.missing_cells.filter(value => /^[+-]/.test(value)));
+  const rows = lines.map((row, i) => row.map((value, index) => {
+    if (i && measured.has(lines[0][index]) && signedMissing.has(trimCell(value).toLowerCase())) value = "NA";
+    return csvCell(value, i === 0 ? headers : null);
+  }).join(","));
   // Match the server's review CSV before Blob replaces unpaired surrogates
   // in legacy notes with U+FFFD. Unicode mode leaves valid pairs intact.
   const csv = (rows.join("\r\n") + "\r\n").replace(/[\uD800-\uDFFF]/gu,

@@ -13,8 +13,8 @@ from .imaging import aligned, header, image_values, validate_payload, version
 from .mosaic import load_volume
 
 
-# Recompute signed tSNR aggregates and statistics near the float64 limit.
-METRIC_VERSION = 8
+# Round physical volumes only at the final count and version published outcomes.
+METRIC_VERSION = 9
 # Each entry defines the exported column, its unit, and its interpretation.
 METRIC_FIELDS = {
     "image": {
@@ -68,10 +68,10 @@ def metric_column(spec, field):
 
 class MetricImage:
     def __init__(self, path):
-        self.path = Path(path)
+        self.path = path if isinstance(path, Path) else Path(path)
         self.stamp = version(self.path)
         self.info = header(self.stamp, allow_series=True)
-        validate_payload(self.stamp)
+        validate_payload(self.stamp, index_only=True)
         self.image = (nib.load(self.path, keep_file_open=True) if self.path.name.lower().endswith((".nii", ".nii.gz"))
                       else load_volume(self.path))
 
@@ -90,10 +90,16 @@ class MetricImage:
             raise ValueError("Expected a finite binary mask with values 0 and 1")
         return values == 1
 
-    def voxel_volume_ml(self):
+    def volume_ml(self, count):
         if self.info["unit"] != "mm":
             raise ValueError("Physical volume requires spatial units in millimetres")
-        return abs(float(np.linalg.det(self.image.affine[:3, :3]))) / 1000
+        # A rounded voxel determinant can split equal physical volumes at
+        # a strict cutoff. Keep the stored grid (including shear) exact
+        # through the signed count and unit conversion, once per mask.
+        (a, b, c), (d, e, f), (g, h, i) = (
+            map(Fraction, row) for row in self.image.affine[:3, :3].tolist())
+        determinant = a * (e*i - f*h) - b * (d*i - f*g) + c * (d*h - e*g)
+        return float(abs(determinant) * count / 1000)
 
 
 def region(image, mask):
@@ -216,8 +222,10 @@ def image_measurements(image, roi, check):
 def mask_measurements(image):
     count = int(image.binary_mask().sum())
     result = {"voxels": count}
+    if image.info.get("invalid_grid"):
+        return result, ["Invalid voxel spacing prevents a physical volume measurement"]
     if image.info["unit"] == "mm":
-        result["volume"] = count * image.voxel_volume_ml()
+        result["volume"] = image.volume_ml(count)
     return result, [] if "volume" in result else ["Spatial units unspecified"]
 
 
@@ -225,7 +233,7 @@ def overlap_measurements(first, second):
     paired_grid(first, second)
     a, b = first.binary_mask(), second.binary_mask()
     total = int(a.sum()) + int(b.sum())
-    result = {"volume_difference": (int(b.sum()) - int(a.sum())) * first.voxel_volume_ml()}
+    result = {"volume_difference": first.volume_ml(int(b.sum()) - int(a.sum()))}
     if not total:
         return result, ["Both masks are empty; overlap is undefined"]
     intersection = int((a & b).sum())

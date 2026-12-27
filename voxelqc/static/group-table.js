@@ -130,7 +130,7 @@ export function createDataTable(data, preferences, queue, {label, display, inspe
       if (status) values.unshift(row.match_status);
       lines.push(values);
     }
-    downloadCSV(lines, "voxelqc_table.csv");
+    downloadCSV(lines, "voxelqc_table.csv", data);
   };
   panel.addEventListener("toggle", () => {
     render();

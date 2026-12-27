@@ -400,3 +400,160 @@ test("reload restores a cohort figure or a task without the selected visit", asy
     await expect(page).toHaveURL(url => url.searchParams.get("case") === source.id);
   }
 });
+
+async function revisit(page) {
+  await button(page, "Next case").click();
+  await expect(button(page, "Pass")).toBeEnabled();
+  await button(page, "Previous case").click();
+  await expect(button(page, "Pass")).toBeEnabled();
+}
+
+async function exportedScoreRow(request) {
+  const lines = (await (await request.get("/api/export.csv")).text()).split("\r\n");
+  return lines.find(line => line.includes(",Manual ratings,001,visit-B,"));
+}
+
+for (const action of ["Pass", "Save current view"]) {
+  reviewTest(`queuing ${action} behind a conflicting note cannot replace the correction`, async ({page, scan, request}) => {
+    await scan.update({status:"Flagged", notes:"Original"});
+    await scan.open();
+    await page.locator("#flag-settings summary").click();
+    await page.getByLabel("Optional notes").fill("Local draft");
+    await scan.update({status:"Flagged", notes:"Remote correction"});
+    await revisit(page);
+    await page.locator("#flag-settings summary").click();
+    await expect(page.getByLabel("Optional notes")).toHaveValue("Local draft");
+    const held = Promise.withResolvers();
+    await page.route("**" + scan.url, async route => held.resolve({route, response:await route.fetch()}), {times:1});
+    await button(page, "Save details").click();
+    const {route, response} = await held.promise;
+    expect(response.status()).toBe(409);
+    await button(page, action).click();
+    const next = page.waitForResponse(r => r.url().endsWith(scan.url) && r.request().method() === "PUT" &&
+      (action === "Pass" ? r.request().postDataJSON().status === "Passed" : !!r.request().postDataJSON().evidence));
+    await route.fulfill({response});
+    const result = await next;
+    expect.soft(result.request().postDataJSON().expected.notes).toBe("Original");
+    expect.soft(result.status()).toBe(409);
+    expect((await scan.context()).record).toMatchObject({status:"Flagged", notes:"Remote correction"});
+    expect(await exportedScoreRow(request)).toContain(",Flagged,,Remote correction,");
+    await expect(page.locator("#review-errors")).toContainText("Remote correction");
+  });
+}
+
+for (const lost of ["request", "reply"]) {
+  reviewTest(`a revised pending rating keeps its expected choice after a lost ${lost} and revisit`,
+    async ({page, scan, request}) => {
+      await scan.open();
+      await page.route("**" + scan.url, async route => {
+        if (lost === "reply") expect((await route.fetch()).status()).toBe(200);
+        await route.abort("connectionreset");
+      }, {times:1});
+      const coverage = page.getByLabel("Coverage", {exact:true});
+      await page.locator("#rating-settings summary").click();
+      await coverage.selectOption({label:"Complete"});
+      await expect(button(page, "Retry save")).toBeVisible();
+      await scan.update({ratings:{coverage:{label:"Partial"}}});
+      await revisit(page);
+      if (!await coverage.isVisible()) await page.locator("#rating-settings summary").click();
+      await expect(coverage.locator("option:checked")).toHaveText("Complete");
+      const next = scan.write();
+      await coverage.selectOption("");
+      const result = await next;
+      expect.soft(result.request().postDataJSON().expected.ratings?.coverage).toBeUndefined();
+      expect.soft(result.status()).toBe(409);
+      expect((await scan.context()).record).toMatchObject({ratings:{coverage:{label:"Partial"}}});
+      expect(await exportedScoreRow(request)).toContain("Partial");
+      await button(page, "Use saved review").click();
+      await expect(coverage.locator("option:checked")).toHaveText("Partial");
+    });
+}
+
+for (const rejected of ["notes", "reason"]) {
+  reviewTest(`accepting saved ${rejected} drops only the rejected field when the other field was edited`,
+    async ({page, scan, request}) => {
+      await scan.update({status:"Flagged", reason:"Other", notes:"Initial"});
+      await scan.open();
+      await page.locator("#flag-settings summary").click();
+      const notes = page.getByLabel("Optional notes"), reason = page.getByLabel("Flag reason");
+      const edit = key => key === "notes" ? notes.fill("Mild motion") : reason.selectOption("");
+      await edit(rejected);
+      const external = rejected === "notes" ? {notes:"Severe ghosting"} : {reason:"Retired reason"};
+      await scan.update({status:"Flagged", ...external});
+      await button(page, "Save details").click();
+      await expect(button(page, "Use saved review")).toBeVisible();
+      await edit(rejected === "notes" ? "reason" : "notes");
+      await button(page, "Use saved review").click();
+      const expected = {reason:"", notes:"Mild motion", ...external};
+      expect.soft(await notes.inputValue()).toBe(expected.notes);
+      expect.soft(await reason.inputValue()).toBe(expected.reason);
+      await page.reload();
+      await page.locator("#flag-settings summary").click();
+      const saved = scan.write();
+      await button(page, "Save details").click();
+      const result = await saved;
+      expect(result.status()).toBe(200);
+      expect.soft(result.request().postDataJSON()).not.toHaveProperty(rejected);
+      expect((await scan.context()).record).toMatchObject(expected);
+      expect(await exportedScoreRow(request)).toContain(`,Flagged,${expected.reason},${expected.notes},`);
+    });
+}
+
+for (const change of ["status", "notes", "rating"]) {
+  reviewTest(`a delayed rating response cannot roll back a newer confirmed ${change}`, async ({page, scan, request}) => {
+    await scan.update({status:"Flagged", notes:"Original"});
+    await scan.open();
+    const held = Promise.withResolvers();
+    await page.route("**" + scan.url, async route => held.resolve({route, response:await route.fetch()}), {times:1});
+    await page.locator("#rating-settings summary").click();
+    await page.getByLabel("Coverage", {exact:true}).selectOption({label:"Complete"});
+    const {route, response} = await held.promise;
+    expect(response.status()).toBe(200);
+    const correction = change === "status" ? {status:"Passed"} :
+      change === "notes" ? {status:"Flagged", notes:"New note"} : {ratings:{confidence:{score:10}}};
+    await scan.update(correction);
+    await revisit(page);
+    async function visible() {
+      if (change === "status") return status(page).textContent();
+      if (change === "notes") return page.getByLabel("Optional notes").inputValue();
+      return page.getByLabel("Confidence", {exact:true}).locator("option:checked").textContent();
+    }
+    const expected = change === "status" ? "Passed" : change === "notes" ? "New note" : "10";
+    expect(await visible()).toBe(expected);
+    await route.fulfill({response});
+    await expect(page.locator("#review-pending")).toBeEmpty();
+    expect((await scan.context()).record).toMatchObject(correction);
+    expect(await exportedScoreRow(request)).toContain(expected);
+    expect(await visible()).toBe(expected);
+  });
+}
+
+reviewTest("a context delayed until after a rating reply still delivers a newer remote correction",
+  async ({page, scan, request}) => {
+    await scan.update({status:"Flagged", notes:"Original"});
+    await scan.open();
+    const committed = Promise.withResolvers(), loaded = Promise.withResolvers();
+    await page.route("**" + scan.url, async route => committed.resolve({route, response:await route.fetch()}), {times:1});
+    await page.locator("#rating-settings summary").click();
+    await page.getByLabel("Coverage", {exact:true}).selectOption({label:"Complete"});
+    const write = await committed.promise;
+    expect(write.response.status()).toBe(200);
+    await scan.update({status:"Passed"});
+    await button(page, "Next case").click();
+    await expect(button(page, "Pass")).toBeEnabled();
+    const release = Promise.withResolvers();
+    await page.route("**" + scan.url + "/context", async route => {
+      const response = await route.fetch();
+      loaded.resolve(await response.json());
+      await release.promise;
+      await route.fulfill({response});
+    });
+    await button(page, "Previous case").click();
+    expect((await loaded.promise).record.status).toBe("Passed");
+    await write.route.fulfill({response:write.response});
+    await expect(page.locator("#review-pending")).toBeEmpty();
+    release.resolve();
+    await expect(button(page, "Pass")).toBeEnabled();
+    expect(await exportedScoreRow(request)).toContain("Passed");
+    expect(await status(page).textContent()).toBe("Passed");
+  });

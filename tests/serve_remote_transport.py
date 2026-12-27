@@ -41,7 +41,7 @@ Thread(target=worker.serve_forever, daemon=True).start()
 
 async def main():
     relay = TLSRelay(worker.port, client_tls(credentials))
-    async with await asyncio.start_server(relay.handle, "127.0.0.1", 0) as server:
+    async with await asyncio.start_server(relay.handle, "127.0.0.1", int(sys.argv[2]) if len(sys.argv) > 2 else 0) as server:
         print(f"Running on http://127.0.0.1:{server.sockets[0].getsockname()[1]}", file=sys.stderr, flush=True)
         await server.serve_forever()
 

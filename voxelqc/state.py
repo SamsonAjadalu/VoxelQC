@@ -1,5 +1,6 @@
 import json
 import secrets
+import stat
 import sqlite3
 from contextlib import closing
 from pathlib import Path
@@ -14,6 +15,10 @@ def create_review_versions(con):
     con.execute("""CREATE TABLE IF NOT EXISTS review_versions
                 (dataset TEXT NOT NULL, id TEXT NOT NULL, revision TEXT NOT NULL, record TEXT NOT NULL,
                  PRIMARY KEY(dataset,id,revision))""")
+    # Order response snapshots independently from scan revisions. Keep the
+    # counter through clears, worker restarts and lost-response retries.
+    con.execute("""CREATE TABLE IF NOT EXISTS review_generations
+                (dataset TEXT PRIMARY KEY, generation INTEGER NOT NULL) WITHOUT ROWID""")
     # Unlike decisions shared across a dataset, an ordered selection belongs
     # only to the exact workspace, dataset root and review state directory.
     con.execute("""CREATE TABLE IF NOT EXISTS saved_review_queues
@@ -23,6 +28,12 @@ def create_review_versions(con):
     con.execute("""CREATE TABLE IF NOT EXISTS review_case_identities
                 (dataset TEXT NOT NULL, id TEXT NOT NULL, task TEXT NOT NULL, subject TEXT NOT NULL,
                  session TEXT NOT NULL, run TEXT NOT NULL, PRIMARY KEY(dataset,id))""")
+    # Standalone rows can change their display key without changing case ID.
+    # Keep the historical label separate from the permanent case identity guard.
+    con.execute("""CREATE TABLE IF NOT EXISTS table_review_labels
+                (dataset TEXT NOT NULL, id TEXT NOT NULL, revision TEXT NOT NULL,
+                 task TEXT NOT NULL, subject TEXT NOT NULL, session TEXT NOT NULL, run TEXT NOT NULL,
+                 PRIMARY KEY(dataset,id,revision)) WITHOUT ROWID""")
     con.execute("""CREATE TABLE IF NOT EXISTS workspace_task_names
                 (config TEXT NOT NULL, name TEXT NOT NULL, identity TEXT NOT NULL, reviewed INTEGER NOT NULL DEFAULT 0,
                  PRIMARY KEY(config,name))""")
@@ -64,35 +75,48 @@ def check_task_names(con, config, catalog, proposed):
 
 
 def remember_workspace_tasks(con, catalog, recorded, proposed=None):
+    owner = getattr(catalog, "owner", catalog.config)
     if proposed is not None:
-        check_task_names(con, catalog.config, catalog, proposed)
-    names = workspace_task_names(con, catalog.config)
+        check_task_names(con, owner, catalog, proposed)
+    names = workspace_task_names(con, owner)
     active = {name for name, task in catalog.tasks.items() if task["kind"] != "group"}
     con.executemany("""INSERT INTO workspace_task_names(config,name,identity) VALUES(?,?,?)
                        ON CONFLICT(config,name) DO UPDATE SET identity=excluded.identity WHERE reviewed=0""",
-                    ((str(catalog.config), name, (proposed or {}).get(name) or
+                    ((str(owner), name, (proposed or {}).get(name) or
                       (names[name][0] if name in names else secrets.token_urlsafe(18))) for name in active))
     con.executemany("DELETE FROM workspace_task_names WHERE config=? AND name=? AND reviewed=0",
-                    ((str(catalog.config), name) for name in names.keys() - active))
+                    ((str(owner), name) for name in names.keys() - active))
     # Seed existing workspaces on open and remember each root across edits and task renames.
     con.executemany("""INSERT OR IGNORE INTO workspace_task_datasets(identity,dataset)
                        SELECT identity,? FROM workspace_task_names WHERE config=? AND name=?""",
-                    ((catalog.namespace, str(catalog.config), name) for name in active))
+                    ((catalog.namespace, str(owner), name) for name in active))
     mark_reviewed_tasks(con, catalog, {catalog.cases[id][0]["name"] for id in recorded if id in catalog.cases})
 
 
 def mark_reviewed_tasks(con, catalog, names):
+    owner = getattr(catalog, "owner", catalog.config)
     con.executemany("UPDATE workspace_task_names SET reviewed=1 WHERE config=? AND name=?",
-                    ((str(catalog.config), name) for name in names))
+                    ((str(owner), name) for name in names))
 
 
-def save_review_version(con, dataset, case, revision, record):
+def review_generation(con, dataset):
+    row = con.execute("SELECT generation FROM review_generations WHERE dataset=?", (dataset,)).fetchone()
+    return row[0] if row else 0
+
+
+def save_review_version(con, dataset, case, revision, record, *, table_label=None):
+    con.execute("""INSERT INTO review_generations VALUES(?,1)
+                   ON CONFLICT(dataset) DO UPDATE SET generation=generation+1""", (dataset,))
     if record["status"] == "Unreviewed" and not any(value for key, value in record.items() if key != "status"):
         con.execute("DELETE FROM review_versions WHERE dataset=? AND id=? AND revision=?", (dataset, case, revision))
+        con.execute("DELETE FROM table_review_labels WHERE dataset=? AND id=? AND revision=?", (dataset, case, revision))
         return False
     else:
         con.execute("INSERT OR REPLACE INTO review_versions VALUES(?,?,?,?)",
                     (dataset, case, revision, json.dumps(record, sort_keys=True)))
+        if table_label is not None:
+            con.execute("INSERT OR REPLACE INTO table_review_labels VALUES(?,?,?,?,?,?,?)",
+                        (dataset, case, revision, *table_label))
         return True
 
 
@@ -101,7 +125,20 @@ def default_state(home):
     state = share / "voxelqc"
     target = state / "reviews.sqlite"
     previous = share / "neuroqc" / target.name
-    if target.exists() or not previous.is_file():
+    # pathlib predicates suppress permission errors on recent Python versions.
+    try:
+        target.stat()
+    except FileNotFoundError:
+        if target.is_symlink():
+            raise
+    else:
+        return state
+    try:
+        if not stat.S_ISREG(previous.stat().st_mode):
+            raise ValueError(f"Expected a review database at {previous}")
+    except FileNotFoundError:
+        if previous.is_symlink():
+            raise
         return state
 
     state.mkdir(parents=True, exist_ok=True)

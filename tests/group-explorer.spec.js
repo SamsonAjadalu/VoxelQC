@@ -853,3 +853,165 @@ test("a saved manual queue survives a new CLI process, port and browser context"
     await fresh.close();
   }
 });
+
+base("reusing the local port with changed standalone scores rejects the old tab's decision", async ({page}, testInfo) => {
+  const csv = testInfo.outputPath("results.csv");
+  await writeFile(testInfo.outputPath("scan.png"), png);
+  const scores = score => writeFile(csv, 'observation_id,subject,score,image\na,001,' + score + ',scan.png\n');
+  await scores(85);
+  let port, id;
+  await serve(csv, async origin => {
+    port = new URL(origin).port;
+    await page.goto(origin);
+    await page.locator("#open-case").click();
+    await expect(page.locator("#pass-review")).toBeEnabled();
+    await expect(page.locator("#metadata")).toContainText("85");
+    id = new URL(page.url()).searchParams.get("case");
+  });
+  await scores(2);
+  await serve(csv, async origin => {
+    const review = origin + "/api/review/" + id;
+    const submitted = page.waitForResponse(r => r.url() === review && r.request().method() === "PUT");
+    await page.locator("#pass-review").click();
+    expect((await submitted).status()).toBe(409);
+    expect((await (await page.request.get(review + "/context")).json()).record).toBeNull();
+    await page.reload();
+    await expect(page.locator("#metadata dd", {hasText:/^2$/})).toHaveCount(1);
+    await page.locator("#pass-review").click();
+    await expect(page.locator("#reviewbar strong")).toHaveText("Passed");
+    expect(await (await page.request.get(origin + "/api/export.csv")).text()).toContain(",001,,,Passed,");
+  }, {port});
+});
+
+base("a delayed Group QC preview cannot show another participant's pixels", async ({page}, testInfo) => {
+  const csv = testInfo.outputPath("previews.csv");
+  await writeFile(csv, "subject,quality,image\n01,80,red.png\n02,16,blue.png\n");
+  for (const color of ["red", "blue"]) {
+    const data = await page.evaluate(color => {
+      const image = document.createElement("canvas");
+      const context = image.getContext("2d");
+      context.fillStyle = color;
+      context.fillRect(0, 0, image.width, image.height);
+      return image.toDataURL().split(",")[1];
+    }, color);
+    await writeFile(testInfo.outputPath(color + ".png"), Buffer.from(data, "base64"));
+  }
+  await serve(csv, async origin => {
+    const choose = index => page.locator("#row-select").selectOption(String(index));
+    const preview = page.locator("#preview-image");
+    await page.goto(origin);
+    await choose(0);
+    await expect(preview).toBeVisible();
+    await preview.scrollIntoViewIfNeeded();
+    // Read the composited screen. Inspecting .src or drawing the image to a
+    // canvas can miss stale pixels while the next request is still pending.
+    async function pixels(color) {
+      const screen = await page.screenshot();
+      return page.evaluate(async ({color, uri}) => {
+        const bitmap = await createImageBitmap(await (await fetch(uri)).blob());
+        const ctx = new OffscreenCanvas(bitmap.width, bitmap.height).getContext("2d");
+        ctx.drawImage(bitmap, 0, 0);
+        const {data} = ctx.getImageData(0, 0, bitmap.width, bitmap.height);
+        const channel = color === "red" ? 0 : 2;
+        let count = 0;
+        for (let i = 0; i < data.length; i += 4)
+          if (data[i + channel] > 250 && data[i + 2 - channel] < 5 && data[i + 1] < 5) count++;
+        return count;
+      }, {color, uri:"data:image/png;base64," + screen.toString("base64")});
+    }
+    await expect.poll(() => pixels("red")).toBeGreaterThan(5000);
+    const held = Promise.withResolvers();
+    await page.route("**/blue.png*", route => held.resolve(route), {times:1});
+    await choose(1);
+    const request = await held.promise;
+    await expect(page.locator("#row-title")).toContainText("02");
+    expect.soft(await pixels("red")).toBeLessThan(50);
+    await request.continue();
+    await expect.poll(() => pixels("blue")).toBeGreaterThan(5000);
+    await choose(0);
+    await expect.poll(() => pixels("red")).toBeGreaterThan(5000);
+    await page.route("**/blue.png*", route => route.abort(), {times:1});
+    await choose(1);
+    await expect(page.locator("#preview-error")).toBeVisible();
+    expect(await pixels("red")).toBeLessThan(50);
+    await choose(0);
+    await expect.poll(() => pixels("red")).toBeGreaterThan(5000);
+    await expect(page.locator("#preview-error")).toBeHidden();
+  });
+});
+
+base("the active case stays on its page after sorting or clearing search", async ({page}, testInfo) => {
+  const csv = testInfo.outputPath("cases.csv");
+  const rows = Array.from({length:121}, (_, i) => [String(i + 1).padStart(3, "0"), 121 - i, "scan.png"].join(","));
+  await writeFile(csv, ["subject,score,image", ...rows].join("\n"));
+  await writeFile(testInfo.outputPath("scan.png"), png);
+  await serve(csv, async origin => {
+    await page.goto(origin);
+    await page.locator("#open-case").click();
+    await expect(page.locator("#identity")).toHaveText("001");
+    const active = page.locator("#cases .case.active");
+    const query = page.locator("#query");
+    await page.locator("#sort").selectOption("score");
+    await expect(page.locator("#position")).toHaveText("121 of 121");
+    expect(await active.count()).toBe(1);
+    await expect(active).toBeInViewport();
+    await page.getByRole("button", {name:"Earlier cases"}).click();
+    await expect(active).toHaveCount(0);
+    await page.getByRole("button", {name:"More cases"}).click();
+    await expect(active).toHaveAccessibleName("001");
+    for (const [asc, subjects] of [[true, ["022", "021"]], [false, ["101", "100"]]]) {
+      if (!asc) await page.locator("#direction").click();
+      await expect(active).toBeInViewport();
+      for (const subject of subjects) {
+        await query.fill(subject);
+        await expect(page.locator("#identity")).toHaveText(subject);
+        await query.fill("");
+        await expect(active).toHaveAccessibleName(subject);
+        await expect(active).toBeInViewport();
+      }
+    }
+  });
+});
+
+for (const filter of ["Unreviewed", "Flagged"]) {
+  base(`holding Enter cannot decide subsequent scans under the ${filter} filter`, async ({page}, testInfo) => {
+    const csv = testInfo.outputPath("reviews.csv");
+    await writeFile(csv, "subject,image\n001,one.png\n002,two.png\n003,three.png\n");
+    for (const name of ["one", "two", "three"]) await writeFile(testInfo.outputPath(name + ".png"), png);
+    const expected = ["Passed", filter, filter];
+    async function exported(origin) {
+      const response = await page.request.get(origin + "/api/export.csv");
+      return (await response.text()).trim().split("\n").slice(1).map(line => line.split(",")[5]);
+    }
+    await serve(csv, async origin => {
+      const {tasks} = await (await page.request.get(origin + "/api/workspace")).json();
+      if (filter === "Flagged") {
+        for (const {id} of tasks[0].cases)
+          expect((await page.request.put(origin + "/api/review/" + id, {data:{status:"Flagged"}})).status()).toBe(200);
+      }
+      await page.goto(origin + "/?case=" + tasks[0].cases[0].id);
+      await page.locator("#filter").selectOption(filter);
+      const pass = page.locator("#pass-review");
+      await expect(pass).toBeEnabled();
+      const gate = Promise.withResolvers();
+      await page.route("**/api/assets/**", async route => { await gate.promise; await route.continue(); });
+      await pass.focus();
+      try {
+        await page.keyboard.down("Enter");
+        await expect(page.locator("#identity")).toHaveText("002");
+        await expect(pass).toBeDisabled();
+        await page.keyboard.down("Enter");
+        await page.keyboard.up("Enter");
+        // Export waits for all submitted edits, including any accidental repeats.
+        const download = page.waitForEvent("download");
+        await page.locator("#csv").click();
+        await download;
+        expect(await exported(origin)).toEqual(expected);
+        await expect(page.locator("#flag-review")).toBeEnabled();
+      } finally {
+        gate.resolve();
+      }
+    });
+    await serve(csv, async origin => expect(await exported(origin)).toEqual(expected));
+  });
+}

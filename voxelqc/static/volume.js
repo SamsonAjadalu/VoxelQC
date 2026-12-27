@@ -2,7 +2,7 @@ import { DRAG_MODE, Niivue, NVImage } from "@niivue/niivue";
 import { fetchOk } from "./http.js";
 import { signedPalettes } from "./signed-palette.js";
 
-const NIFTI_UINT8 = 2, NIFTI_FLOAT32 = 16;
+const NIFTI_UINT8 = 2, NIFTI_FLOAT32 = 16, NIFTI_INTENT_LABEL = 1002;
 const scalarBits = new Map([[2, 8], [4, 16], [8, 32], [16, 32], [64, 64], [256, 8],
   [512, 16], [768, 32], [1024, 64], [1280, 64]]);
 const palettes = new Map();
@@ -171,7 +171,7 @@ function exteriorPaddingMask(image) {
   function visit(index) {
     if (mask?.[index] === 0) return;
     const value = values[index] * slope + intercept;
-    if (value !== 0 && !(minimum && Number.isFinite(value) && value < minimum)) return;
+    if (Number.isFinite(value) && value !== 0 && !(minimum && value < minimum)) return;
     mask ??= new Uint8Array(length).fill(1);
     queue ??= new Uint32Array(length);
     mask[index] = 0;
@@ -204,10 +204,12 @@ function exteriorPaddingMask(image) {
   return mask;
 }
 
-function paddingMask(image, transparent) {
+function paddingMask(image) {
   let mask = exteriorPaddingMask(image);
   const {img, nVox3D} = image;
-  if (transparent && img.length === nVox3D && (img instanceof Float32Array || img instanceof Float64Array)) {
+  // Enclosed nonfinite voxels are missing too. A NaN texture lookup can
+  // otherwise select either end of the palette depending on the GPU.
+  if (img.length === nVox3D && (img instanceof Float32Array || img instanceof Float64Array)) {
     for (let i = 0; i < img.length; i++) {
       if (Number.isFinite(img[i])) continue;
       mask ??= new Uint8Array(img.length).fill(1);
@@ -219,7 +221,7 @@ function paddingMask(image, transparent) {
 
 function updatePadding(volumes, index, inRender) {
   const image = volumes[index];
-  const mask = paddingMask(image, index > 0);
+  const mask = paddingMask(image);
   const existing = volumes[image.modulationImage];
   if (existing) {
     existing.img = mask ?? existing.img.fill(1);
@@ -280,6 +282,9 @@ function outlineLayer(nv, mask) {
   nv.addColormap("qc_mask_outline", {I:[0, 255], R:[0, 62], G:[0, 246], B:[0, 239], A:[0, 255]});
   return Object.assign(Object.create(mask), {
     id:crypto.randomUUID(), img:edge, opacity:0, cal_min:0, cal_max:1,
+    // Only edge pixels should be opaque. The filled mask's modulation
+    // texture would override the outline palette's transparent interior.
+    modulationImage:null, modulateAlpha:0,
     colormap:"qc_mask_outline", colormapNegative:"", colormapLabel:null,
     hdr:Object.assign(Object.create(mask.hdr), {
       datatypeCode:NIFTI_UINT8, numBitsPerVoxel:8, scl_slope:1, scl_inter:0, intent_code:0,
@@ -720,6 +725,13 @@ export async function mountVolume(canvas, location, layers, settings, signal, ti
       source = Object.assign(Object.create(image), {img:source.img, hdr:source.hdr});
       const signedNotice = signedWindow(image, source, window, frameTitle);
       notice ||= signedNotice;
+    }
+    if (image.hdr.intent_code === NIFTI_INTENT_LABEL) {
+      // Our colormaps describe a numeric window, not an atlas lookup by ID.
+      // The scalar orientation shader uses nearest native texels and clips
+      // outside the source extent. Keep the original header for sampling.
+      if (source === image) source = Object.assign(Object.create(image), {img:image.img, hdr:image.hdr});
+      image.hdr = Object.assign(Object.create(image.hdr), {intent_code:0});
     }
     image.opacity = displayOpacity(index, window, notice, unavailable, empty);
     return {image, source, notice, unavailable, empty, automaticRange};

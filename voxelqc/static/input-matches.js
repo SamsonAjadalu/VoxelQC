@@ -8,7 +8,7 @@ function node(tag, text) {
 
 const count = (number, noun) => `${number.toLocaleString()} ${noun}${number === 1 ? "" : "s"}`;
 
-function identity(key, flag = false) {
+export function identity(key, flag = false) {
   const labels = ["Subject", "Session", "Run"];
   const fields = key.map((value, index) => {
     if (!value && !flag) return "";

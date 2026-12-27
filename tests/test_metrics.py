@@ -260,3 +260,42 @@ def test_workspace_metric_groups_reference_configured_images(tmp_path):
     config.write_text(config.read_text().replace("type: mask, image: mask", "type: mask, image: missing"))
     with pytest.raises(ValueError, match="unknown images"):
         Catalog(config)
+
+
+def test_equal_mask_cutoffs_and_signed_changes_round_after_scaling(tmp_path):
+    from fractions import Fraction
+    from voxelqc.group_table import GroupTable
+
+    rows = []
+    reference = {}
+    for spacing, count, side in ((1., 1200000, 110), (2., 150000, 54), (2.5, 76800, 43)):
+        grid = np.diag([-spacing, spacing, spacing, 1.])
+        paths = {}
+        for delta in (-1, 0, 1):
+            mask = np.zeros((side,) * 3, dtype=np.uint8)
+            mask.flat[:count + delta] = 1
+            image = nib.Nifti2Image(mask, grid)
+            image.header.set_xyzt_units("mm")
+            image.set_sform(grid, 1)
+            image.set_qform(grid, 1)
+            paths[delta] = tmp_path / f"{spacing}-{delta}.nii"
+            nib.save(image, paths[delta])
+            value = measure("mask", {"mask": paths[delta]}, ["mask"])["values"]["volume"]
+            reference[spacing, delta] = float(Fraction(spacing)**3 * (count + delta) / 1000)
+            rows.append({"spacing": spacing, "delta": delta, "volume": value})
+        for first, second in ((-1, 1), (1, -1)):
+            change = measure("overlap", {"a":paths[first], "b":paths[second]}, ["a", "b"])["values"]
+            assert change["volume_difference"] == float(Fraction(spacing)**3 * (second - first) / 1000)
+    actual = {(row["spacing"], row["delta"]):row["volume"] for row in rows}
+    assert actual == reference
+    for predicate in (lambda n: n <= 1200, lambda n: n >= 1200, lambda n: n == 1200):
+        assert {k for k, n in actual.items() if predicate(n)} == {k for k, n in reference.items() if predicate(n)}
+    equal = [{"volume": str(n), "snr": str(i)} for i, ((_, delta), n) in enumerate(actual.items()) if not delta]
+    table = GroupTable(tmp_path, table=(["volume", "snr"], equal))
+    with pytest.raises(ValueError, match="varying finite values"):
+        table.pca(["volume", "snr"])
+
+    # A sheared grid has a different volume from the product of its axis lengths.
+    grid = np.array([[-2., .5, 0, 0], [.5, 2., 0, 0], [0., .5, 3., 0], [0, 0, 0, 1]])
+    mask = save(tmp_path, "shear", np.ones((3, 3, 3)), grid)
+    assert measure("mask", {"mask":mask}, ["mask"])["values"]["volume"] == 27 * 4.25 * 3 / 1000

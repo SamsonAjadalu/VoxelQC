@@ -1,5 +1,5 @@
 import { bindViewResize, fitImage, holdCaseViewport, keepFocusedScanVisible, keepImageCenter, linkMosaicScroll, viewResizeHandle } from "./case-viewport.js";
-import { formatNumber, identifierText } from "./chart-values.js";
+import { categoryValue, formatNumber, identifierText, numericMarkers, parseNumber } from "./chart-values.js";
 import { fetchOk, workspaceOptions } from "./http.js";
 import { mountTimeline, mountVoxelTrace } from "./timeline.js";
 import { drawSignedScale, mountDisplayScale } from "./display-scale.js";
@@ -11,7 +11,7 @@ import { columnLabels } from "./column-labels.js";
 import { ratingLabel, showRatings } from "./ratings.js";
 import {chooseBase, initialLayerChoices, namedPaneLayers, resolveNamedLayers} from "./named-layers.js";
 import {supportingFigureViewer} from "./supporting-figures.js";
-import {showInputMatches} from "./input-matches.js";
+import {identity as inputIdentity, showInputMatches} from "./input-matches.js";
 
 migrateBrowserStorage();
 
@@ -41,7 +41,11 @@ function panel(title, ...nodes) {
 async function json(url, opts) {
   return (await fetchForWorkspace(url, opts)).json();
 }
-const fetchForWorkspace = (url, options) => fetchOk(url, workspaceOptions(model?.workspace_key, options, model?.workspace_instance));
+function fetchForWorkspace(url, options) {
+  const scoped = workspaceOptions(model?.workspace_key, options, model?.workspace_instance);
+  if (model?.source_snapshot) scoped.headers.set("X-VoxelQC-Source-Snapshot", model.source_snapshot);
+  return fetchOk(url, scoped);
+}
 function reviewHistoryURL() {
   const params = new URLSearchParams({workspace_key:model.workspace_key});
   if (model.workspace_instance) params.set("workspace_instance", model.workspace_instance);
@@ -120,6 +124,7 @@ let activeLayer, refreshLayerFields;
 let compareVoxelSignals = false;
 const layerListeners = new Set();
 const reviewIntents = new Map();
+const reviewBaselines = new Map();
 const reviewTimeout = 20_000;
 // A decision and each score have independent requests, retries and conflicts.
 const ratingKey = (c, id) => c.id + "-rating-" + id;
@@ -143,6 +148,7 @@ const groupReturnURL = source === "/group" || source?.startsWith("/group?") ? so
 let reviewQueue, queuedCases, mixedQueue = false, pipelineQueue = false;
 const columnChoices = new Map();
 const caseFields = new Map();
+let missingCells;
 const fieldLabels = new Map();
 const collapsedGroups = new Map();
 const taskSort = new Map();
@@ -213,11 +219,20 @@ function ordered() {
   if (queuedCases || task.scope === "direct") return matchingCases();
   const col = $("sort").value;
   const filter = $("filter").value;
-  return matchingCases()
-    .filter(c => !filter || status(c) === filter)
-    .sort((a, b) => compare(a, b, col));
+  const rows = matchingCases().filter(c => !filter || status(c) === filter);
+  const values = col && new Map(rows.map(c => [c, caseSortValue(c, col)]));
+  return rows.sort((a, b) => compare(a, b, col, values));
 }
-function compare(a, b, col) {
+function caseSortValue(c, col) {
+  const field = own(task.field_sources, col);
+  const numeric = numericMarkers(field) || task.generated_metric_numeric?.includes(col);
+  const exact = field?.kind === "identifier" || field?.kind === "path";
+  const text = categoryValue(own(c.meta, col), numeric, missingCells, exact);
+  if (text === null) return {rank:2};
+  const value = numeric ? parseNumber(text) : null;
+  return value === null ? {rank:1, text} : {rank:0, value};
+}
+function compare(a, b, col, values) {
   // Resolve a natural-sort tie within each identifier before comparing the
   // next component. Distinct subjects such as 001 and 1 must remain grouped.
   const exactOrder = (x, y) => collator.compare(x, y) || x.localeCompare(y) || (x < y ? -1 : x > y ? 1 : 0);
@@ -225,15 +240,13 @@ function compare(a, b, col) {
     exactOrder(a.key[1] || "", b.key[1] || "") ||
     exactOrder(a.key[2] || "", b.key[2] || "") || exactOrder(identity(a), identity(b));
   if (!col) return ascending ? tie : -tie;
-  const x = own(a.meta, col)?.trim(),
-    y = own(b.meta, col)?.trim();
-  const missing = (v) => !v || /^(nan|na|n\/a|null)$/i.test(v);
-  if (missing(x) || missing(y))
-    return Number(missing(x)) - Number(missing(y)) || tie;
-  const cmp =
-    Number.isFinite(+x) && Number.isFinite(+y)
-      ? Number(x) - Number(y)
-      : collator.compare(x, y);
+  // Never switch between numeric and lexical comparison for the same
+  // value. Error text and missing cells follow finite measures both ways.
+  const x = values?.get(a) ?? caseSortValue(a, col);
+  const y = values?.get(b) ?? caseSortValue(b, col);
+  if (x.rank !== y.rank) return x.rank - y.rank;
+  if (x.rank === 2) return tie;
+  const cmp = x.rank === 0 ? x.value - y.value : exactOrder(x.text, y.text);
   return (ascending ? cmp : -cmp) || tie;
 }
 function match(key) {
@@ -430,7 +443,10 @@ function focusActiveCaseRow() {
     $("case-toolbar").focus({preventScroll:true});
     return;
   }
-  // Keep the focused row visible within the list without scrolling the scan.
+  revealCaseRow(list, row);
+}
+function revealCaseRow(list, row) {
+  // Keep the active row visible within the list without scrolling the scan.
   const bounds = list.getBoundingClientRect();
   const rect = row.getBoundingClientRect();
   if (rect.top < bounds.top) list.scrollTop += rect.top - bounds.top;
@@ -738,11 +754,14 @@ function beginReviewView(c, signal, geometryLoaded) {
     c.reviewContextPending = Promise.resolve(context);
     return view;
   }
-  const reviewAtRequest = model.reviews[c.id];
   const check = AbortSignal.any([signal, AbortSignal.timeout(reviewTimeout)]);
   c.reviewContextPending = json(reviewContextURL(c), {signal:check}).then(context => {
     if (reviewView !== view || signal.aborted) return;
     const current = c.reviewContext;
+    // An old context response can arrive after a newer save, or vice versa.
+    // Order them by their SQLite snapshot, independently of the scan revision.
+    if (current?.revision === context.revision && current.generation > context.generation)
+      context = current;
     view.context = context;
     c.reviewContext = context;
     if (!current || current.revision !== context.revision) {
@@ -759,9 +778,9 @@ function beginReviewView(c, signal, geometryLoaded) {
       c.previousDrafts = earlierDrafts(c);
       $("flag-settings").replaceChildren();
       updateSavedReview(c, context.record || emptyReview());
-    } else if (!reviewIntents.has(c.id) && model.reviews[c.id] === reviewAtRequest) {
+    } else if (!reviewIntents.has(c.id)) {
       const saved = context.record || emptyReview();
-      if (JSON.stringify(reviewAtRequest ?? emptyReview()) !== JSON.stringify(saved)) {
+      if (JSON.stringify(model.reviews[c.id] ?? emptyReview()) !== JSON.stringify(saved)) {
         if (!flagDraft(c)) updateFlagFields(c, saved);
         updateSavedReview(c, saved);
       }
@@ -866,7 +885,19 @@ function showReviewConflict(c, taskName, record, expected, current) {
     button("Use saved review", () => {
       const latest = c.reviewConflictSnapshot ?? model.reviews[c.id];
       clearReviewIntent(key);
-      if (draftWasSubmitted()) setFlagDraft(c, null);
+      const draft = flagDraft(c);
+      if (!record.ratings && draft) {
+        // Reject each submitted field independently. Editing a reason during
+        // the conflict must not keep the rejected note (or vice versa).
+        const next = {...draft, superseded:{...draft.superseded}};
+        for (const field of ["reason", "notes"]) {
+          if (Object.hasOwn(record, field) && draft[field] === record[field]) {
+            next[field] = latest[field];
+            delete next.superseded[field];
+          }
+        }
+        setFlagDraft(c, sameFlagDetails(next, latest) ? null : next);
+      }
       mergeSavedFlag(c, latest, {});
       if (!record.ratings && flagDraft(c)) setFlagDraft(c, {...flagDraft(c), expected:current});
       updateSavedReview(c, latest);
@@ -898,8 +929,13 @@ async function persist(c, record, taskName, expected, contextPromise, operationI
       body: JSON.stringify({...record, expected, ...queueParameters(c), review_revision:context.revision, operation_id:operationId}),
       signal: deadline,
     });
-    const result = await response.json();
+    let result = await response.json();
     if (context.revision !== c.reviewContext?.revision) return;
+    const generation = response.headers.get("X-VoxelQC-Review-Generation");
+    if (generation !== null) {
+      if (Number(generation) < c.reviewContext.generation) result = c.reviewContext.record ?? emptyReview();
+      else Object.assign(c.reviewContext, {generation:Number(generation), record:result});
+    }
     // A retry can return a newer review. Only advance a follow-up edit by
     // the changes this request submitted, never by another reviewer's work.
     const {review_frame, ...changes} = record;
@@ -1025,6 +1061,7 @@ async function persist(c, record, taskName, expected, contextPromise, operationI
 }
 function clearReviewIntent(key) {
   reviewIntents.delete(key);
+  reviewBaselines.delete(key);
   $("pending-review-" + key)?.remove();
   if (!reviewIntents.size) {
     window.removeEventListener("beforeunload", warnBeforeLeavingReview);
@@ -1043,8 +1080,11 @@ function save(c, record, taskName = task.name, expected, contextPromise = c.revi
   const queued = reviewIntents.get(key);
   // Keep the click-time baseline even when superseding an unsent edit. Only
   // an actual write to this same control can advance it while we wait.
+  // Refreshing the case (or saving a different criterion) can update the
+  // model behind a pending control. Its visible edit still belongs to the
+  // original comparison, including after a lost request or response.
+  expected ??= reviewBaselines.get(key) ?? model.reviews[c.id] ?? emptyReview();
   const previous = pendingSave(c, key, expected);
-  expected ??= model.reviews[c.id] || emptyReview();
   if (queued?.status === "Flagged" && record.status === "Flagged" &&
       Object.hasOwn(queued, "evidence") && !Object.hasOwn(record, "evidence") && !$("review-error-" + c.id))
     record = {...record, evidence:queued.evidence};
@@ -1052,10 +1092,16 @@ function save(c, record, taskName = task.name, expected, contextPromise = c.revi
     record = {...record, review_frame:(volumeFrames.get(c.reviewContext?.required_role) ?? 0) + 1};
   window.addEventListener("beforeunload", warnBeforeLeavingReview);
   reviewIntents.set(key, record);
+  reviewBaselines.set(key, expected);
   showPendingReview(c, record, taskName);
   updateUnsavedCount();
   removeReviewError(key);
-  saving = saving.then(() => persist(c, record, taskName, previous?.confirmed ?? expected, contextPromise, operationId));
+  saving = saving.then(() => {
+    if (reviewIntents.get(key) !== record) return;
+    const baseline = previous?.confirmed ?? expected;
+    reviewBaselines.set(key, baseline);
+    return persist(c, record, taskName, baseline, contextPromise, operationId);
+  });
 }
 async function waitForReviewQueue() {
   // A new decision can be queued while the earlier one is still saving.
@@ -1387,6 +1433,11 @@ function review() {
   const bar = $("reviewbar"),
     flags = $("flag-settings");
   const c = item;
+  // A decision can move the next scan into the current filter. Never
+  // transfer keyboard activation (particularly a held Enter) to that scan.
+  if (bar.dataset.case !== c?.id && bar.contains(document.activeElement))
+    $("case-toolbar").focus({preventScroll:true});
+  bar.dataset.case = c?.id ?? "";
   const focusedAction = bar.contains(document.activeElement) ? document.activeElement.textContent : null;
   const sameCase = flags.dataset.case === item?.id;
   const editing = flags.querySelector("textarea");
@@ -1603,8 +1654,6 @@ function applyGeneratedMetrics(t, fresh) {
   }
   t.generated_metric_revision = fresh?.generated_metric_revision;
   if (!fresh) return;
-  const fields = caseFields.get(t.name);
-  for (const column of columns) if (!fields.includes(column)) fields.push(column);
   const preferred = t.generated_metric_preferred.filter(column => !t.display_columns.includes(column));
   t.display_columns.push(...preferred);
 }
@@ -1798,7 +1847,7 @@ function showPipelineAlerts() {
   if (reviewQueue) queue.hidden = true;
   const details = panel("Pipeline flagged", queue);
   for (const alert of alerts) {
-    const scope = [alert.subject, alert.session, alert.run].filter(Boolean).join(" / ");
+    const scope = inputIdentity([alert.subject, alert.session, alert.run], true);
     details.append(el("p", [scope, alert.reason, alert.note].filter(Boolean).join(" · ")));
   }
   details.open = Boolean(open);
@@ -1830,8 +1879,12 @@ function render(force) {
   const rows = ordered(),
     withoutCases = task.scope !== "case";
   const idx = rows.indexOf(item);
-  if (force && !withoutCases && idx >= 0) page = Math.floor(idx / 100);
+  // Earlier / More deliberately call sidebar() directly. Reordering or
+  // filtering the rows should follow the active scan without reloading it.
+  if (!withoutCases && idx >= 0) page = Math.floor(idx / 100);
   sidebar(rows);
+  const active = $("cases").querySelector(".case.active");
+  if (active?.getClientRects().length) revealCaseRow($("cases"), active);
   selectors();
   review();
   showPipelineAlerts();
@@ -2269,6 +2322,12 @@ function sliceNavigator(parent) {
     unwatch = volume.onChange(() => sync());
   };
 }
+function overlayOpacity() {
+  // The settings API removes a cleared override (including a workspace
+  // default absent from a saved view). Mosaic then uses the renderer default.
+  const value = changes.overlay_alpha ?? task.settings.overlay_alpha;
+  return value === "" || value == null ? .5 : Number(value);
+}
 function editSettings(visibilityOnly = false) {
   const node = $("controls");
   node.hidden = !sidebarOpen || !showSettings || $("settings").hidden;
@@ -2454,7 +2513,7 @@ function editSettings(visibilityOnly = false) {
       ["cmap", "Colormap", (isBase ? current.underlay_cmap : current.overlay_cmap) || (isBase ? "gray" : "jet"), {}],
       ["low", "Darkest", (isBase ? current.underlay_vmin : current.vmin) ?? "", numeric],
       ["high", "Brightest", (isBase ? current.underlay_vmax : current.vmax) ?? "", numeric],
-      ["opacity", "Opacity", id === namedView.base || display !== "combined" ? 1 : current.overlay_alpha ?? .5,
+      ["opacity", "Opacity", id === namedView.base || display !== "combined" ? 1 : overlayOpacity(),
         {type:"range", min:0, max:1, step:"any"}],
     ];
     for (const [key, title, fallback, attrs] of definitions) {
@@ -3522,7 +3581,8 @@ async function showView(prepared = new Map(), retryPosition = false, preserveSet
         frame.toggleAttribute("data-prepared-mosaic", replayPrepared || preparedMosaic);
         mosaicStatuses.set(r, stackStatus);
         const messages = Object.entries(stackStatus).map(([id, status]) =>
-          `${layerLabel(id)} ${status === "no-finite" ? "contains no finite voxels" : "contains no nonzero finite voxels"}.`);
+          `${layerLabel(id)} ${status === "off-slice" ? "has no signal on the selected slices" :
+            status === "no-finite" ? "contains no finite voxels" : "contains no nonzero finite voxels"}.`);
         if (messages.length) frame.append(el("figcaption", messages.join(" · "), {class:"location", role:"status"}));
         const offset = resumePosition && imageOffsets.get(r);
         if (offset) scroll.scrollTo(offset.x * (scroll.scrollWidth - scroll.clientWidth),
@@ -3694,7 +3754,7 @@ async function showView(prepared = new Map(), retryPosition = false, preserveSet
           return valid && (!active || comparedRole === role);
         }
         const opacity = named ? own(layerSettings, role)?.opacity : undefined;
-        const defaultOpacity = r === "combined" && index > 0 ? changes.overlay_alpha ?? task.settings.overlay_alpha ?? .5 : 1;
+        const defaultOpacity = r === "combined" && index > 0 ? overlayOpacity() : 1;
         return Number(opacity ?? defaultOpacity) > 0 && mosaicStatuses.get(r)?.[role] !== "no-finite";
       }
       reviewing.panes.set(r, isReviewRoleReady);
@@ -3806,6 +3866,7 @@ async function start() {
   const linkedInstance = caseAddress.get("workspace_instance");
   const bootstrap = linkedInstance ? "?" + new URLSearchParams({workspace_instance:linkedInstance}) : "";
   model = await json("/api/workspace" + bootstrap, {headers:{"X-VoxelQC-Bootstrap":"1"}});
+  missingCells = new Set(model.missing_cells);
   if (linkedInstance) {
     const url = new URL(location.href);
     url.searchParams.delete("workspace_instance");
@@ -3828,7 +3889,8 @@ async function start() {
     for (const c of t.cases) c.meta = Object.assign(Object.create(null), c.meta);
     labelCases(t.cases);
     caseFields.set(t.name, [
-      ...new Set([...Object.keys(t.metadata_details || {}), ...t.cases.flatMap((c) => Object.keys(c.meta))]),
+      ...new Set([...Object.keys(t.metadata_details || {}), ...t.cases.flatMap((c) => Object.keys(c.meta)),
+        ...(t.generated_metric_columns ?? [])]),
     ]);
     fieldLabels.set(t.name, columnLabels(caseFields.get(t.name).map(field => {
       const detail = own(t.metadata_details, field);
@@ -3900,6 +3962,10 @@ async function start() {
     resetView();
     void showView();
   };
+  $("reviewbar").addEventListener("keydown", event => {
+    if (event.repeat && event.key === "Enter" && event.target.matches("#pass-review, #flag-review"))
+      event.preventDefault();
+  });
   $("csv").onclick = exportReviews;
   $("group-link").onclick = openGroupQC;
   window.addEventListener("focus", () => {

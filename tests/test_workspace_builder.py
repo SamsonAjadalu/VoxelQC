@@ -1230,3 +1230,43 @@ def test_builder_invalid_optional_fields_block_preview(tmp_path, field, entry):
     response = client.post("/api/builder/preview", headers={"X-VoxelQC-Builder":builder.token}, json=draft)
     assert response.status_code == 422, response.text
     assert builder.preview is None
+
+
+def test_returning_to_an_earlier_dataset_respects_its_recorded_scale(tmp_path):
+    first, second = tmp_path / "first", tmp_path / "second"
+    for root in (first, second):
+        create_dataset(root)
+    state, cache, config = tmp_path / "state", tmp_path / "cache", tmp_path / "workspace.yaml"
+    task = {"images":{"raw":{"name":"Raw", "path":RAW}},
+            "ratings":{"quality":{"name":"Head motion", "choices":[0, 1, 2]}}}
+    config.write_text(yaml.safe_dump({"dataset":{"root":str(first)}, "tasks":{"Review":task}}))
+    builder = WorkspaceBuilder(first, state, cache, active=create_app(config, None, state, cache))
+    client = Client(builder, Response)
+
+    def score(value):
+        case = client.get("/api/workspace").json["tasks"][0]["cases"][0]["id"]
+        url = f"/api/review/{case}"
+        revision = client.get(url + "/context").json["revision"]
+        assert client.put(url, json={"ratings":{"quality":{"score":value}}, "review_revision":revision}).status_code == 200
+
+    def switch(headers, draft):
+        preview = preview_edit(client, headers, draft)
+        assert client.post("/api/builder/save", headers=headers, json={"token":preview["token"]}).status_code == 200
+
+    score(1)
+    headers, draft = open_editor(client)
+    draft["root"] = str(second)
+    switch(headers, draft)
+    headers, draft = open_editor(client)
+    draft["tasks"][0]["ratings"][0].update(name="Signal loss", choices=[{"score":str(i)} for i in (1, 2, 3)])
+    switch(headers, draft)  # An intentional edit in the new dataset is still allowed.
+    score(2)
+    headers, draft = open_editor(client)
+    draft["root"] = str(first)
+    rejected = client.post("/api/builder/preview", headers=headers, json=draft)
+    assert rejected.status_code == 422 and "criterion ID 'quality'" in rejected.json["error"]
+    draft["tasks"][0]["ratings"][0].update(name="Head motion", choices=[{"score":str(i)} for i in (0, 1, 2)])
+    switch(headers, draft)
+    reopened = create_app(config, None, state, cache).test_client()
+    assert reopened.get("/api/workspace").json["tasks"][0]["options"]["ratings"][0]["name"] == "Head motion"
+    assert next(csv.DictReader(io.StringIO(reopened.get("/api/export.csv").text)))["rating.quality.score"] == "1"

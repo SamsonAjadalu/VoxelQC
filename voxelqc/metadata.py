@@ -6,6 +6,7 @@ separately so a visit can link to several runs without duplicating the visit.
 from collections import defaultdict
 
 from .config import IDS, TOKEN
+from .group_table import metadata_fields
 
 
 def case_dimensions(task):
@@ -51,6 +52,7 @@ class MetadataTable:
         for key in self.conflicts:
             self.rows[key] = dict(zip(self.columns, key))
         self.total = len(rows)
+        self.field_sources = metadata_fields(name, spec, header, self.rows.values())
 
     def key(self, identity):
         return tuple(identity[i] for i in self.indices)
@@ -59,7 +61,9 @@ class MetadataTable:
         self.aliases[task["name"]] = aliases
         task["display_columns"].extend(aliases.values())
         details = task.setdefault("metadata_details", {})
+        sources = task.setdefault("field_sources", {})
         for field, alias in aliases.items():
+            sources[alias] = self.field_sources[field]
             entry = self.spec["metric_details"].get(field, {})
             label = entry.get("name", field)
             if self.dimensions != case_dimensions(task):

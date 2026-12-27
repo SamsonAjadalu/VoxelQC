@@ -45,8 +45,9 @@ class ViewerBuildHook(BuildHookInterface):
         root = Path(self.root)
         entry = Path("voxelqc/static/volume.js")
         (work / entry.parent).mkdir(parents=True)
+        (work / "scripts").mkdir()
         try:
-            for path in (Path("package.json"), Path("package-lock.json"), entry,
+            for path in (Path("package.json"), Path("package-lock.json"), Path("scripts/build-viewer.mjs"), entry,
                          entry.with_name("http.js"), entry.with_name("signed-palette.js")):
                 shutil.copyfile(root / path, work / path)
             subprocess.run([npm, "ci", "--include=dev", "--no-audit", "--no-fund"], cwd=work, check=True)

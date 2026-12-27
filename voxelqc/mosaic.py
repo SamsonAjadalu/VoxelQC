@@ -334,9 +334,23 @@ def spatial_shape(image):
     return shape[:3]
 
 
-def load_volume(path):
+def load_volume(path, *, keep_file_open=None):
     if Path(path).suffix.lower() not in {".mgz", ".mgh"}:
-        return nib.load(path)
+        image = nib.load(path, keep_file_open=keep_file_open)
+        if isinstance(image, (nib.Nifti1Image, nib.Nifti2Image)):
+            # NiBabel corrects inconsistent fields while loading. Inspect the
+            # original header with the detected format and byte order.
+            with nib.openers.ImageOpener(path) as stream:
+                raw = type(image.header).from_fileobj(stream, check=False)
+            if int(raw["bitpix"]) != image.dataobj.dtype.itemsize * 8:
+                raise ValueError("Invalid NIfTI bitpix for the stored datatype")
+            if (image.dataobj.offset < raw.single_vox_offset
+                    or float(raw["vox_offset"]) != image.dataobj.offset):
+                raise ValueError("Invalid NIfTI vox_offset inside the header or between bytes")
+            spacing = raw["pixdim"][1:4]
+            if not (np.isfinite(spacing) & (spacing > 0)).all():
+                image.extra["source_spacing"] = tuple(spacing)
+        return image
     # FreeSurfer stores scanner RAS in the first 90 bytes. Reading just the
     # header avoids inflating a whole MGZ to look for its optional footer.
     with nib.openers.ImageOpener(path) as stream:

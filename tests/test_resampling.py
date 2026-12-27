@@ -189,3 +189,35 @@ def test_legacy_resampling_preserves_independent_mosaics_and_native_mask_checks(
     del evidence["resampling"]
     with pytest.raises(ValueError, match="Invalid saved view resampling"):
         validate_evidence(evidence, task, paths)
+
+
+def test_oblique_half_voxel_labels_include_both_support_faces():
+    labels = np.arange(1, 1251, dtype=np.float32).reshape((25, 25, 2))
+    # The fine sample grid starts at the lower face and ends at the upper
+    # face. Ties go to the higher native index, clamped at the upper face.
+    shape = (51, 51, 5)
+    expected = labels[np.ix_(*(np.minimum(np.arange(2 * n + 1) // 2, n - 1) for n in labels.shape))]
+    for degrees in range(45):
+        angle = np.deg2rad(degrees)
+        affine = np.eye(4)
+        affine[:2, :2] = [[np.cos(angle), -np.sin(angle)], [np.sin(angle), np.cos(angle)]]
+        # NIfTI-1 stores the same oblique axes at two resolutions as float32.
+        affine = affine.astype(np.float32).astype(np.float64)
+        source = affine @ np.diag([2, 2, 2, 1])
+        target = nib.Nifti1Image(np.zeros((50, 50, 4), dtype=np.uint8), affine)
+        np.testing.assert_array_equal(resample_nearest(labels, source, target), expected[1:, 1:, 1:],
+                                      err_msg=f"{degrees} degrees, common origin")
+        shifted = affine.copy()
+        shifted[:3, 3] = -affine[:3, :3].sum(axis=1)
+        target = nib.Nifti1Image(np.zeros(shape, dtype=np.uint8), shifted)
+        np.testing.assert_array_equal(resample_nearest(labels, source, target), expected,
+                                      err_msg=f"{degrees} degrees, both support faces")
+
+
+def test_near_half_voxel_samples_keep_their_true_side():
+    labels = np.arange(3, dtype=np.float32)[:, None, None]
+    affine = np.diag([.5, 1., 1., 1.])
+    for delta, expected in ((-1e-10, [np.nan, 0, 0, 1, 1, 2, 2]), (1e-10, [0, 0, 1, 1, 2, 2, np.nan])):
+        affine[0, 3] = -.5 + delta
+        target = nib.Nifti2Image(np.zeros((7, 1, 1), dtype=np.uint8), affine)
+        np.testing.assert_array_equal(resample_nearest(labels, np.eye(4), target)[:, 0, 0], expected)

@@ -1,6 +1,7 @@
 """Discover local asset paths and create an ordinary YAML review workspace."""
 
 import errno
+import fcntl
 import os
 import re
 import secrets
@@ -24,7 +25,7 @@ from .builder_options import (metadata_draft, metric_definitions, rating_definit
                               update_legacy_table, update_metadata)
 from .catalog import Catalog, digest, resolve_path, source_stamp
 from .config import FIGURE_SUFFIXES, IDS, TOKEN, VOLUME_SUFFIXES
-from .group_workspace import GroupExplorer, workspace_key
+from .group_workspace import GroupExplorer, required_review_role, workspace_key
 from .pipeline_flags import workspace_flags
 from .server import create_catalog_app
 from .state import check_task_names, workspace_task_names
@@ -495,7 +496,10 @@ def workspace_document(data, edit=None, *, state=None):
     if state and (state / "reviews.sqlite").is_file() and any(
             isinstance(task, dict) and task.get("ratings") for task in sequence(data.get("tasks"), "Tasks")):
         with closing(sqlite3.connect((state / "reviews.sqlite").resolve().as_uri() + "?mode=ro", uri=True)) as con:
-            scales = target_scales(con, digest(str(root)), str(edit.catalog.config) if edit else None)
+            # Only an intentional edit within the active dataset can replace its scale.
+            # This same YAML can already own a different scale at a previous root.
+            owner = str(edit.catalog.config) if edit and not root_changed else None
+            scales = target_scales(con, digest(str(root)), owner)
     document = deepcopy(edit.document) if edit else {}
     original_tasks = document.get("tasks", {})
     prior = {task["key"]:task for task in edit.draft["tasks"]} if edit else {}
@@ -644,7 +648,8 @@ def preview_summary(catalog):
                 if asset in seen[role]:
                     shared.add(role)
                 seen[role].add(asset)
-        summaries.append({"name":name, "scope":task["scope"], "cases":len(task["cases"]),
+        required = roles.get(required_review_role(task, roles)) if task["kind"] == "mri" else None
+        summaries.append({"required":required, "name":name, "scope":task["scope"], "cases":len(task["cases"]),
                           "roles":[{"id":role, "name":label, "matched":count[role],
                                     **({"shared":True} if role in shared else {})}
                                    for role, label in roles.items()]})
@@ -830,6 +835,20 @@ class WorkspaceBuilder:
         return create_catalog_app(catalog, self.state, self.cache, task_names=task_names)
 
     def save_edit(self, document, root, signature, names):
+        # Keep a stable lock through the final comparison, atomic replacement,
+        # activation and any rollback. Locking the YAML inode loses protection
+        # as soon as the first writer replaces it.
+        fd = os.open(self.edit.catalog.config.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                abort(409, "Another editor is saving this workspace. Reopen the current YAML before editing.")
+            return self._save_locked(document, root, signature, names)
+        finally:
+            os.close(fd)
+
+    def _save_locked(self, document, root, signature, names):
         edit = self.edit
         destination = edit.catalog.config
         if source_stamp(destination) != edit.stamp:

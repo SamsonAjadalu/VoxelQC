@@ -7,8 +7,21 @@ export function formatNumber(value) {
     ? value.toExponential(2) : numberFormat.format(value);
 }
 
+// Match group_table._CELL_PADDING without changing raw cells or identifiers.
+const padding = /[\s\u0085\u001c-\u001f]/u;
+export function trimCell(raw) {
+  const text = String(raw ?? "");
+  let start = 0, end = text.length;
+  while (start < end && padding.test(text[start])) start++;
+  while (end > start && padding.test(text[end - 1])) end--;
+  return text.slice(start, end);
+}
+
+export const numericMarkers = field => field?.kind === "metric" ||
+  (field?.kind === "category" && field.numeric_markers);
+
 export function parseNumber(raw) {
-  const value = String(raw ?? "").trim();
+  const value = trimCell(raw);
   if (!/^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(value)) return null;
   const number = Number(value);
   return Number.isFinite(number) ? number : null;
@@ -16,7 +29,7 @@ export function parseNumber(raw) {
 
 export function categoryValue(raw, metric, missingCells, exact = false) {
   const text = String(raw ?? "");
-  const value = exact ? text : text.trim();
+  const value = exact ? text : trimCell(text);
   return !value || (metric && missingCells.has(value.toLowerCase())) ? null : value;
 }
 

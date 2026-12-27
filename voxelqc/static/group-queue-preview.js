@@ -85,5 +85,5 @@ export function exportQueue(data, entries, unresolved, reviews) {
   }
   for (const entry of entries) add(entry.row, entry);
   for (const index of unresolved) add(index);
-  downloadCSV(lines, "voxelqc_review_queue.csv");
+  downloadCSV(lines, "voxelqc_review_queue.csv", data);
 }

@@ -13,6 +13,7 @@ from functools import lru_cache
 from unicodedata import normalize
 
 from .config import IDS, TOKEN, read_workspace_options, relative
+from .group_table import metadata_fields
 from .input_matches import report_matches
 from .metadata import MetadataTable
 from .reference_data import REFERENCE_FILES, reference_id
@@ -22,9 +23,29 @@ from .workspace_yaml import named_metadata
 def resolve_path(path):
     """Treat symlink loops as input errors on Python 3.12 as well as newer Python."""
     try:
-        return Path(path).resolve()
+        resolved = Path(path).resolve()
     except RuntimeError as exc:
         raise ValueError(f"Cannot resolve {path}: {exc}") from exc
+
+    # Path.resolve follows symlinks but retains a caller's case and Unicode
+    # spelling on APFS. Only adopt an actual directory entry for the same
+    # file; never case-fold workspace IDs on case-sensitive filesystems.
+    parent = Path(resolved.anchor)
+    for part in resolved.parts[1:]:
+        child = parent / part
+        try:
+            entries = stored_names(version(parent))
+            if part not in entries:
+                folded = normalize("NFC", part).casefold()
+                for name in entries:
+                    if normalize("NFC", name).casefold() == folded and child.samefile(parent / name):
+                        child = parent / name
+                        break
+        except (FileNotFoundError, PermissionError, NotADirectoryError):
+            # An output directory may not exist yet, or allow traversal only.
+            pass
+        parent = child
+    return parent
 
 
 # See the BIDS entity table. Restrict this check to placeholders in filenames
@@ -53,6 +74,28 @@ def source_stamp(path):
 def directory_names(stamp):
     with os.scandir(stamp[0]) as entries:
         return frozenset(entry.name for entry in entries)
+
+
+stored_names = lru_cache(maxsize=32)(directory_names)
+
+
+def exact_spelling(root, path):
+    for part in path.relative_to(root).parts:
+        if part not in stored_names(version(root)):
+            return False
+        root = root / part
+    return True
+
+
+class InventoryAsset(Path):
+    """Check declared names lazily, including parents that contain case IDs."""
+
+    def stat(self, *, follow_symlinks=True):
+        info = super().stat(follow_symlinks=follow_symlinks)
+        root = getattr(self, "inventory_root", None)
+        if root is not None and not exact_spelling(root, Path(self)):
+            raise FileNotFoundError(f"Missing exact inventory path: {self.relative_to(root)}")
+        return info
 
 
 class FileInventory:
@@ -87,7 +130,7 @@ class FileInventory:
             yield from matches
 
 
-def discover(root, pattern, legacy_reference=False, inventory=None, candidate=None):
+def discover(root, pattern, legacy_reference=False, inventory=None, candidate=None, *, retain_blocked=False):
     legacy_reference = legacy_reference and Path(pattern).name == pattern
     pattern = Path(pattern).as_posix()
     parts, glob_parts, fields = [], [], set()
@@ -114,7 +157,7 @@ def discover(root, pattern, legacy_reference=False, inventory=None, candidate=No
     elif not fields:
         path = root / pattern
         if path.is_file():
-            return {("", "", ""): path} if os.access(path, os.R_OK) else {}
+            return {("", "", ""): path} if retain_blocked or os.access(path, os.R_OK) else {}
         if not legacy_reference:
             return {}
         matches = [p for p in root.rglob(escape(pattern)) if p.is_file() and os.access(p, os.R_OK)]
@@ -139,7 +182,7 @@ def discover(root, pattern, legacy_reference=False, inventory=None, candidate=No
         match = expression.fullmatch(name)
         if match:
             path = root / name
-            if inventory is None and not (path.is_file() and os.access(path, os.R_OK)):
+            if inventory is None and not (path.is_file() and (retain_blocked or os.access(path, os.R_OK))):
                 continue
             values = match.groupdict()
             for field in checked_fields:
@@ -329,8 +372,10 @@ class Table:
     def __init__(self, root, spec, warnings, source):
         self.indices, self.fields, self.display, self.rows = [], [], [], {}
         self.filename = spec["file"]
+        self.field_sources = {}
         try:
             header, rows = read_table(root / spec["file"])
+            self.field_sources = metadata_fields(source, spec, header, rows)
             selected_columns = spec.get("columns")
             if isinstance(selected_columns, str):
                 selected_columns = [s.strip() for s in selected_columns.split(",")]
@@ -372,6 +417,9 @@ class WorkspaceCatalog:
     def register_asset(self, path):
         key = reference_id(path)
         asset = digest(("reference", key) if key else str(path))[:24]
+        if getattr(self, "inventory", None) is not None and path.is_relative_to(self.root):
+            path = InventoryAsset(path)
+            path.inventory_root = self.root
         self.assets[asset] = path
         return asset
 
@@ -402,6 +450,7 @@ class Catalog(WorkspaceCatalog):
         self.table_specs = specs
         directory = Path(root) if root is not None else self.config.parent / dataset.get("root", ".")
         self.root = resolve_path(directory)
+        self.previous_namespace = digest(str(directory.resolve()))
         if not self.root.is_dir():
             raise ValueError(f"Dataset root must be a directory: {self.root}")
         self.warnings, self.assets, self.cases = [], {}, {}
@@ -418,7 +467,10 @@ class Catalog(WorkspaceCatalog):
             sources.add(inventory)
         self.source_stamps.update((path, source_stamp(path)) for path in sources if path not in self.source_stamps)
         self.inventory = FileInventory(inventory) if inventory is not None else None
-        scan = lru_cache(maxsize=None)(lambda p, legacy: discover(self.root, p, legacy, self.inventory))
+        # Resolve specificity before checking readability. Dropping a blocked
+        # run here could silently substitute a reviewed shared reference.
+        scan = lru_cache(maxsize=None)(lambda p, legacy: discover(
+            self.root, p, legacy, self.inventory, retain_blocked=True))
         tables = {k: Table(self.root, spec, self.warnings, k) for k, spec in specs.items()}
         self.named_tables = {}
         for name, spec in named_specs.items():
@@ -487,6 +539,8 @@ class Catalog(WorkspaceCatalog):
                 table = tables[source]
                 names = unique_columns(table.fields, reserved, name)
                 task["display_columns"].extend(names[col] for col in table.display if col in names)
+                task.setdefault("field_sources", {}).update(
+                    (alias, table.field_sources[col]) for col, alias in names.items())
                 sources.append((table, names))
             for key in sorted(anchors):
                 item_assets = {}
@@ -525,9 +579,13 @@ class Catalog(WorkspaceCatalog):
                 warn_identifier_spelling(self.warnings, name, {item["key"] for item in items})
                 for table, _ in sources:
                     warn_identifier_spelling(self.warnings, name, {table.key(item["key"]) for item in items}, table)
-            for table in self.named_tables.values():
-                if name in table.tasks:
-                    table.attach(task, unique_columns(table.fields, reserved, table.name))
+            # Allocate colliding names in stable source order. Keep the
+            # configured display order independent of who owns each alias.
+            attached = [table for table in self.named_tables.values() if name in table.tasks]
+            aliases = {table.name:unique_columns(table.fields, reserved, table.name)
+                       for table in sorted(attached, key=lambda t: (len(t.dimensions), t.name))}
+            for table in attached:
+                table.attach(task, aliases[table.name])
         # Check the projected keys once even when several tasks share a table.
         for name, table in self.named_tables.items():
             warn_identifier_spelling(self.warnings, name, table.links.keys(), table)

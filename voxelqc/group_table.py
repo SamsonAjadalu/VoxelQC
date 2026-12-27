@@ -5,12 +5,14 @@ from pathlib import Path
 
 import numpy as np
 
-from .catalog import read_table
 from .config import FIGURE_SUFFIXES, VOLUME_SUFFIXES
 
 
 MISSING_CELLS = {"", "na", "n/a", "nan", "null", "none", "inf", "infinity", "+inf",
             "-inf", "+infinity", "-infinity", "+nan", "-nan"}
+# Python whitespace plus an embedded BOM, mirrored by trimCell in chart-values.js.
+_CELL_PADDING = ("\t\n\v\f\r\x1c\x1d\x1e\x1f \x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004"
+                 "\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff")
 _NUMBER = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
 _COMMA_NUMBER = re.compile(r"[+-]?[0-9]+,[0-9]+(?:[eE][+-]?[0-9]+)?")
 _PADDED_INTEGER = re.compile(r"[+-]?0[0-9]+")
@@ -21,12 +23,21 @@ _ASSET_SUFFIXES = FIGURE_SUFFIXES + VOLUME_SUFFIXES
 
 
 def _number(value):
-    value = value.strip()
+    value = value.strip(_CELL_PADDING)
     if _NUMBER.fullmatch(value):
         number = float(value)
         if math.isfinite(number):
             return number
     return math.nan
+
+
+def measurement_cell(value, field):
+    """Avoid turning signed missing markers into apostrophe-prefixed text."""
+    if field.get("kind") == "metric" or field.get("numeric_markers"):
+        text = value.strip(_CELL_PADDING).lower()
+        if text.startswith(("+", "-")) and text in MISSING_CELLS:
+            return "NA"
+    return value
 
 
 def spreadsheet_row(values):
@@ -53,7 +64,7 @@ def is_identifier_column(name, numbers=None):
 
 
 def _profile(name, values):
-    observed = [v.strip() for v in values if v.strip().casefold() not in MISSING_CELLS]
+    observed = [text for v in values if (text := v.strip(_CELL_PADDING)).lower() not in MISSING_CELLS]
     numbers = [n for v in observed if math.isfinite(n := _number(v))]
     numeric = bool(numbers) and len(numbers) == len(observed)
     # A table can mix real paths with free-text acquisition or processing errors.
@@ -81,10 +92,25 @@ def _profile(name, values):
     return column, bool(numbers), comma_decimal, comma_candidate, index_candidate
 
 
+def metadata_fields(name, spec, header, rows):
+    """Profile imports at their declared granularity, before repeating any rows."""
+    keys = {key:value for key, value in spec.items() if key.endswith("_column")}
+    result = {}
+    for field in header:
+        column, *_ = _profile(field, (row.get(field, "") for row in rows))
+        column.pop("name")
+        if field in keys.values():
+            column = {"kind":"identifier"}
+        result[field] = dict(source=name, file=spec["file"], column=field, keys=keys, **column)
+    return result
+
+
 class GroupTable:
     """A rectangular table whose zero-based row indices are shared by plots and review."""
 
     def __init__(self, path, *, table=None):
+        from .catalog import read_table
+
         self.path = Path(path)
         # The standalone CLI dispatches on .csv/.tsv. Existing workspaces can
         # explicitly name a tab-separated table with another file extension.
@@ -113,6 +139,16 @@ class GroupTable:
         if not any(column["kind"] == "identifier" for column in self.schema):
             for column in index_candidates:
                 column["kind"] = "identifier"
+
+    def inherit_fields(self, sources):
+        # Reprofiling after a join can make literal site names such as NA
+        # disappear, or turn missing measurements into real categories.
+        for field in self.schema:
+            if source := sources.get(field["name"]):
+                field["kind"] = source["kind"]
+                field.pop("numeric_markers", None)
+                if source.get("numeric_markers"):
+                    field["numeric_markers"] = True
 
     def pca(self, columns):
         if not isinstance(columns, (list, tuple)) or not all(isinstance(c, str) for c in columns):

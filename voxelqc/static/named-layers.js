@@ -3,6 +3,9 @@ export function initialLayerChoices(task) {
   const overlays = new Set(task.options.default_overlays);
   const comparison = task.images.find(image => overlays.has(image.id))?.id ??
     task.images.find(image => image.id !== underlay)?.id;
+  // An explicit underlay view starts with no overlays checked. Keep the
+  // configured comparison available for a subsequent manual selection.
+  if (underlay != null && task.options.default_display === "underlay") overlays.clear();
   return {underlay, overlays, comparison};
 }
 

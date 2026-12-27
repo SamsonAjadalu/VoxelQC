@@ -4,7 +4,7 @@ from functools import cached_property, lru_cache
 from pathlib import Path
 from urllib.parse import quote
 
-from .catalog import WorkspaceCatalog, digest, resolve_path, source_stamp
+from .catalog import WorkspaceCatalog, digest, exact_spelling, resolve_path, source_stamp
 from .config import FIGURE_SUFFIXES, IDS, VOLUME_SUFFIXES
 from .group_table import MISSING_CELLS, GroupTable, is_identifier_column
 from .imaging import image_identity
@@ -27,7 +27,7 @@ def image_path(root, value):
         return None
     try:
         path = (root / value).resolve()
-        if path.is_relative_to(root) and path.is_file():
+        if path.is_relative_to(root) and path.is_file() and exact_spelling(root, path):
             return path
     except (ValueError, OSError, RuntimeError):
         pass
@@ -134,6 +134,8 @@ class TableCatalog(WorkspaceCatalog):
         trimmed_anchors, _ = observation_keys(self.table, declared, root=self.root, legacy_whitespace=True)
         self.row_keys = bookmark_keys(anchors, self.table.rows)
         self.namespace = digest((str(self.config), str(self.root)))
+        previous = Path(path).resolve()
+        self.previous_namespace = digest((str(previous), str(Path(root).resolve() if root is not None else previous.parent)))
         self.assets, self.tasks, self.cases = {}, {}, {}
         self.path_bindings = defaultdict(set)
         self.shared_columns, self.warnings = self.table.fields, []
@@ -211,6 +213,10 @@ class TableCatalog(WorkspaceCatalog):
                 self.add_legacy_aliases("Review images", case_id, signature, aliases)
                 primary = primary or case_id
             self.links[i] = (primary, next(iter(figures.values()), None))
+
+        profiles = {field["name"]:field for field in self.table.schema}
+        for task in self.tasks.values():
+            task["field_sources"] = profiles
 
         if ambiguous_rows:
             self.warnings.append(
@@ -297,7 +303,7 @@ class TableCatalog(WorkspaceCatalog):
 
 
 def workspace_key(catalog):
-    return digest((str(catalog.config), str(catalog.root), str(catalog.review_state)))[:24]
+    return digest((str(getattr(catalog, "owner", catalog.config)), str(catalog.root), str(catalog.review_state)))[:24]
 
 
 def required_review_role(task, paths):
@@ -355,6 +361,7 @@ class GroupExplorer:
         self.catalog = catalog
         self.defaults = {}
         self.generated_revision = None
+        self.field_sources = {}
         self.observations = None
         self.linked_cases = None
         self.summary = {}
@@ -363,6 +370,7 @@ class GroupExplorer:
             self.name = name
             observations = self.observations = ObservationTable(catalog, source, plan, generated)
             self.table = observations.table
+            self.field_sources = observations.field_sources
             self.row_keys = observations.keys
             self.linked_cases = observations.cases
             self.links = [(cases[0] if len(cases) == 1 else None, None) for cases in observations.cases]
@@ -381,6 +389,9 @@ class GroupExplorer:
             self.row_keys = [digest(("generated-case", row["case_id"]))[:24] for row in rows]
             self.defaults = {"metrics":generated["preferred_fields"], "metric_help":generated["metric_help"]}
             if plan:
+                self.field_sources = {alias: plan.task["field_sources"][field]
+                                      for field, alias in plan.metadata_columns.items()}
+                self.table.inherit_fields(self.field_sources)
                 self.summary = dict(row_unit="scan", participant_count=len(
                     {item["key"][0] for item in plan.task["cases"] if item["key"][0]}))
                 details = {alias: plan.task.get("metadata_details", {}).get(field, {"source": "Metadata"})
@@ -462,7 +473,9 @@ class GroupExplorer:
         for target_name in target_names:
             for item in catalog.tasks[target_name]["cases"]:
                 targets[tuple(item["key"][i] for i, _ in columns)].append(item)
-        if len(target_names) > 1:
+        # A single task can still have several runs per unique metadata row.
+        if len(target_names) > 1 or any(len(targets.get(key, ())) > 1 and all(key) and frequency[key] == 1
+                                        for key in row_keys):
             self.linked_cases = []
             self.summary["shared_tasks"] = target_names
         self.links = []
@@ -472,7 +485,7 @@ class GroupExplorer:
                 self.linked_cases.append([item["id"] for item in hits])
             # A unique match in a different task still requires a deliberate
             # choice. Clicking a missing mask must not silently open raw MRI.
-            if len(hits) == 1 and (self.linked_cases is None or catalog.cases[hits[0]["id"]][0] is task):
+            if len(hits) == 1 and (len(target_names) == 1 or catalog.cases[hits[0]["id"]][0] is task):
                 item = hits[0]
                 preview = next((a for a in item["assets"].values()
                                 if str(catalog.assets[a]).lower().endswith(FIGURE_SUFFIXES)), None)
@@ -509,7 +522,15 @@ class GroupExplorer:
     def table_key(self):
         # Relocating the calculation cache does not make a new QC table.
         source = "generated" if self.generated_revision and not self.observations else str(self.table.path.resolve())
-        return digest((workspace_key(self.catalog), source, self.name))[:24]
+        key = (workspace_key(self.catalog), source, self.name)
+        # An alias can outlive its original source in a saved chart URL.
+        # Bind multi-source filters to the files, join keys and raw fields.
+        if self.field_sources and (not self.observations or
+                                   any(v["source"] != self.name for v in self.field_sources.values())):
+            bindings = {k:(v["source"], v["file"], v["keys"], v["column"])
+                        for k, v in self.field_sources.items()}
+            key += (bindings,)
+        return digest(key)[:24]
 
     def queue_snapshot(self):
         # Case and asset IDs both survive an in-place replacement. Sample each

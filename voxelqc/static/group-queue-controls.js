@@ -1,5 +1,5 @@
 import {queueCandidates, showTasks, showPreview, exportQueue} from "./group-queue-preview.js";
-import {identifierText, parseNumber} from "./chart-values.js";
+import {identifierText, parseNumber, trimCell} from "./chart-values.js";
 import {fetchOk, workspaceOptions} from "./http.js";
 import {saveReviewQueue, loadReviewQueue} from "./group-review-queue.js";
 
@@ -27,7 +27,7 @@ export function createGroupQueue(data, query, label, {exactFields, categoryCell,
   const metrics = new Set(data.fields.filter(field => field.kind === "metric").map(field => field.name));
   const numeric = new Set(data.numeric_fields || metrics);
   const missing = (value, column) => categoryCell(value, column) === null;
-  const cellText = (value, column) => exactFields.has(column) ? (value ?? "") : (value ?? "").trim();
+  const cellText = (value, column) => exactFields.has(column) ? (value ?? "") : trimCell(value);
   const hasInspectionOnly = data.rows.some(row => row.case_id && row.reviewable === false);
   let filter, matches, entries = [], dirty = false, checking = false, stale = "";
   let filterVersion = 0, candidates, reviews, pending, manualToken, resumeToken, resumeCase;
@@ -89,20 +89,30 @@ export function createGroupQueue(data, query, label, {exactFields, categoryCell,
     const {column, match, value, min, max} = next;
     if (!columns.has(column) || !["exact", "range", "missing"].includes(match)) throw new Error("Choose a column and match type.");
     if (match === "exact" && !value) throw new Error("Enter a value to match.");
-    const lower = min ? parseNumber(min) : -Infinity;
-    const upper = max ? parseNumber(max) : Infinity;
+    // A rounded Number can merge distinct subject IDs. Keep integer
+    // identifiers exact, including the bounds saved in a bookmark.
+    function rangeValue(raw) {
+      const n = parseNumber(raw);
+      if (n === null || !exactFields.has(column) || Math.abs(n) <= Number.MAX_SAFE_INTEGER) return n;
+      const text = trimCell(raw);
+      if (/^[+-]?[0-9]+$/.test(text)) return BigInt(text);
+      throw new Error("Use Exact value for identifiers outside the safe numeric range.");
+    }
+    const lower = match === "range" && min ? rangeValue(min) : -Infinity;
+    const upper = match === "range" && max ? rangeValue(max) : Infinity;
     if (match === "range" && (!numeric.has(column) || (!min && !max) || lower === null || upper === null || lower > upper)) {
       throw new Error("Enter a valid minimum, maximum, or both. Use a decimal point, for example 0.25.");
     }
-    filter = {...blank, column, match, ...(match === "range" ? {min, max} : match === "exact" ? {value} : {})};
-    matches = new Set();
+    const selected = new Set();
     for (const [index, row] of data.rows.entries()) {
       const cell = cellText(row.values[column], column);
-      const measurement = match === "range" ? parseNumber(cell) : null;
+      const measurement = match === "range" ? rangeValue(cell) : null;
       const included = match === "exact" ? cell === value : match === "missing" ? missing(cell, column) :
         measurement !== null && measurement >= lower && measurement <= upper;
-      if (included) matches.add(index);
+      if (included) selected.add(index);
     }
+    filter = {...blank, column, match, ...(match === "range" ? {min, max} : match === "exact" ? {value} : {})};
+    matches = selected;
   }
   function preview() {
     showPreview(data, entries, candidates?.unresolved || [], reviews, needsChoice());
@@ -127,7 +137,7 @@ export function createGroupQueue(data, query, label, {exactFields, categoryCell,
       throw new Error("A selected task no longer matches these rows. Check the available scans and apply the filter or select rows again.");
     }
     const changedTasks = [...tasks].some(task => !candidates.tasks.has(task));
-    const alternate = data.workspace && data.shared_tasks && candidates.tasks.size === 1 && !candidates.tasks.has(data.name);
+    const alternate = data.workspace && data.shared_tasks?.length > 1 && candidates.tasks.size === 1 && !candidates.tasks.has(data.name);
     const confirm = alternate || (isManual() && (choicePending || changedTasks)) || (restore && query.has("queue_choose"));
     tasks = new Set(candidates.tasks.size === 1 && !confirm ? candidates.tasks.keys() : requested);
     showTasks(candidates.tasks, tasks, confirm);

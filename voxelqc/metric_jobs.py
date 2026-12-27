@@ -15,7 +15,7 @@ import nibabel
 
 from .catalog import digest, unique_columns
 from .config import IDS
-from .group_table import spreadsheet_row
+from .group_table import measurement_cell, spreadsheet_row
 from .imaging import Cache, image_identity, version
 from .metadata import case_dimensions
 from .metrics import METRIC_FIELDS, METRIC_VERSION, calculate_metrics, metric_column, required_images
@@ -127,7 +127,7 @@ class MetricPlan:
                 stored.get("specs") == self.specs and stored.get("fields") == self.fields and
                 stored.get("numeric_fields") == self.numeric and stored.get("preferred_fields") == self.preferred and
                 stored.get("metric_help") == self.help and isinstance(stored.get("rows"), list) and
-                isinstance(stored.get("revision"), str))
+                isinstance(stored.get("input_revision"), str) and isinstance(stored.get("revision"), str))
 
     def valid_row(self, row, item):
         return (isinstance(row, dict) and row.get("case_id") == item["id"] and
@@ -211,14 +211,14 @@ class MetricJobs:
             try:
                 inputs, revision = self.snapshot(name)
                 rows = stored.get("rows")
-                if (stored["revision"] == revision and len(rows) == total and
+                if (stored["input_revision"] == revision and len(rows) == total and
                         all(plan.valid_row(row, item) and row["source_revision"] == digest(source["sources"])
                             for row, item, source in zip(rows, plan.task["cases"], inputs, strict=True)) and
                         isinstance(stored.get("unavailable"), int)):
                     with self.lock:
                         self.invalidated.pop(name, None)
                     return {"state":"ready", "completed":total, "total":total,
-                            "unavailable":stored["unavailable"], "revision":revision}, stored
+                            "unavailable":stored["unavailable"], "revision":stored["revision"]}, stored
             except (ValueError, KeyError) as exc:
                 return {"state":"failed", "completed":0, "total":total, "message":str(exc)}, None
             with self.lock:
@@ -339,12 +339,17 @@ class MetricJobs:
             check()
             if self.snapshot(name)[1] != revision:
                 raise ValueError("Inputs changed during calculation. Run the measurements again.")
-            write_json(plan.path, {"version":METRIC_VERSION, "revision":revision, "task":plan.task["name"],
+            # Identical inputs can produce different published outcomes after
+            # transient I/O failures. Keep chart links and exports bound to
+            # those outcomes without expiring an identical recomputation.
+            published = digest((revision, rows, unavailable))
+            write_json(plan.path, {"version":METRIC_VERSION, "input_revision":revision,
+                                  "revision":published, "task":plan.task["name"],
                                   "created":datetime.now(timezone.utc).isoformat(), "specs":plan.specs,
                                   "inputs":inputs, "fields":plan.fields, "metric_help":plan.help,
                                   "numeric_fields":plan.numeric, "preferred_fields":plan.preferred,
                                   "rows":rows, "unavailable":unavailable})
-            state = {"state":"ready", "revision":revision}
+            state = {"state":"ready", "revision":published}
         except InterruptedError:
             state = {"state":"cancelled", "message":"Metric calculation cancelled"}
         except Exception as exc:
@@ -362,7 +367,7 @@ class MetricJobs:
                 continue
             plan = self.plans[name]
             updated = {**task, "generated_metric_columns":list(plan.columns.values()),
-                       "generated_metric_preferred":plan.preferred}
+                       "generated_metric_preferred":plan.preferred, "generated_metric_numeric":plan.numeric}
             manifest["tasks"][index] = updated
             _, result = self.inspect(name)
             if result is None:
@@ -388,7 +393,9 @@ class MetricJobs:
                     header[index] = "'" + header[index]
                 reserved.add(header[index])
         writer.writerow(header)
+        sources = result.get("field_sources", {})
         for row in result["rows"]:
-            writer.writerow(spreadsheet_row([row["case_id"], result["version"], row["source_revision"],
-                                             *(row["values"][field] for field in result["fields"])]))
+            values = [measurement_cell(row["values"][field], sources.get(field, {}))
+                      for field in result["fields"]]
+            writer.writerow(spreadsheet_row([row["case_id"], result["version"], row["source_revision"], *values]))
         return output.getvalue()

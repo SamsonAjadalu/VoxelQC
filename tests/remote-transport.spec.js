@@ -1,6 +1,6 @@
 const {test, expect} = require("@playwright/test");
 const {spawn} = require("node:child_process");
-const {copyFileSync, mkdtempSync, rmSync} = require("node:fs");
+const {copyFileSync, mkdtempSync, rmSync, writeFileSync} = require("node:fs");
 const {tmpdir} = require("node:os");
 const {join} = require("node:path");
 const {once} = require("node:events");
@@ -16,9 +16,9 @@ const transport = test.extend({
         await exited;
       }
     }
-    async function launch() {
+    async function launch(port = "0") {
       await stop();
-      worker = spawn(".venv/bin/python", ["tests/serve_remote_transport.py", root], {stdio:["ignore","ignore","pipe"]});
+      worker = spawn(".venv/bin/python", ["tests/serve_remote_transport.py", root, port], {stdio:["ignore","ignore","pipe"]});
       return new Promise((resolve, reject) => {
         let log = "";
         const timeout = setTimeout(() => reject(new Error("Remote transport startup timed out: " + log)), 15000);
@@ -210,3 +210,30 @@ transport("a fresh TLS relay resumes the last started subset after a worker rest
   const {reviews} = await (await page.request.get(second + "/api/workspace")).json();
   expect(Object.values(reviews).map(r => r.status).sort()).toEqual(["Flagged", "Passed"]);
 });
+
+transport("same-port TLS worker restart accepts unchanged inputs and rejects stale metadata",
+  async ({page, viewer}) => {
+    const origin = await viewer.launch();
+    const port = new URL(origin).port;
+    await page.goto(origin);
+    await expect(page.locator("#pass-review")).toBeEnabled();
+    await expect(page.locator("#metadata")).toContainText("East");
+    const id = (await (await page.request.get(origin + "/api/workspace")).json()).tasks[0].cases[0].id;
+    const review = origin + "/api/review/" + id;
+    const submit = async selector => {
+      const submitted = page.waitForResponse(r => r.url() === review && r.request().method() === "PUT");
+      await page.locator(selector).click();
+      return (await submitted).status();
+    };
+    expect(await viewer.launch(port)).toBe(origin);
+    expect(await submit("#flag-review")).toBe(200);
+    await expect(page.locator("#reviewbar strong")).toHaveText("Flagged");
+    writeFileSync(join(viewer.root, "data/qc/participants.csv"), "id,site,expert_rating\n001,West,Severe\n");
+    expect(await viewer.launch(port)).toBe(origin);
+    expect(await submit("#pass-review")).toBe(409);
+    expect((await (await page.request.get(review + "/context")).json()).record.status).toBe("Flagged");
+    await page.reload();
+    await expect(page.locator("#metadata")).toContainText("West");
+    expect(await submit("#pass-review")).toBe(200);
+    expect(await (await page.request.get(origin + "/api/export.csv")).text()).toContain(",001,visit-A,,Passed,");
+  });

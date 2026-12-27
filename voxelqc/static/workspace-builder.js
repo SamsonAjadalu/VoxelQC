@@ -9,6 +9,8 @@ const endpoint = "/api/builder/";
 const tasks = [];
 const metadata = [];
 const headerInfo = new WeakMap();
+const overlayOrder = new WeakMap();
+const suggestionsWithNames = new WeakSet();
 const reservedNames = new Set();
 let legacyMetadata;
 let current, chosenRoot, browsedRoot, parentFolder, suggestions = [], discovered = [], scanTimer;
@@ -224,6 +226,24 @@ function labelFor(path) {
 function addFile(kind, path = "") {
   const key = String(++nextId);
   const row = {key, kind, path, name:path ? labelFor(path) : kind === "image" ? "MRI image" : "Figure"};
+  if (path) {
+    // Disambiguate generated labels only. Existing and hand-edited names
+    // retain their exact spelling, as do the image keys used by ratings.
+    const matches = current.files.filter(file => file.name === row.name);
+    const base = row.name;
+    suggestionsWithNames.add(row);
+    if (matches.length) {
+      for (const file of [...matches, row]) {
+        if (!suggestionsWithNames.has(file)) continue;
+        const folder = file.path.split("/").slice(0,-1).reverse().find(part => !part.includes("{"));
+        const label = folder ? base + " (" + folder + ")" : base;
+        let unique = label, number = 2;
+        while (current.files.some(other => other !== file && other.name === unique))
+          unique = label + " " + number++;
+        file.name = unique;
+      }
+    }
+  }
   if (kind === "image") {
     if (!current.files.some(file => file.kind === "image")) current.underlay = key;
     else current.overlays.push(key);
@@ -252,7 +272,7 @@ function renderFiles() {
   $("task-files").replaceChildren(...current.files.map((row, index) => {
     const container = node("div", undefined, {class:"builder-file"});
     const prefix = row.kind === "image" ? "MRI" : "Figure";
-    const name = labelledInput("Name", row.name, value => {row.name = value; renderView(); invalidatePreview();},
+    const name = labelledInput("Name", row.name, value => {suggestionsWithNames.delete(row); row.name = value; renderView(); invalidatePreview();},
       {"aria-label":`${prefix} ${index + 1} name`});
     const path = node("label", row.reference ? "Built-in reference" : "Path");
     const pathField = node("textarea", undefined, {"aria-label":`${prefix} ${index + 1} path`,
@@ -279,14 +299,19 @@ function renderView() {
   $("starting-view").hidden = !images.length;
   const label = row => row.name.trim() || "Unnamed image";
   options($("starting-underlay"), [["","None"], ...images.map(row => [row.key, label(row)])], current.underlay ?? "");
+  // The first checked overlay is the required review image when there
+  // is no underlay. Remember its configured position, even while unchecked.
+  if (!overlayOrder.has(current)) overlayOrder.set(current, [...current.overlays]);
+  const order = overlayOrder.get(current);
+  for (const key of current.overlays) if (!order.includes(key)) order.push(key);
   $("starting-overlays").replaceChildren(...images.map(row => {
     const field = node("label");
     const checkbox = node("input", undefined, {type:"checkbox"});
     checkbox.disabled = row.key === current.underlay;
     checkbox.checked = current.overlays.includes(row.key);
     checkbox.onchange = () => {
-      if (checkbox.checked) current.overlays.push(row.key);
-      else current.overlays = current.overlays.filter(key => key !== row.key);
+      if (checkbox.checked && !order.includes(row.key)) order.push(row.key);
+      current.overlays = order.filter(key => key === row.key ? checkbox.checked : current.overlays.includes(key));
       invalidatePreview();
     };
     field.append(checkbox, node("span", label(row)));
@@ -587,6 +612,7 @@ async function previewPage() {
   const task = preview.tasks.find(row => row.name === $("preview-task").value);
   showInputMatches($("input-matches"), preview.input_matches, task, true);
   status("preview-counts", `${task.cases.toLocaleString()} ${task.scope === "case" ? "cases" : "fixed sets"} · ` +
+    (task.required ? "Required for Pass: " + task.required + " · " : "") +
     task.roles.map(role => `${role.name} ${role.matched}/${task.cases} found${role.shared ? " (shared across cases)" : ""}`).join(" · "));
   $("preview-prev").disabled = true;
   $("preview-next").disabled = true;

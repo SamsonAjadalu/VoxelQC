@@ -30,6 +30,7 @@ class ObservationTable:
         self.status = []
         self.keys = []
         self.fields = list(source.header)
+        self.field_sources = dict(source.field_sources)
         details = {field: {**source.spec["metric_details"].get(field, {}), "source": source.name}
                    for field in source.fields}
         extra = {}
@@ -44,6 +45,7 @@ class ObservationTable:
             extra = unique_columns([k for k in plan.metadata_columns if k not in owned], used, "Metadata")
             self.fields.extend(extra.values())
             for field, column in extra.items():
+                self.field_sources[column] = task["field_sources"][field]
                 details[column] = task.get("metadata_details", {}).get(field, {"source": "Metadata"})
             if generated:
                 measurements = {r["case_id"]: r["values"] for r in generated["rows"]}
@@ -51,6 +53,7 @@ class ObservationTable:
                 self.fields.extend(calculated.values())
                 for field, column in calculated.items():
                     details[column] = {**plan.help.get(field, {}), "source": "Generated"}
+        self.calculated = calculated
         self.defaults = provenance(details)
 
         def append(key, row, matches, status):
@@ -81,9 +84,7 @@ class ObservationTable:
                     append(key, dict(zip(source.columns, key, strict=True)), [item["id"]], "No CSV match")
 
         self.table = GroupTable(catalog.root / source.spec["file"], table=(self.fields, self.rows))
-        for field in self.table.schema:
-            if field["name"] in source.columns:
-                field["kind"] = "identifier"
+        self.table.inherit_fields(self.field_sources)
         if calculated:
             numeric = [calculated[k] for k in plan.numeric]
             self.table.numeric_fields = list(dict.fromkeys([*self.table.numeric_fields, *numeric]))
@@ -102,4 +103,11 @@ class ObservationTable:
             cells = {aliases[k]: v for k, v in values.items()}
             rows.append(dict(case_id=case_id or "", source_revision=by_id.get(case_id, ""),
                              values={**cells, "match_status": status}))
-        return {**result, "rows": rows, "fields": [*aliases.values(), "match_status"]}
+        # Use the same aliases in provenance and CSV, including calculated
+        # names that collide with original imported headers.
+        calculated = {k: aliases[v] for k, v in self.calculated.items()}
+        return {**result, "rows": rows, "fields": [*aliases.values(), "match_status"],
+                "field_sources": {aliases[k]: v for k, v in self.field_sources.items()},
+                "numeric_fields": [calculated[k] for k in result["numeric_fields"]],
+                "preferred_fields": [calculated[k] for k in result["preferred_fields"]],
+                "metric_help": {calculated[k]: v for k, v in result["metric_help"].items()}}

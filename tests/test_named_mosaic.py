@@ -89,3 +89,33 @@ def test_named_geometry_and_mosaic_reject_unaligned_or_invalid_selections(tmp_pa
         validate_layer_settings(task, {"base": {"low": 1, "high": 0}})
     with pytest.raises(ValueError, match="between 0 and 1"):
         validate_layer_settings(task, {"upper": {"opacity": 1.1}})
+
+
+@pytest.mark.parametrize("position", [7, 15, None])
+def test_automatic_mosaic_explains_an_overlay_outside_selected_planes(tmp_path, position):
+    import json
+    cache, paths, task, style = scene(tmp_path)
+    task["settings"] = {"dpi":70, "n_slices":3, "min_active_voxels":10}
+    for role in ("base", "lower"):
+        data = np.full((33, 33, 31), 0.6 if role == "base" else 0, dtype=np.float32)
+        if role == "lower" and position is not None:
+            data[9:24, 9:24, position] = 1
+        image = nib.Nifti1Image(data, np.eye(4))
+        image.set_sform(np.eye(4), 1)
+        image.header.set_xyzt_units("mm")
+        nib.save(image, paths[role])
+    def draw(changes):
+        png, _ = cache.named_mosaic(paths, task, "base", ["lower"], changes, style)
+        with Image.open(png) as rendered:
+            notice = json.loads(rendered.info.get("VoxelQC-stack-status", "{}")).get("lower")
+        return count_color(png, "autumn", 1), notice
+
+    pixels, notice = draw({})
+    if position == 7:
+        assert pixels == 0 and notice == "off-slice"
+        pixels, notice = draw({"axial_mm":[7]})
+        assert pixels > 500 and notice is None
+    elif position == 15:
+        assert pixels > 500 and notice is None
+    else:
+        assert pixels == 0 and notice == "empty"

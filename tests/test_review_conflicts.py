@@ -95,7 +95,8 @@ def test_reviews_reject_a_stale_browser_workspace_and_allow_its_own_restart(data
     copied = shutil.copytree(data, tmp_path / "different-dataset")
     replacement = create_app(config, copied, state, cache).test_client()
     assert replacement.get("/api/workspace").json["tasks"][0]["cases"][0]["id"] == case
-    scope = {"X-VoxelQC-Workspace": snapshot["workspace_key"], "Sec-Fetch-Site": "same-origin"}
+    scope = {"X-VoxelQC-Workspace": snapshot["workspace_key"],
+             "X-VoxelQC-Source-Snapshot": snapshot["source_snapshot"], "Sec-Fetch-Site": "same-origin"}
     review = "/api/review/" + case
     attempted = replacement.put(review, headers=scope, json={"status": "Passed"})
     assert attempted.status_code == 409
@@ -119,7 +120,8 @@ def test_reviews_reject_a_stale_browser_workspace_and_allow_its_own_restart(data
 def test_reviewer_state_is_part_of_the_browser_workspace(tmp_path):
     original, url = standalone_review(tmp_path)
     model = original.get("/api/workspace").json
-    headers = {"X-VoxelQC-Workspace": model["workspace_key"], "Sec-Fetch-Site":"same-origin"}
+    headers = {"X-VoxelQC-Workspace": model["workspace_key"],
+             "X-VoxelQC-Source-Snapshot": model["source_snapshot"], "Sec-Fetch-Site":"same-origin"}
     revision = original.get(url + "/context", headers=headers).json["revision"]
     edit = {"status":"Flagged", "notes":"First reviewer", "review_revision":revision}
     table = tmp_path / "group.csv"
@@ -191,7 +193,8 @@ def test_same_path_replacement_needs_review_and_keeps_the_prior_pass(tmp_path):
     model = original.get("/api/workspace").json
     case = model["tasks"][0]["cases"][0]["id"]
     url = "/api/review/" + case
-    scope = {"X-VoxelQC-Workspace": model["workspace_key"], "Sec-Fetch-Site": "same-origin"}
+    scope = {"X-VoxelQC-Workspace": model["workspace_key"],
+             "X-VoxelQC-Source-Snapshot": model["source_snapshot"], "Sec-Fetch-Site": "same-origin"}
     revision = original.get(url + "/context", headers=scope).json["revision"]
     passed = {"status": "Passed", "review_revision": revision}
     assert original.put(url, headers=scope, json=passed).status_code == 200

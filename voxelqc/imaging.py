@@ -96,10 +96,12 @@ def _checked_volume(path):
 
 
 @lru_cache(maxsize=256)
-def validate_payload(stamp):
+def validate_payload(stamp, *, index_only=False):
     """Check the on-disk voxel extent without materializing a volume."""
     path = Path(stamp[0])
     img, _, _ = _checked_volume(path)
+    if not index_only and "source_spacing" in img.extra and not img.header["sform_code"]:
+        raise ValueError("Invalid voxel spacing without an independent coded sform")
     proxy = img.dataobj
     expected = proxy.offset + math.prod(proxy.shape) * proxy.dtype.itemsize
     if path.name.lower().endswith((".nii.gz", ".mgz")):
@@ -148,7 +150,10 @@ def header(stamp, allow_series=False):
         qform, sform, atol=mosaic.AFFINE_ATOL, rtol=mosaic.AFFINE_RTOL))
     # The browser can otherwise choose a higher-coded qform or normalize a
     # rounded quaternion differently than the affine used for Mosaic and QC.
-    canonical_sform = not scode or scode < qcode
+    # A coded sform is independent of pixdim. Only that matrix can
+    # supply display spacing when the stored zooms are unusable.
+    bad_spacing = "source_spacing" in img.extra
+    canonical_sform = not scode or scode < qcode or bad_spacing
     fallback_transform = not (qcode or scode)
     converted = (canonical_sform or Path(stamp[0]).suffix.lower() in {".mgh", ".mgz"}
                  or wide_integer(img.get_data_dtype()))
@@ -164,10 +169,10 @@ def header(stamp, allow_series=False):
         if np.isfinite(seconds) and seconds > 0:
             timing["seconds_per_frame"] = seconds
     spacing = tuple(float(value) if np.isfinite(value) and value > 0 else None
-                    for value in img.header.get_zooms()[:3])
+                    for value in img.extra.get("source_spacing", img.header.get_zooms()[:3]))
     return dict(conflicting=transforms_disagree, shape=shape, frames=frames, affine=img.affine.tolist(),
                 axes=axes, unit=unit, space=int(scode or qcode),
-                voxel_spacing=spacing,
+                voxel_spacing=spacing, invalid_grid=bad_spacing and not bool(scode),
                 data_type=img.get_data_dtype().name,
                 qform_space=nib.nifti1.xform_codes.label[int(qcode)],
                 sform_space=nib.nifti1.xform_codes.label[int(scode)],
@@ -179,20 +184,23 @@ def header(stamp, allow_series=False):
 
 def view_header(stamp, allow_series):
     info = header(stamp, allow_series=allow_series)
-    # A 4D scan opens frame by frame. Full validation is available for review
-    # preflight, but initial geometry need not inflate the rest of the run.
-    if info["frames"] == 1:
-        validate_payload(stamp)
+    # A partial gzip read may yield plausible but corrupted voxels. Check
+    # the stream once per version before displaying even the first frame.
+    validate_payload(stamp)
     return info
 
 
 def set_interactive_affine(image, affine, info):
     if info["canonical_sform"]:
+        if None in info["voxel_spacing"]:
+            image.header["pixdim"][1:4] = nib.affines.voxel_sizes(affine)
         image.set_sform(affine, code=info["space"] or "aligned")
         image.set_qform(None, code=0)
 
 
 def space_incompatibility(a, b):
+    if a.get("invalid_grid") or b.get("invalid_grid"):
+        return "Invalid voxel spacing"
     if a["conflicting"] or b["conflicting"]:
         return "Conflicting coded transforms"
     if a["space"] <= 0 or b["space"] <= 0:
@@ -349,7 +357,7 @@ def named_window(settings, overrides, overlay=False, stacked=False):
 def series_image(stamp):
     # Reuse the file proxy so forward reads on compressed runs can continue
     # from the current position. The proxy serializes seeks and reads.
-    return nib.load(stamp[0], keep_file_open=True)
+    return mosaic.load_volume(stamp[0], keep_file_open=True)
 
 
 def series_frame(path, index, mask=None, interactive=False):
@@ -357,6 +365,7 @@ def series_frame(path, index, mask=None, interactive=False):
     info = header(stamp, allow_series=True)
     if not 0 <= index < info["frames"] or info["frames"] == 1:
         raise ValueError("Frame is outside the 4D series")
+    validate_payload(stamp)
     img = series_image(stamp)
     data = image_values(img, index)
     if interactive and wide_integer(data.dtype):
@@ -419,6 +428,12 @@ def resample_nearest(volume, source_affine, target_image):
         inside = np.ones(shape[:2], dtype=bool)
         indices = []
         for coord, size in zip(coords, source_shape):
+            # Solving even a pure 2:1 scaling in oblique coordinates can put
+            # exact ties a few ulps below a half step or over a support face.
+            # Snap only those ties before testing bounds and rounding in
+            # native order. Keep genuinely exterior samples transparent.
+            half = np.floor(coord) + .5
+            coord = np.where(np.abs(coord - half) <= 8 * np.finfo(float).eps * size, half, coord)
             inside &= (coord >= -.5) & (coord <= size - .5)
             indices.append(np.clip(np.floor(coord + .5), 0, size - 1).astype(np.intp))
         plane = volume[tuple(indices)]
@@ -529,6 +544,7 @@ def draw_named(path, sources, underlay, overlays, names, settings, layer_setting
         notices.append(f"{names[underlay]} {STACK_MESSAGES['empty']}")
         stack_status[underlay] = "empty"
     stack = []
+    overlay_layers = {}
     def add_signed(image_id, volume, window):
         signed = mosaic.signed_mosaic_overlays(volume, window, names[image_id])
         if not signed:
@@ -548,6 +564,7 @@ def draw_named(path, sources, underlay, overlays, names, settings, layer_setting
             continue
         if not window["opacity"]:
             continue
+        start = len(stack)
         if window["signed"]:
             if resampled:
                 # Use the native intensity range, including extrema outside the target.
@@ -567,6 +584,8 @@ def draw_named(path, sources, underlay, overlays, names, settings, layer_setting
             stack.append(mosaic.MosaicOverlay(volume, window["cmap"], low, high, window["opacity"],
                                               names[image_id], trim_padding=not resampled))
 
+        overlay_layers[image_id] = stack[start:]
+
     reference_image, reference = image, base
     if paired_reference is not None and paired_reference != underlay:
         reference_frame = frame_indices.get(paired_reference)
@@ -584,6 +603,14 @@ def draw_named(path, sources, underlay, overlays, names, settings, layer_setting
     else:
         views = mosaic.automatic_axial_views(reference, None, reference_image.affine, args.n_slices,
                                              args.min_active_percent, args.min_active_voxels)
+    def has_signal(layer, view):
+        plane = mosaic.extract_plane(layer.volume, view.orientation, view.voxel_index)
+        return np.any(np.isfinite(plane) & (plane != 0))
+
+    for image_id, layers in overlay_layers.items():
+        if layers and not any(has_signal(layer, view) for layer in layers for view in views):
+            notices.append(f"{names[image_id]} has no signal on the selected slices")
+            stack_status[image_id] = "off-slice"
     if base_window["signed"]:
         args.underlay_cmap = "gray"
         args.underlay_vmin, args.underlay_vmax = 0, 1
@@ -686,6 +713,7 @@ class Cache:
         info = header(stamp, allow_series=True)
         if info["frames"] < 2 or any(not 0 <= i < n for i, n in zip(voxel, info["shape"])):
             raise ValueError("Select a voxel inside a 4D image")
+        validate_payload(stamp)
         if path.name.lower().endswith(".nii.gz"):
             def decompress(dest):
                 with gzip.open(path, "rb") as source, dest.open("wb") as target:

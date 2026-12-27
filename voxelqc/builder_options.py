@@ -170,7 +170,7 @@ def remember_criterion_definitions(con, catalog):
     for name, task in catalog.tasks.items():
         for criterion in task["options"].get("ratings", []):
             key = criterion["id"]
-            binding = (catalog.namespace, name, key, str(catalog.config))
+            binding = (catalog.namespace, name, key, str(getattr(catalog, "owner", catalog.config)))
             for other, in con.execute("""SELECT definition FROM workspace_task_scales
                                          WHERE dataset=? AND task=? AND criterion=? AND config!=?""", binding):
                 if not same_scale(criterion, json.loads(other)):

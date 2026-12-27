@@ -137,3 +137,15 @@ def test_numeric_looking_decimal_commas_are_reported_without_rewriting_data(tmp_
     assert table.comma_decimal_fields == ["decimal commas"]
     assert table.numeric_fields == ["subject", "decimal points"]
     assert table.rows[0]["decimal commas"] == "0,25"
+
+
+@pytest.mark.parametrize("padding", ["\ufeff", "\u0085", "\x1c", "\u00a0\ufeff\u0085"])
+def test_pca_parses_padded_metric_cells_without_rewriting_them(tmp_path, padding):
+    values = [["P01","0.12","43"], ["P02","0.14","42"], ["P03","0.19","44"],
+              ["P04","0.11","46"], ["P05","0.13","43"], ["P06","0.32","45"], ["P07","1.7","8"]]
+    expected = write_table(tmp_path / "plain.csv", ["subject","FD","SNR"], values).pca(["FD","SNR"])
+    values[-1][1] = padding + "1.7" + padding
+    table = write_table(tmp_path / "padded.csv", ["subject","FD","SNR"], values)
+    assert table.rows[-1]["FD"] == values[-1][1]
+    assert table.pca(["FD","SNR"]) == expected
+    assert table.schema[1]["kind"] == "metric"

@@ -460,3 +460,62 @@ test("build named metadata, ratings and MRI measurements, then edit without chan
     rmSync(root, {recursive:true, force:true});
   }
 });
+
+async function roleWorkspace(page, mode, run) {
+  const root = mkdtempSync(join(tmpdir(), "voxelqc-roles-"));
+  const {start, stop} = builderServer();
+  try {
+    const url = await start(["tests/serve_roles.py", root, mode]);
+    await page.goto(url);
+    await run(url);
+  } finally {
+    await stop();
+    rmSync(root, {recursive:true, force:true});
+  }
+}
+
+for (const layer of ["raw", "processed"]) {
+  test("rechecking keeps required layer " + layer, async ({page}) => {
+    await roleWorkspace(page, layer, async url => {
+      await page.goto(url + "/workspace/edit");
+      const box = page.locator("#starting-overlays").getByRole("checkbox", {name:layer});
+      await box.uncheck();
+      await box.check();
+      await page.locator("#preview-workspace").click();
+      await page.locator("#save-workspace").click();
+      await expect(page.locator("#task")).toHaveValue("QC");
+      const manifest = await (await page.request.get(url + "/api/workspace")).json();
+      expect(manifest.tasks[0].options.default_overlays[0]).toBe(layer);
+      expect(manifest.review_coverage.QC.required_roles).toEqual([layer]);
+    });
+  });
+
+  test("distinguishes suggested image names starting with " + layer, async ({page}) => {
+    await roleWorkspace(page, "new", async () => {
+      await page.locator("#find-files").click();
+      for (const source of [layer, layer === "raw" ? "processed" : "raw"]) {
+        await page.locator("#path-suggestions").selectOption(source + "/sub-{subject}/T1.nii");
+        await page.locator("#add-suggestion").click();
+      }
+      const names = await Promise.all([1,2].map(i => page.getByLabel("MRI " + i + " name").inputValue()));
+      expect(names[0]).not.toEqual(names[1]);
+      await page.locator("#preview-workspace").click();
+      for (const name of names) await expect(page.locator("#preview-counts")).toContainText(name + " 2/3 found");
+    });
+  });
+}
+
+test("pipeline flags show distinct session and run scopes", async ({page}) => {
+  await roleWorkspace(page, "flags", async () => {
+    const panel = page.locator("#pipeline-alerts");
+    await panel.locator("summary").click();
+    await expect(panel.locator("p")).toHaveText([
+      "Subject 001 · Session 01 · Run (any) · Motion",
+      "Subject 001 · Session (any) · Run 01 · Marker",
+    ]);
+    await page.getByRole("button", {name:"Next case", exact:true}).click();
+    await expect(panel.locator("p")).toHaveText(["Subject 001 · Session 01 · Run (any) · Motion"]);
+    await page.getByRole("button", {name:"Next case", exact:true}).click();
+    await expect(panel.locator("p")).toHaveText(["Subject 001 · Session (any) · Run 01 · Marker"]);
+  });
+});

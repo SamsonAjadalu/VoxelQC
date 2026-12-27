@@ -41,7 +41,8 @@ def main():
         from .remote_config import remote_settings
         from .workspace_yaml import mapping, yaml_document
         try:
-            document = mapping(yaml_document(args.config), "workspace")
+            source = args.config.resolve(strict=True)
+            document = mapping(yaml_document(source), "workspace")
             remote = remote_settings(document.get("remote"))
         except (OSError, ValueError) as exc:
             parser.exit(2, f"VoxelQC: {exc}\n")
@@ -53,7 +54,7 @@ def main():
                 command = sys.argv
                 if Path(sys.argv[0]).name == "__main__.py":
                     command = [sys.executable, "-m", "voxelqc", *sys.argv[1:]]
-                launch_remote(remote, document, args.config, root=args.root, port=args.port, command=command)
+                launch_remote(remote, document, source, root=args.root, port=args.port, command=command)
             except (OSError, ValueError, RemoteError, subprocess.SubprocessError) as exc:
                 parser.exit(2, f"VoxelQC: {exc}\n")
             return

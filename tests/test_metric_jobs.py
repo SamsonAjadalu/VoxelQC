@@ -411,3 +411,59 @@ def test_csv_header_escaping_preserves_distinct_columns(metric_workspace):
     assert len(rows.fieldnames) == len(set(rows.fieldnames))
     row = next(rows)
     assert [row[k] for k in ("'''=Site", "'=Site", "''=Site")] == ["East", "West", "South"]
+
+
+def test_generated_revision_identifies_published_outcome_not_only_inputs(metric_workspace):
+    config, state, cache = metric_workspace
+    app = create_app(config, None, state, cache)
+    client = app.test_client()
+    jobs = app.extensions["metric_jobs"]
+    name, = jobs.plans
+    url = "/api/group/table?task=" + name
+
+    def compute():
+        assert client.post("/api/metrics/job", json={"task":name, "action":"start"}).status_code == 200
+        table = wait_for_table(client, url).json
+        revision = table["generated"]["revision"]
+        case = table["rows"][0]["case_id"]
+        assert client.get("/api/metrics/case/" + case).json["revision"] == revision
+        return revision, table["rows"][0]["values"]["Intensity / mean"]
+
+    good, mean = compute()
+    assert mean == "3.5"
+    assert compute() == (good, mean)
+    # Keep the table directory writable. Only measurement lookups fail.
+    values = jobs.cache.root
+    previous = values.with_suffix(".old")
+    values.rename(previous)
+    values.write_text("blocked")
+    failed, mean = compute()
+    assert mean == ""
+    assert failed != good
+    for path in ("export.csv", "provenance.json"):
+        assert client.get("/api/metrics/" + path, query_string={"task":name, "revision":good}).status_code == 409
+    values.unlink()
+    previous.rename(values)
+    assert compute() == (good, "3.5")
+    restarted = create_app(config, None, state, cache).test_client()
+    for path in ("export.csv", "provenance.json"):
+        assert restarted.get("/api/metrics/" + path, query_string={"task":name, "revision":failed}).status_code == 409
+
+
+def test_csv_signed_missing_measurements_preserve_literal_text_and_provenance(metric_workspace):
+    config, state, cache = metric_workspace
+    (config.parent / "metadata.csv").write_text(
+        "id,visit,scan,SNR,site,source_id,FD\n001,A,01,+NaN,+NaN,-inf,+3e1\n"
+        "001,A,02,-INFINITY,'-NaN,AA,-2.5\n010,B,01,2.5,East,BB,0\n")
+    client = create_app(config, None, state, cache).test_client()
+    task = client.get("/api/workspace").json["generated_metric_tables"]["MRI"]
+    assert client.post("/api/metrics/job", json={"task":task, "action":"start"}).status_code == 200
+    wait_for_table(client, "/api/group/table?task=" + task)
+    query = {"task":task}
+    rows = list(csv.DictReader(io.StringIO(client.get("/api/metrics/export.csv", query_string=query).text)))
+    assert [row["SNR"] for row in rows] == ["NA", "NA", "2.5"]
+    assert [row["site"] for row in rows] == ["'+NaN", "'-NaN", "East"]
+    assert [row["FD"] for row in rows] == ["+3e1", "-2.5", "0"]
+    assert rows[0]["source_id"] == "'-inf"
+    provenance = client.get("/api/metrics/provenance.json", query_string=query).json
+    assert [row["values"]["SNR"] for row in provenance["rows"]] == ["+NaN", "-INFINITY", "2.5"]
