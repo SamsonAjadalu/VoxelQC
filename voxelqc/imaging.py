@@ -491,7 +491,7 @@ def draw(path, sources, mode, settings, paired=False, columns=None, frame_indice
     notices = []
     if args.signed_overlay and status != "no-finite":
         threshold = args.signed_threshold
-        visible = np.isfinite(overlay) & (np.abs(overlay) >= threshold) & (overlay != 0)
+        visible = mosaic.signed_visible(np.abs(overlay), threshold)
         if mask is not None:
             visible &= mask == 1
         if visible.any():
@@ -569,7 +569,7 @@ def draw_named(path, sources, underlay, overlays, names, settings, layer_setting
             if resampled:
                 # Use the native intensity range, including extrema outside the target.
                 magnitude = np.abs(volume)
-                visible = np.isfinite(volume) & (magnitude > 0) & (magnitude >= window["signed_threshold"])
+                visible = mosaic.signed_visible(magnitude, window["signed_threshold"])
                 if window["signed_max"] is None and visible.any():
                     window["signed_max"] = float(magnitude[visible].max())
                 volume = resample_nearest(volume, source_image.affine, image)

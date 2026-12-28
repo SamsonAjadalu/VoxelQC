@@ -188,6 +188,40 @@ test("reordering YAML does not silently redirect a bookmarked score filter", asy
   await expect(page.locator("#identity")).toHaveText("B / 1");
 });
 
+test("a new CSV column cannot take over a bookmarked generated measurement", async ({page, cohort}) => {
+  const first = await openMasks(cohort);
+  await page.goto(first + "/group?task=Sites");
+  await compute(page);
+  await page.locator("#x-field").selectOption("Signal / mean");
+  await apply(page, "Signal / mean", "range", {max:"3"});
+  const bookmark = new URL(page.url());
+  const selected = async () => csvRows(await download(page, "#queue-export")).map(row => row.review_subject);
+  expect(await selected()).toEqual(["A1", "A2", "A3"]);
+
+  // The refreshed pipeline scores select C instead. The scans and YAML did not change.
+  const scores = subjects.map((id, i) => `${id},${9-i},${i%3},${9-i}`);
+  await writeFile(join(cohort.directory, "sites.csv"), ["id,pipeline_mean,snr,Signal / mean", ...scores].join("\n"));
+  const next = await cohort.start("workspace.yaml");
+  await page.goto(next + bookmark.pathname + bookmark.search);
+  for (const ready of [false, true]) {
+    if (ready) await compute(page);
+    await expect(page.locator("#queue-message")).toContainText("another table");
+    await expect(page.locator("#queue-open")).toBeDisabled();
+    await expect(page.locator("#queue-export")).toBeDisabled();
+    await expect(page.locator("#x-field")).toHaveValue("");
+  }
+  await apply(page, "Signal / mean", "range", {max:"3"});
+  expect(await selected()).toEqual(["C1", "C2", "C3"]);
+  await page.locator("#x-field").selectOption("Generated / Signal / mean");
+  await apply(page, "Generated / Signal / mean", "range", {max:"3"});
+  await page.reload();
+  await expect(page.locator("#x-field")).toHaveValue("Generated / Signal / mean");
+  await expect(page.locator("#open-case")).toBeHidden();
+  expect(await selected()).toEqual(["A1", "A2", "A3"]);
+  await page.locator("#queue-open").click();
+  await expect(page.locator("#identity")).toHaveText("A1");
+});
+
 test("participant and scan queues agree on missing markers and literal sites after expansion", async ({page, cohort}) => {
   await writeFile(join(cohort.directory, "participants.csv"),
     "id,age,site\nA,failed,1\nB,102,East\nC,88,West\nD,NaN,NA\nE,N/A,NA\nF,,North\nG,145,South\n");

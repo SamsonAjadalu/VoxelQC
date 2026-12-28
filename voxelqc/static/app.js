@@ -1147,8 +1147,13 @@ async function persist(c, record, taskName, expected, contextPromise, operationI
       button("Dismiss", () => {
         clearReviewIntent(key);
         removeReviewError(key);
-        if (c.reviewContext) updateSavedReview(c, c.reviewContext.record ?? emptyReview());
-        else if (item === c) review();
+        if (c.reviewContext) {
+          // A revisit can refresh the record while the failed decision keeps
+          // the form open. Reconcile its untouched fields with that record.
+          const latest = c.reviewContext.record ?? emptyReview();
+          mergeSavedFlag(c, latest, {});
+          updateSavedReview(c, latest);
+        } else if (item === c) review();
       }),
     );
     for (const control of error.querySelectorAll("button"))

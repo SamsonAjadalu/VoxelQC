@@ -189,3 +189,40 @@ dpi = 50
         assert result.status_code == 422
         assert result.json["error"] == error
     assert client.get(f"{mosaic_url}?mask=0").status_code == 200
+
+
+@pytest.mark.parametrize("threshold", [2.3, 0.7, 2.25, 2.4])
+def test_signed_threshold_and_darkest_compare_stored_values_to_exact_limit(threshold):
+    stored = np.float32(threshold)
+    neighbors = np.array([np.nextafter(stored, np.float32(0)), stored,
+                          np.nextafter(stored, np.float32(4))])
+    expected = np.array([float(value) >= threshold for value in neighbors])
+    volume = np.stack([neighbors, -neighbors])
+    window = {"signed_threshold": threshold, "signed_max": 4, "opacity": 1}
+    negative, positive = mosaic.signed_mosaic_overlays(volume, window, "Signal")
+    pos, neg = mosaic.signed_overlay_arrays(volume, None, threshold, 4)
+    for pixels in (positive.volume[0], negative.volume[1], pos[0], neg[1]):
+        np.testing.assert_array_equal(np.isfinite(pixels), expected)
+    trimmed = mosaic.trim_exterior_padding(neighbors[:, None, None], threshold, 4)
+    np.testing.assert_array_equal(np.ma.getmaskarray(trimmed).ravel(), ~expected)
+    below = volume[:, ~expected]
+    assert mosaic.signed_mosaic_overlays(below, window, "Signal") == []
+    with pytest.raises(ValueError, match="no visible nonzero"):
+        mosaic.resolve_signed_max(below, None, threshold, None)
+
+
+@pytest.mark.parametrize("exterior", [np.nan, np.inf, -np.inf])
+@pytest.mark.parametrize("low", [0, 0.5])
+def test_nonfinite_padding_connects_exterior_zeros_without_hiding_tissue(exterior, low):
+    volume = np.ones((9, 9, 9), dtype=np.float32)
+    volume[0, 3, 4] = exterior
+    volume[1:4, 3, 4] = 0
+    volume[3, 4:6, 4] = 0
+    volume[6, 6, 6] = 0  # enclosed
+    protected = np.zeros_like(volume)
+    protected[3, 5, 4] = 1
+    hidden = np.ma.getmaskarray(mosaic.trim_exterior_padding(volume, low, 2, protected))
+    expected = np.zeros(volume.shape, dtype=bool)
+    expected[:4, 3, 4] = True
+    expected[3, 4, 4] = True
+    np.testing.assert_array_equal(hidden, expected)

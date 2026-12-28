@@ -123,6 +123,7 @@ function chartQuery(name) {
 }
 function urlForGroup(focus, scan) {
   const params = chartQuery(task);
+  if (data.table_key) params.set("table_key", data.table_key);
   params.set("x", state.x);
   params.set("y", state.y);
   params.set("group", state.group);
@@ -131,16 +132,15 @@ function urlForGroup(focus, scan) {
   if (!state.metrics.length) params.set("empty_metrics", "1");
   if (state.row >= 0) {
     const key = data.rows[state.row].row_key;
-    if (key) {
-      params.set("row_key", key);
-      if (data.table_key) params.set("table_key", data.table_key);
-    }
+    if (key) params.set("row_key", key);
     if (key === null) params.set("row_unavailable", "1");
     else params.set("row", String(state.row));
   } else if (missingBookmark) {
-    if (savedUnavailableRow) params.set("row_unavailable", "1");
-    if (savedRowKey !== null) params.set("row_key", savedRowKey);
-    if (savedTableKey !== null) params.set("table_key", savedTableKey);
+    // A new chart selection belongs to this table. Never carry a foreign
+    // row onto it just because that row has the same identifier.
+    if (savedUnavailableRow || (savedTableKey !== null && savedTableKey !== data.table_key))
+      params.set("row_unavailable", "1");
+    else if (savedRowKey !== null) params.set("row_key", savedRowKey);
   }
   if (state.page) params.set("page", String(state.page));
   if (focus) {
@@ -1040,9 +1040,11 @@ async function setup(persistQueue) {
     return [field, field, unit ? `${name} (${unit})` : name];
   }), ["Choose a column", "All rows"]);
   preferences = groupPreferences(data);
-  Object.assign(state, chartChoices(data, numeric, query, preferences.saved, modes));
+  // A familiar header can now refer to an entirely different measurement.
+  const boundTable = savedTableKey ?? query.get("queue_table");
+  const differentTable = boundTable !== null && boundTable !== data.table_key;
+  if (!differentTable) Object.assign(state, chartChoices(data, numeric, query, preferences.saved, modes));
   const oldPosition = /^\d+$/.test(query.get("row") ?? "") ? Number(query.get("row")) : -1;
-  const differentTable = savedTableKey !== null && savedTableKey !== data.table_key;
   const row = differentTable || savedUnavailableRow ? -1 :
     savedRowKey === null ? oldPosition : data.rows.findIndex(r => r.row_key === savedRowKey);
   missingBookmark = differentTable || savedUnavailableRow || (savedRowKey !== null && row < 0);

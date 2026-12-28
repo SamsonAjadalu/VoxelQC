@@ -36,6 +36,7 @@ class ObservationTable:
         extra = {}
         measurements = {}
         calculated = {}
+        self.generated_aliases = {}
         if plan:
             # Preserve all original headers. A broader CSV may have a field
             # with the same name, so map through the per-task aliases.
@@ -47,9 +48,14 @@ class ObservationTable:
             for field, column in extra.items():
                 self.field_sources[column] = task["field_sources"][field]
                 details[column] = task.get("metadata_details", {}).get(field, {"source": "Metadata"})
+            # A refreshed CSV can claim a generated name before the next
+            # calculation. Resolve both levels of aliases even while idle.
+            planned = unique_columns(plan.columns.values(), used, "Generated")
+            self.generated_aliases = {raw: planned[field] for raw, field in plan.columns.items()
+                                      if raw != planned[field]}
             if generated:
                 measurements = {r["case_id"]: r["values"] for r in generated["rows"]}
-                calculated = unique_columns(plan.columns.values(), used, "Generated")
+                calculated = planned
                 self.fields.extend(calculated.values())
                 for field, column in calculated.items():
                     details[column] = {**plan.help.get(field, {}), "source": "Generated"}

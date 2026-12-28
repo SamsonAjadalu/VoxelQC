@@ -639,10 +639,17 @@ def compact_panels(present, shape, spacing, title, bars, column_cap=None):
     return fig, panels, scales
 
 
+# Compare in double precision like the viewer. Otherwise NumPy may round
+# the cutoff down to a float32 voxel value before comparing. A ufunc loop
+# avoids making a full float64 copy of the volume.
+_LIMIT_COMPARISON = (np.float64, np.float64, np.bool_)
+
+
 def trim_exterior_padding(volume, low, high, protected=None):
-    candidates = np.ascontiguousarray(volume == 0)
+    # Missing voxels are transparent and can connect padding to the edge.
+    candidates = np.ascontiguousarray((volume == 0) | ~np.isfinite(volume))
     if 0 < low < high:
-        candidates |= np.isfinite(volume) & (volume < low)
+        candidates |= np.less(volume, low, signature=_LIMIT_COMPARISON)
     if protected is not None:
         candidates &= protected != 1
     if not candidates.any():
@@ -730,10 +737,15 @@ def fill_panel_gaps(fig, image_axes, dpi):
                     )
 
 
+def signed_visible(magnitude, threshold):
+    reaches_limit = np.greater_equal(magnitude, threshold, signature=_LIMIT_COMPARISON)
+    return np.isfinite(magnitude) & (magnitude > 0) & reaches_limit
+
+
 def signed_overlay_arrays(overlay, mask, threshold, signed_max):
     visible_mask = np.ones(overlay.shape, dtype=bool) if mask is None else mask == 1
     absolute = np.abs(overlay)
-    eligible = visible_mask & np.isfinite(absolute) & (absolute >= threshold) & (absolute > 0)
+    eligible = visible_mask & signed_visible(absolute, threshold)
     if not np.any(eligible):
         raise ValueError(
             "signed overlay has no visible nonzero values at or above "
@@ -751,7 +763,7 @@ def signed_overlay_arrays(overlay, mask, threshold, signed_max):
 def resolve_signed_max(overlay, mask, threshold, requested_max):
     visible_mask = np.ones(overlay.shape, dtype=bool) if mask is None else mask == 1
     absolute = np.abs(overlay)
-    eligible = visible_mask & np.isfinite(absolute) & (absolute >= threshold) & (absolute > 0)
+    eligible = visible_mask & signed_visible(absolute, threshold)
     if not np.any(eligible):
         raise ValueError(
             "signed overlay has no visible nonzero values at or above "
@@ -765,7 +777,7 @@ def resolve_signed_max(overlay, mask, threshold, requested_max):
 def signed_mosaic_overlays(volume, window, name):
     threshold = window["signed_threshold"]
     absolute = np.abs(volume)
-    visible = np.isfinite(volume) & (absolute > 0) & (absolute >= threshold)
+    visible = signed_visible(absolute, threshold)
     if not visible.any():
         return []
     peak = window["signed_max"] or float(absolute[visible].max())

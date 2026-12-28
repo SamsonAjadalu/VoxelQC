@@ -530,6 +530,10 @@ class GroupExplorer:
             bindings = {k:(v["source"], v["file"], v["keys"], v["column"])
                         for k, v in self.field_sources.items()}
             key += (bindings,)
+        # A single imported table can also displace a generated field.
+        # Preserve existing queue keys when no generated names collide.
+        if self.observations and self.observations.generated_aliases:
+            key += (self.observations.generated_aliases,)
         return digest(key)[:24]
 
     def queue_snapshot(self):

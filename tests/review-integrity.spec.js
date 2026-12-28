@@ -823,3 +823,31 @@ for (const action of ["Pass", "Flag"]) {
       expect(await exportedScoreRow(request)).toContain(",Flagged,Other,First,");
     });
 }
+
+for (const field of ["notes", "reason"]) {
+  reviewTest(`dismissing a failed Pass preserves a peer's corrected flag ${field} on the next edit`,
+    async ({page, scan, request}) => {
+      await scan.update({status:"Flagged", reason:"Other", notes:"Mild"});
+      await scan.open();
+      await page.route("**" + scan.url, route => route.abort(), {times:1});
+      await button(page, "Pass").click();
+      await expect(button(page, "Dismiss")).toBeVisible();
+      const updated = field === "notes" ? {notes:"Severe"} : {reason:"Artifact"};
+      await scan.update({status:"Flagged", ...updated});
+      await revisit(page);
+      await button(page, "Dismiss").click();
+      if (!await page.getByLabel("Optional notes").isVisible())
+        await page.locator("#flag-settings summary").click();
+      const notes = page.getByLabel("Optional notes"), reason = page.getByLabel("Flag reason");
+      expect.soft(await (field === "notes" ? notes : reason).inputValue()).toBe(updated[field]);
+      if (field === "notes") await reason.selectOption("");
+      else await notes.fill("Local");
+      const save = scan.write();
+      await button(page, "Save details").click();
+      const response = await save;
+      expect(response.status()).toBe(200);
+      expect.soft(response.request().postDataJSON()).not.toHaveProperty(field);
+      expect.soft((await scan.context()).record).toMatchObject(updated);
+      expect(await exportedScoreRow(request)).toContain(field === "notes" ? ",Flagged,,Severe," : ",Flagged,Artifact,Local,");
+    });
+}
