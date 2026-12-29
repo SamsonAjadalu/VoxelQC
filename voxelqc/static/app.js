@@ -1,4 +1,5 @@
-import { bindViewResize, fitImage, holdCaseViewport, keepFocusedScanVisible, keepImageCenter, linkMosaicScroll, viewResizeHandle } from "./case-viewport.js";
+import { bindViewResize, captureImageCenter, fitImage, holdCaseViewport, keepFocusedScanVisible,
+  keepImageCenter, linkMosaicScroll, restoreImageCenter, viewResizeHandle } from "./case-viewport.js";
 import { categoryValue, formatNumber, identifierText, numericMarkers, parseNumber } from "./chart-values.js";
 import { fetchOk, workspaceOptions } from "./http.js";
 import { mountTimeline, mountVoxelTrace } from "./timeline.js";
@@ -125,6 +126,9 @@ let compareVoxelSignals = false;
 const layerListeners = new Set();
 const reviewIntents = new Map();
 const reviewBaselines = new Map();
+// Preserve an ambiguous delivery even when the user has already entered
+// a replacement. Only that case and criterion need to wait for settlement.
+const unconfirmedSaves = new Map();
 const reviewTimeout = 20_000;
 // A decision and each score have independent requests, retries and conflicts.
 const ratingKey = (c, id) => c.id + "-rating-" + id;
@@ -340,10 +344,12 @@ function updateCaseLink(c, rememberURL = true) {
   }
   caseHistory.replace(url.pathname + url.search + url.hash);
 }
-function rememberImageOffsets() {
+function rememberImageOffsets(centers) {
   for (const pane of $("viewer").querySelectorAll("figure[data-role]")) {
     const scroll = pane.querySelector(".image-scroll:has(img)");
-    if (scroll) imageOffsets.set(pane.dataset.role, {
+    if (!scroll) continue;
+    if (centers) centers[pane.dataset.role] = captureImageCenter(scroll);
+    imageOffsets.set(pane.dataset.role, {
       x:Math.max(0, Math.min(1, scroll.scrollLeft / Math.max(1, scroll.scrollWidth - scroll.clientWidth))),
       y:Math.max(0, Math.min(1, scroll.scrollTop / Math.max(1, scroll.scrollHeight - scroll.clientHeight))),
     });
@@ -675,7 +681,7 @@ function mergeSavedFlag(c, saved, submitted) {
         next[key] = next.expected[key] = saved[key];
       }
     }
-    setFlagDraft(c, sameFlagDetails(next, saved) ? null : next);
+    reconcileFlagDraft(c, next, saved);
   }
   // Drafts contain only the editable fields. Keep the saved status so the
   // form can refresh the untouched field while preserving the local edit.
@@ -892,6 +898,21 @@ function setFlagDraft(c, draft) {
 function sameFlagDetails(a, b) {
   return a?.reason === (b?.reason ?? "") && a?.notes === (b?.notes ?? "");
 }
+function reconcileFlagDraft(c, draft, saved) {
+  const pending = reviewIntents.get(c.id);
+  // A correction can match the old baseline while an interrupted save can
+  // still commit. Remember the edited field across reloads. An independent
+  // rating response confirms neither delivery nor cancellation of that save.
+  const superseded = {...draft.superseded};
+  let differs = false;
+  if (pending) for (const key of ["reason", "notes"]) {
+    if (Object.hasOwn(pending, key) && draft[key] !== pending[key]) {
+      superseded[key] = true;
+      differs = true;
+    }
+  }
+  setFlagDraft(c, !differs && sameFlagDetails(draft, saved) ? null : {...draft, superseded});
+}
 function reviewAction(record, taskName) {
   if (!record.ratings) return record.status;
   const [id] = Object.keys(record.ratings);
@@ -1011,25 +1032,44 @@ function confirmedRecord(c, record, generation) {
   context.record = record;
   return record;
 }
+async function settleReview(c, delivery, signal) {
+  const saved = await json("/api/review/" + c.id + "/dismiss", {
+    method:"POST", headers:{"Content-Type":"application/json"}, body:delivery.body, signal,
+  });
+  if (saved.revision !== delivery.revision || typeof saved.committed !== "boolean")
+    throw new Error("Unexpected review confirmation.");
+  return saved;
+}
 async function persist(c, record, taskName, expected, contextPromise, operationId) {
   const key = intentKey(c, record);
   const errorId = "review-error-" + key;
   if (reviewIntents.get(key) !== record) return;
   const deadline = AbortSignal.timeout(reviewTimeout);
-  let context;
+  let context, body;
   try {
     context = await contextPromise;
     if (!context) throw new Error("Reopen the case to check the current review inputs.");
     if (context.revision !== c.reviewContext?.revision || reviewIntents.get(key) !== record) return;
+    const earlier = unconfirmedSaves.get(key);
+    if (earlier && earlier.operationId !== operationId) {
+      // Even a no-op correction (e.g. back to Unscored) must exclude a
+      // delayed write. Keep the original comparison for peer conflicts.
+      const saved = await settleReview(c, earlier, deadline);
+      if (context.revision !== c.reviewContext?.revision || reviewIntents.get(key) !== record) return;
+      confirmedRecord(c, saved.record, saved.generation);
+      unconfirmedSaves.delete(key);
+    }
     activeReviewSave = {key, record, expected, revision:context.revision};
+    body = JSON.stringify({...record, expected, ...queueParameters(c), review_revision:context.revision, operation_id:operationId});
     const response = await fetchForWorkspace("/api/review/" + c.id, {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({...record, expected, ...queueParameters(c), review_revision:context.revision, operation_id:operationId}),
+      body,
       signal: deadline,
     });
     const returned = await response.json();
     if (context.revision !== c.reviewContext?.revision) return;
+    unconfirmedSaves.delete(key);
     const result = confirmedRecord(c, returned, response.headers.get("X-VoxelQC-Review-Generation"));
     // A retry can return a newer review. Only advance a follow-up edit by
     // the changes this request submitted, never by another reviewer's work.
@@ -1042,6 +1082,8 @@ async function persist(c, record, taskName, expected, contextPromise, operationI
     updateSavedReview(c, result);
     removeReviewError(key);
   } catch (e) {
+    if (body && (!e.status || e.status >= 500) && context.revision === c.reviewContext?.revision)
+      unconfirmedSaves.set(key, {operationId, body, record, revision:context.revision});
     if (reviewIntents.get(key) !== record) return;
     if (e.status === 409 && e.body?.current) {
       showReviewConflict(c, taskName, record, expected, confirmedRecord(c, e.body.current, e.body.generation));
@@ -1144,14 +1186,39 @@ async function persist(c, record, taskName, expected, contextPromise, operationI
     retry.dataset.reviewRetry = "";
     error.replaceChildren(
       feedback, guidance, retry,
-      button("Dismiss", () => {
+      button("Dismiss", async event => {
+        if (reviewIntents.get(key) !== record) return;
+        // Settle the exact pending change. A plain read can overtake a
+        // delayed PUT, and a new edit can supersede this one while we wait.
+        const delivery = unconfirmedSaves.get(key);
+        let committed = false;
+        if (delivery) {
+          const dismiss = event.currentTarget;
+          retry.disabled = dismiss.disabled = true;
+          guidance.hidden = false;
+          guidance.textContent = "Checking the saved review…";
+          try {
+            const saved = await settleReview(c, delivery, AbortSignal.timeout(reviewTimeout));
+            if (reviewIntents.get(key) !== record || delivery.revision !== c.reviewContext?.revision) return;
+            confirmedRecord(c, saved.record, saved.generation);
+            committed = saved.committed;
+          } catch (failure) {
+            if (reviewIntents.get(key) !== record) return;
+            if (failure.status === 409 && reviewView?.case === c) scanChanged(reviewView, failure.message);
+            guidance.textContent = failure.status === 409 ? failure.message :
+              "Could not verify the saved review. Try again after reconnecting.";
+            return;
+          } finally {
+            retry.disabled = dismiss.disabled = false;
+          }
+        }
         clearReviewIntent(key);
         removeReviewError(key);
         if (c.reviewContext) {
           // A revisit can refresh the record while the failed decision keeps
           // the form open. Reconcile its untouched fields with that record.
           const latest = c.reviewContext.record ?? emptyReview();
-          mergeSavedFlag(c, latest, {});
+          mergeSavedFlag(c, latest, committed ? delivery.record : {});
           updateSavedReview(c, latest);
         } else if (item === c) review();
       }),
@@ -1164,6 +1231,7 @@ async function persist(c, record, taskName, expected, contextPromise, operationI
   }
 }
 function clearReviewIntent(key) {
+  unconfirmedSaves.delete(key);
   reviewIntents.delete(key);
   reviewBaselines.delete(key);
   $("pending-review-" + key)?.remove();
@@ -1327,9 +1395,11 @@ function captureEvidence() {
   const supportingFigure = supportingFigures.capture();
   const supporting = supportingFigure ? {supporting_figure:supportingFigure} : {};
   if (mosaicEvidence) {
-    rememberImageOffsets();
-    return {...mosaicEvidence, ...supporting, zoom, ...(usesNamedLayers() ? {layers:namedSnapshot()} : {}), offsets:Object.fromEntries(
-      Object.keys(mosaicEvidence.offsets).map(role => [role, imageOffsets.get(role)]))};
+    const centers = {};
+    rememberImageOffsets(centers);
+    const offsets = Object.fromEntries(Object.keys(mosaicEvidence.offsets).map(role => [role, imageOffsets.get(role)]));
+    return {...mosaicEvidence, ...supporting, zoom, centers, offsets,
+      ...(usesNamedLayers() ? {layers:namedSnapshot()} : {})};
   }
   if (!geom || mode !== "interactive" || !volumes.length) return;
   const panes = displayedPanes();
@@ -1687,12 +1757,9 @@ function review() {
     updateNoteLimit();
     const next = {reason:reason.value, notes:notes.value};
     const saved = model.reviews[c.id];
-    const pending = reviewIntents.get(c.id);
-    const expected = {...saved, ...pending};
     const prior = flagDraft(c);
     const baseline = prior?.expected ?? saved ?? emptyReview();
-    setFlagDraft(c, sameFlagDetails(next, saved) && sameFlagDetails(next, expected) ? null :
-      {...next, expected:baseline, superseded:prior?.superseded});
+    reconcileFlagDraft(c, {...next, expected:baseline, superseded:prior?.superseded}, saved);
   };
   flags.dataset.case = c.id;
   flags.append(details);
@@ -3701,9 +3768,13 @@ async function showView(prepared = new Map(), retryPosition = false, preserveSet
             status === "no-finite" ? "contains no finite voxels" : "contains no nonzero finite voxels"}.`);
         if (messages.length) frame.append(el("figcaption", messages.join(" · "), {class:"location", role:"status"}));
         const offset = resumePosition && imageOffsets.get(r);
-        // WebKit truncates fractional offsets, including near-integer round trips.
-        if (offset) scroll.scrollTo(Math.round(offset.x * (scroll.scrollWidth - scroll.clientWidth)),
-          Math.round(offset.y * (scroll.scrollHeight - scroll.clientHeight)));
+        if (offset && savedEvidence?.centers?.[r]) restoreImageCenter(scroll, savedEvidence.centers[r]);
+        else if (offset) {
+          // Older bookmarks and ordinary case navigation use scroll-range fractions.
+          // WebKit truncates fractional offsets, including near-integer round trips.
+          scroll.scrollTo(Math.round(offset.x * (scroll.scrollWidth - scroll.clientWidth)),
+            Math.round(offset.y * (scroll.scrollHeight - scroll.clientHeight)));
+        }
         if (linkedMosaics)
           mosaicStarts.set(scroll, {scrollLeft:scroll.scrollLeft, scrollTop:scroll.scrollTop});
       } else {

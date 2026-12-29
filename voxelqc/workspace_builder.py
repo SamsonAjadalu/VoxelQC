@@ -768,7 +768,13 @@ class WorkspaceBuilder:
 
     def __init__(self, initial, state, cache, active=None):
         self.initial = directory(str(initial or Path.cwd()))
-        self.state, self.cache = Path(state), Path(cache)
+        # Bind setup to the same directories throughout the local session.
+        # An existing viewer may have resolved a shortcut before it moved.
+        if active is None:
+            self.state, self.cache = resolve_path(state), resolve_path(cache)
+        else:
+            self.state = active.extensions["catalog"].review_state
+            self.cache = active.extensions["render_cache"].root
         self.token = secrets.token_urlsafe(24)
         self.lock = Lock()
         self.scan, self.stop, self.preview, self.edit = None, None, None, None
@@ -832,6 +838,8 @@ class WorkspaceBuilder:
             abort(409, "The YAML changed while opening the workspace. Reopen it before editing.")
         if preview_signature(catalog) != signature:
             abort(409, "The matched files changed while opening the workspace. Preview again.")
+        if self.active is not None:
+            self.active.extensions["check_review_database"]()
         return create_catalog_app(catalog, self.state, self.cache, task_names=task_names)
 
     def save_edit(self, document, root, signature, names):
@@ -883,6 +891,8 @@ class WorkspaceBuilder:
             if request.path.startswith("/api/builder/"):
                 with self.lock:
                     self.require_session()
+                    if self.active is not None and request.endpoint in {"preview", "save"}:
+                        self.active.extensions["check_review_database"]()
 
         @app.after_request
         def headers(response):
@@ -912,6 +922,7 @@ class WorkspaceBuilder:
             with self.lock:
                 if self.active is None:
                     abort(404, "Open a workspace before editing.")
+                self.active.extensions["check_review_database"]()
                 catalog = self.active.extensions["catalog"]
                 edit = WorkspaceEdit.open(catalog, request.args.get("case"), self.state, request.args.get("return"))
                 self.clear_setup()
@@ -961,7 +972,8 @@ class WorkspaceBuilder:
                 self.require_session()
                 if self.scan and self.scan["state"] in {"running", "cancelling"}:
                     abort(409, "Wait for discovery to finish or cancel it.")
-                self.scan = {"root":str(root), "state":"running", "examined":0, "folders":0, "files":0}
+                self.scan = {"id":secrets.token_urlsafe(18), "root":str(root), "state":"running",
+                             "examined":0, "folders":0, "files":0}
                 self.stop = Event()
                 Thread(target=self.scan_worker, args=(root, self.stop, self.scan), daemon=True, name="voxelqc-discovery").start()
                 return jsonify(self.scan)
@@ -976,16 +988,24 @@ class WorkspaceBuilder:
             headers = table_headers(root, filename)
             return jsonify(headers=headers, suggested=suggest_identifiers(headers))
 
+        def check_discovery():
+            self.require_session()
+            # Setup tabs share the builder, but a late poll or cancellation
+            # must not act on a replacement scan, even for the same folder.
+            expected = request.headers.get("X-VoxelQC-Discovery")
+            if expected is not None and self.scan and expected != self.scan["id"]:
+                abort(409, "Discovery was replaced in another tab. Select your folder and find files again.")
+
         @app.get("/api/builder/discovery")
         def scan_status():
             with self.lock:
-                self.require_session()
+                check_discovery()
                 return jsonify(self.scan or {"state":"idle"})
 
         @app.post("/api/builder/discovery/cancel")
         def scan_cancel():
             with self.lock:
-                self.require_session()
+                check_discovery()
                 if self.scan and self.scan["state"] == "running":
                     self.stop.set()
                     self.scan["state"] = "cancelling"

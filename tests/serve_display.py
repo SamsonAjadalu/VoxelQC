@@ -78,6 +78,14 @@ def fixtures(root):
     save("brain", anatomy)
     save("mask", (inside & (x > 10) & (x < 54) & (y > 9) & (y < 39) & (z > 6) & (z < 34)).astype(np.uint8))
     task("Brain", "brain", **limits)
+    # NIfTI-1 stores the slope as float32. 100 * float32(.01) is below
+    # one in physical units but rounds to one in a float32 display texture.
+    shell = np.where(core, 200, np.where(inside, 100, 0)).astype(np.int16)
+    save("exact", shell / 100)
+    save("scaled", shell, scaling=(.01, 0))
+    save("series", np.stack([shell, shell + (shell == 100)], axis=-1), scaling=(.01, 0))
+    for name in ("exact", "scaled", "series"):
+        task("Cutoff " + name, "brain", name, vmin=1, vmax=2, **limits)
     block = np.maximum.reduce([np.abs(x-32), np.abs(y-24), np.abs(z-20)])
     save("tissue", np.where(block <= 9, np.where(x < 30, 140, 220), 70).astype(np.int16))
     save("cube", (block <= 15).astype(np.uint8))

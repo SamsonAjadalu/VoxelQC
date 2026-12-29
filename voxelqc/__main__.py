@@ -38,10 +38,11 @@ def main():
     if args.demo and (args.config is not None or args.root is not None):
         parser.error("--demo uses its bundled workspace and asset directory")
     if args.config is not None and args.config.suffix.lower() in {".yaml", ".yml"}:
+        from .catalog import resolve_path
         from .remote_config import remote_settings
         from .workspace_yaml import mapping, yaml_document
         try:
-            source = args.config.resolve(strict=True)
+            source = resolve_path(args.config.resolve(strict=True))
             document = mapping(yaml_document(source), "workspace")
             remote = remote_settings(document.get("remote"))
         except (OSError, ValueError) as exc:
@@ -49,11 +50,15 @@ def main():
         if remote is not None:
             if args.state is not None or args.cache is not None:
                 parser.error("remote workspaces use remote.work_dir for review state and cache")
-            from .remote import RemoteError, launch_remote
+            from .remote import RemoteError, launch_remote, recovery_command
             try:
-                command = sys.argv
+                program = [sys.argv[0]]
                 if Path(sys.argv[0]).name == "__main__.py":
-                    command = [sys.executable, "-m", "voxelqc", *sys.argv[1:]]
+                    program = [sys.executable, "-m", "voxelqc"]
+                # A shortcut can move while the session runs. Pin the recovery
+                # command to the document we read, leaving cluster paths alone.
+                command = [*program, *sys.argv[1:]] if args.config == source else recovery_command(
+                    source, args.root, args.port, program)
                 launch_remote(remote, document, source, root=args.root, port=args.port, command=command)
             except (OSError, ValueError, RemoteError, subprocess.SubprocessError) as exc:
                 parser.exit(2, f"VoxelQC: {exc}\n")

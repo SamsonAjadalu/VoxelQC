@@ -22,8 +22,9 @@ import yaml
 
 from .catalog import resolve_path
 from .config import read_workspace_options
-from .remote_config import remote_document
+from .remote_config import remote_document, remote_settings
 from .remote_transport import TLSRelay, check_viewer, client_tls, loopback_listener, make_credentials
+from .workspace_yaml import mapping, yaml_document
 
 
 class RemoteError(RuntimeError):
@@ -152,7 +153,8 @@ class RemoteLayout:
         self.job_name = "voxelqc-" + self.session_id[:20]
         self.base = home / ".local/share/voxelqc/remote"
         self.environment = self.base / "environments" / version
-        identity = sha(str(resolve_path(source)) + "\n" + dataset)[:24]
+        self.source = resolve_path(source)
+        identity = sha(str(self.source) + "\n" + dataset)[:24]
         # The staged YAML and its permanent copy must share a filesystem for atomic linking.
         self.work_dir = PurePosixPath(work_dir)
         self.private = self.work_dir / ".voxelqc"
@@ -644,22 +646,53 @@ async def serve_session(ssh, layout, job, details, listener, tunnel_port, contex
         await monitor_session(ssh, layout, job)
 
 
-def launch_remote(settings, document, source, *, root=None, port=None, ask=input, command=None):
-    source = source.resolve()
+def recovery_command(source, root, port, program=("voxelqc",)):
+    command = [*program, str(source)]
+    if root is not None:
+        command.extend(["--root", str(root)])
+    if port is not None:
+        command.extend(["--port", str(port)])
+    return command
+
+
+def staged_workspace(document, root):
     backend = remote_document(document, root)
     # Keep the exact spelling to select legacy histories, but give equivalent
     # roots the same staged config path (part of the saved queue's identity).
     dataset = backend["dataset"]["root"]
     backend["dataset"]["root"] = str(PurePosixPath(dataset))
-    contents = yaml.safe_dump(backend, sort_keys=False, allow_unicode=True)
+    return dataset, yaml.safe_dump(backend, sort_keys=False, allow_unicode=True)
+
+
+def recovery_instruction(source, command, settings, root, staged):
+    try:
+        unchanged = resolve_path(source) == source and source.is_file()
+        if unchanged:
+            # An editor can replace a regular YAML file without changing its
+            # path. Compare the effective launch, including any CLI root override.
+            current = mapping(yaml_document(source), "workspace")
+            unchanged = (remote_settings(current.get("remote")) == settings
+                         and staged_workspace(current, root) == staged)
+    except (OSError, ValueError, RecursionError, yaml.YAMLError):
+        unchanged = False
+    if not unchanged:
+        return f"Restore the original workspace YAML at {source} before relaunching."
+    if source.suffix.lower() not in {".yaml", ".yml"}:
+        return f"Use a .yaml or .yml shortcut pointing to the original workspace {source}."
+    return f"From the same local directory, run\n  {shlex.join(command)}"
+
+
+def launch_remote(settings, document, source, *, root=None, port=None, ask=input, command=None):
+    # The CLI pins the path before parsing the document. Never substitute a
+    # newer target for that path, even if it changed before SSH started.
+    if command is None:
+        source = resolve_path(source)
+        command = recovery_command(source, root, port)
+    elif resolve_path(source) != source:
+        raise RemoteError(f"The workspace path changed after opening the YAML. Restore the original path: {source}")
+    dataset, contents = staged_workspace(document, root)
     if not shutil.which("ssh") or not shutil.which("openssl"):
         raise RemoteError("Remote workspaces require the OpenSSH and OpenSSL command-line tools.")
-    if command is None:
-        command = ["voxelqc", str(source)]
-        if root is not None:
-            command.extend(["--root", str(root)])
-        if port is not None:
-            command.extend(["--port", str(port)])
     port = settings.local_port if port is None else port
     with stop_signals(), tempfile.TemporaryDirectory(prefix="vq-remote-", dir="/tmp") as folder, loopback_listener(port) as listener:
         local = Path(folder)
@@ -675,6 +708,8 @@ def launch_remote(settings, document, source, *, root=None, port=None, ask=input
             ssh.start()
             home, user = remote_identity(ssh)
             layout = workspace_layout(ssh, home, settings, source, dataset, contents)
+            if layout.source != source:
+                raise RemoteError(f"The workspace path changed during sign-in. Restore the original path: {source}")
             print(f"Remote review state: {layout.state}", flush=True)
             if not ensure_environment(ssh, settings, layout, ask):
                 return
@@ -696,7 +731,7 @@ def launch_remote(settings, document, source, *, root=None, port=None, ask=input
             raise RemoteError(
                 f"{exc}\nCopy pending notes before closing any open viewer tab.\n"
                 f"Reopen the same YAML with dataset root {dataset} and remote.work_dir {layout.work_dir}.\n"
-                f"From the same local directory, run\n  {shlex.join(command)}\n"
+                f"{recovery_instruction(source, command, settings, root, (dataset, contents))}\n"
                 "Use the new browser link. Only reviews that reached the server can be restored."
             ) from exc
         finally:

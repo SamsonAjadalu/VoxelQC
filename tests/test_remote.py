@@ -643,6 +643,182 @@ def test_session_recovery_distinguishes_contact_loss_and_confirmed_timeout(
     assert "Copy pending notes" in error and "Only reviews that reached the server" in error
 
 
+@pytest.mark.parametrize("directory", [False, True])
+@pytest.mark.parametrize("invocation", ["console", "module", "root_equals"])
+def test_recovery_command_reopens_original_history_after_shortcut_moves(
+        tmp_path, fake_launcher, monkeypatch, capsys, directory, invocation):
+    cluster, served = fake_launcher
+    cluster.installed = True
+    for folder in ("reviewer's first", "second"):
+        (tmp_path / folder).mkdir()
+        (tmp_path / folder / "study.yaml").write_text(yaml.safe_dump(workspace()))
+    original = tmp_path / "reviewer's first/study.yaml"
+    other = tmp_path / "second/study.yaml"
+    shortcut = tmp_path / ("current" if directory else "current.yaml")
+    shortcut.symlink_to(original.parent if directory else original)
+    monkeypatch.chdir(tmp_path)
+    alias = "current/study.yaml" if directory else "current.yaml"
+    root = "/project/reviewer's scans/"
+    command = ["voxelqc", alias, "--port", "0"]
+    if invocation == "module":
+        command = ["/checkout/voxelqc/__main__.py", "--root", root, "--port", "0", alias]
+    elif invocation == "root_equals":
+        command = ["voxelqc", "--root=" + root, "--port=0", "--", alias]
+
+    async def disconnect(ssh, layout, *args):
+        served.append(layout)
+        if len(served) == 1:
+            shortcut.unlink()
+            shortcut.symlink_to(other.parent if directory else other)
+            raise remote.RemoteError("SSH disconnected")
+
+    monkeypatch.setattr(remote, "serve_session", disconnect)
+    monkeypatch.setattr(sys, "argv", command)
+    with pytest.raises(SystemExit) as stopped:
+        cli.main()
+    assert stopped.value.code == 2
+    error = capsys.readouterr().err
+    retry = shlex.split(error.split("From the same local directory, run\n  ")[1].splitlines()[0])
+    if invocation == "module":
+        assert retry[:3] == [sys.executable, "-m", "voxelqc"]
+        retry = [command[0], *retry[3:]]
+    else:
+        assert retry[0] == "voxelqc"
+    monkeypatch.setattr(sys, "argv", retry)
+    cli.main()
+    monkeypatch.setattr(sys, "argv", command)
+    cli.main()
+    first, recovered, redirected = served
+    assert recovered.state == first.state != redirected.state
+    assert recovered.config == first.config
+    assert str(original) in retry
+    assert "--port" in retry and retry[retry.index("--port") + 1] == "0"
+    if invocation != "console":
+        assert "--root" in retry and retry[retry.index("--root") + 1] == root
+
+
+@pytest.mark.parametrize("redirect", [False, True])
+def test_no_misdirected_recovery_command_when_original_cannot_be_launched(
+        tmp_path, fake_launcher, monkeypatch, capsys, redirect):
+    cluster, _ = fake_launcher
+    cluster.installed = True
+    source = tmp_path / ("first.yaml" if redirect else "first.config")
+    source.write_text(yaml.safe_dump(workspace()))
+    shortcut = tmp_path / "current.yaml"
+    shortcut.symlink_to(source)
+
+    async def disconnect(*args):
+        if redirect:
+            source.rename(tmp_path / "original.yaml")
+            other = tmp_path / "second.yaml"
+            other.write_text(yaml.safe_dump(workspace()))
+            source.symlink_to(other)
+        else:
+            shortcut.unlink()
+        raise remote.RemoteError("SSH disconnected")
+
+    monkeypatch.setattr(remote, "serve_session", disconnect)
+    monkeypatch.setattr(sys, "argv", ["voxelqc", str(shortcut)])
+    with pytest.raises(SystemExit) as stopped:
+        cli.main()
+    assert stopped.value.code == 2
+    error = capsys.readouterr().err
+    assert "SSH disconnected" in error and str(source) in error
+    assert "From the same local directory, run" not in error
+    assert cluster.connections[-1].closed and not cluster.queued
+
+
+@pytest.mark.parametrize("edit", ["work_dir", "host", "disabled", "root", "task", "malformed", "missing",
+                                  "formatting", "overridden_root"])
+def test_recovery_after_replacing_yaml_at_the_same_path(
+        tmp_path, fake_launcher, monkeypatch, capsys, edit):
+    cluster, served = fake_launcher
+    cluster.installed = True
+    source = tmp_path / "study.yaml"
+    document = workspace()
+    source.write_text(yaml.safe_dump(document))
+    command = ["voxelqc", str(source)]
+    if edit == "overridden_root":
+        command.extend(["--root", "/project/override/"])
+
+    async def disconnect(connection, layout, *args):
+        served.append(layout)
+        if len(served) > 1:
+            return
+        if edit == "work_dir":
+            document["remote"]["work_dir"] = "/scratch/another"
+        elif edit == "host":
+            document["remote"]["host"] = "other-cluster"
+        elif edit == "disabled":
+            document["remote"] = False
+        elif edit in {"root", "overridden_root"}:
+            document["dataset"]["root"] = "/project/another"
+        elif edit == "task":
+            document["tasks"]["Second review"] = document["tasks"].pop("Review")
+        if edit == "missing":
+            source.unlink()
+        else:
+            replacement = tmp_path / "new.yaml"
+            replacement.write_text("remote: [" if edit == "malformed" else
+                                   "# Edited\n" + yaml.safe_dump(document, default_flow_style=True))
+            replacement.replace(source)
+        raise remote.RemoteError("SSH disconnected")
+
+    monkeypatch.setattr(remote, "serve_session", disconnect)
+    monkeypatch.setattr(sys, "argv", command)
+    with pytest.raises(SystemExit) as stopped:
+        cli.main()
+    assert stopped.value.code == 2
+    error = capsys.readouterr().err
+    assert "SSH disconnected" in error and "Copy pending notes" in error
+    assert cluster.connections[-1].closed and not cluster.queued
+    marker = "From the same local directory, run\n  "
+    if edit in {"formatting", "overridden_root"}:
+        retry = shlex.split(error.split(marker)[1].splitlines()[0])
+        monkeypatch.setattr(sys, "argv", retry)
+        cli.main()
+        first, recovered = served
+        assert (first.state, first.config) == (recovered.state, recovered.config)
+    else:
+        assert marker not in error
+        assert "Restore the original workspace" in error and str(source) in error
+
+
+@pytest.mark.parametrize("timing", ["after_parsing", "during_sign_in"])
+def test_direct_path_redirected_at_launch_cannot_select_another_history(
+        tmp_path, fake_launcher, monkeypatch, capsys, timing):
+    from voxelqc import workspace_yaml
+
+    cluster, served = fake_launcher
+    cluster.installed = True
+    first, second = tmp_path / "first.yaml", tmp_path / "second.yaml"
+    for path in (first, second):
+        path.write_text(yaml.safe_dump(workspace()))
+
+    def redirect():
+        first.rename(tmp_path / "original.yaml")
+        first.symlink_to(second)
+
+    parse = workspace_yaml.yaml_document
+
+    def read_then_redirect(path):
+        data = parse(path)
+        if path == first:
+            redirect()
+        return data
+
+    if timing == "after_parsing":
+        monkeypatch.setattr(workspace_yaml, "yaml_document", read_then_redirect)
+    else:
+        monkeypatch.setattr(FakeConnection, "start", lambda self: redirect())
+    monkeypatch.setattr(sys, "argv", ["voxelqc", str(first)])
+    with pytest.raises(SystemExit) as stopped:
+        cli.main()
+    assert stopped.value.code == 2 and "workspace path changed" in capsys.readouterr().err
+    assert not served and all(ssh.closed for ssh in cluster.connections)
+    assert not any(cmd[0] == "shell" and "sbatch" in cmd[1] for cmd in cluster.commands)
+
+
 def test_unreadable_remote_diagnostics_keep_terminal_status_and_cleanup(tmp_path, monkeypatch):
     connection = remote.SSHConnection("test.invalid", tmp_path / "socket")
     layout = remote.RemoteLayout(tmp_path, "1.0", tmp_path / "w.yaml", "/data", "yaml",

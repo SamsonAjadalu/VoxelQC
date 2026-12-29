@@ -111,6 +111,31 @@ test("18 checked images page through healthy Interactive canvases and all remain
   }
 });
 
+test("the grid pager stays under the pointer when the required image finishes loading", async ({ page, request }) => {
+  const { tasks } = await (await request.get("/api/workspace")).json();
+  const { id } = tasks.find(task => task.name === gridTask).cases[0];
+  const started = Promise.withResolvers(), release = Promise.withResolvers();
+  await page.route("**/api/assets/*/layer01.nii.gz", async route => {
+    started.resolve();
+    await release.promise;
+    await route.continue();
+  });
+  await page.goto(`/?case=${id}`);
+  await started.promise;
+  const next = button(page, "Next images");
+  const notice = page.locator("#review-readiness");
+  await expect(notice).toBeVisible();
+  await next.hover();
+  const top = (await next.boundingBox()).y;
+  await page.mouse.down();
+  release.resolve();
+  await expect(button(page, "Pass")).toBeEnabled();
+  await expect(notice).toBeHidden();
+  expect.soft((await next.boundingBox()).y).toBe(top);
+  await page.mouse.up();
+  await expectLivePage(page, "7–12");
+});
+
 test("a lost WebGL context can be retried without replacing the other grid panes", async ({ page }) => {
   await page.goto("/");
   await page.locator("#task").selectOption(gridTask);

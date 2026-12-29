@@ -14,11 +14,14 @@ const suggestionsWithNames = new WeakSet();
 const reservedNames = new Set();
 let legacyMetadata;
 let current, chosenRoot, browsedRoot, parentFolder, suggestions = [], discovered = [], scanTimer;
+// Resume this history entry's scan on reload, never another tab's latest scan.
+let discoveryId = history.state?.discoveryId;
 let browseRevision = 0, scanRevision = 0;
 let nextId = 0, preview, revision = 0, page = 0, pageRequest = 0, previewing = false, previousSavePath;
 
-async function api(path, body) {
+async function api(path, body, scanId) {
   const options = {headers:{"X-VoxelQC-Builder":token}};
+  if (scanId) options.headers["X-VoxelQC-Discovery"] = scanId;
   if (body !== undefined) {
     options.method = "POST";
     options.headers["Content-Type"] = "application/json";
@@ -120,7 +123,7 @@ function pollScan(attempt) {
   clearTimeout(scanTimer);
   scanTimer = setTimeout(async () => {
     try {
-      const result = await api("discovery");
+      const result = await api("discovery", undefined, discoveryId);
       if (attempt !== scanRevision) return;
       if (displayScan(result)) pollScan(attempt);
     } catch (error) {
@@ -138,7 +141,10 @@ $("find-files").onclick = async () => {
   try {
     warnings("scan-warnings", []);
     const result = await api("discovery", {root:$("folder-path").value});
-    if (attempt === scanRevision && displayScan(result)) pollScan(attempt);
+    if (attempt !== scanRevision) return;
+    discoveryId = result.id;
+    history.replaceState({...history.state, discoveryId}, "");
+    if (displayScan(result)) pollScan(attempt);
   } catch (error) {
     if (attempt !== scanRevision) return;
     status("scan-status", error.message);
@@ -150,11 +156,16 @@ $("cancel-scan").onclick = async () => {
   clearTimeout(scanTimer);
   $("cancel-scan").disabled = true;
   try {
-    const result = await api("discovery/cancel", {});
+    const result = await api("discovery/cancel", {}, discoveryId);
     if (attempt === scanRevision && displayScan(result)) pollScan(attempt);
   } catch (error) {
     if (attempt !== scanRevision) return;
     status("scan-status", error.message);
+    if (error.status === 409) {
+      $("find-files").disabled = false;
+      $("cancel-scan").hidden = true;
+      return;
+    }
     $("cancel-scan").disabled = false;
     pollScan(attempt);
   }
@@ -226,7 +237,13 @@ function labelFor(path) {
 function addFile(kind, path = "") {
   const key = String(++nextId);
   const row = {key, kind, path, name:path ? labelFor(path) : kind === "image" ? "MRI image" : "Figure"};
-  if (path) {
+  if (!path) {
+    // Manual paths have no filename yet. Reserve existing labels as displayed
+    // and number only the new default, leaving user-entered names intact.
+    const names = new Set(current.files.map(file => file.name.trim().replace(/\s+/g, " ")));
+    const base = row.name;
+    for (let number = 2; names.has(row.name); number++) row.name = base + " " + number;
+  } else {
     // Disambiguate generated labels only. Existing and hand-edited names
     // retain their exact spelling, as do the image keys used by ratings.
     const matches = current.files.filter(file => file.name === row.name);
@@ -747,12 +764,16 @@ async function loadDraft() {
 }
 
 if (!editing || await loadDraft()) {
-  await browse($("folder-path").value);
-  const initialScan = scanRevision;
-  try {
-    const result = await api("discovery");
-    if (initialScan === scanRevision && displayScan(result)) pollScan(initialScan);
-  } catch (error) {
-    if (initialScan === scanRevision) status("scan-status", error.message);
+  if (discoveryId && !editing) {
+    try {
+      const result = await api("discovery", undefined, discoveryId);
+      if (!scanRevision && !browseRevision) {
+        if (result.root) $("folder-path").value = result.root;
+        if (displayScan(result)) pollScan(scanRevision);
+      }
+    } catch (error) {
+      if (!scanRevision) status("scan-status", error.message);
+    }
   }
+  if (!browseRevision) await browse($("folder-path").value);
 }

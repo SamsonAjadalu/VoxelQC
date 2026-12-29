@@ -150,6 +150,8 @@ main > :is(.case-reserve, .hold-space):is(:empty, [hidden]) { display: block !im
     inset-block: 0; inset-inline-start: var(--pane-split); width: .65rem; }
 }
 .image-frame { min-width: 0; border: 1px solid var(--edge); border-radius: .5rem; background: #000; }
+/* Keep the pager in place when the required image loads or leaves the page. */
+#review-readiness[hidden]:has(~ #viewer > .grid-pages) { display: block !important; visibility: hidden; }
 .grid-pages { margin-bottom: .5rem; }
 .image-frame > figcaption, .image-frame h3 { padding: .4rem .65rem; background: var(--surface); border-radius: .5rem .5rem 0 0; font-size: .88rem; }
 .image-frame > figcaption:first-child { display: flex; justify-content: space-between; align-items: center; gap: .4rem; min-height: 2.35rem; }

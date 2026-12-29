@@ -128,13 +128,29 @@ export function holdCaseViewport(viewer, preferredPane) {
 }
 
 const imageTrackers = new WeakMap();
+
+// Save the same image-space target used during a live resize. In a linked
+// pair the narrower pane may be temporarily unable to center that point.
+export function captureImageCenter(scroll) {
+  const tracker = imageTrackers.get(scroll.querySelector("img"));
+  tracker.update();
+  const fraction = axis => Math.max(0, Math.min(1, tracker.center(axis)));
+  return {x:fraction("scrollLeft"), y:fraction("scrollTop")};
+}
+
+export function restoreImageCenter(scroll, center) {
+  const tracker = imageTrackers.get(scroll.querySelector("img"));
+  tracker.align("scrollLeft", center.x);
+  tracker.align("scrollTop", center.y);
+}
+
 export function fitImage(img, zoom) {
   const ratio = img.naturalWidth / img.naturalHeight;
   img.style.width = img.classList.contains("mosaic-raster")
     ? `${zoom * 100}%`
     : `min(${zoom * 100}%, calc(var(--image-pane-height, 62vh) * ${zoom * ratio}))`;
   img.classList.toggle("magnified", zoom > 1);
-  imageTrackers.get(img)?.();
+  imageTrackers.get(img)?.update();
 }
 
 // Scroll offsets are CSS pixels. Keep the inspected point in image coordinates
@@ -161,17 +177,39 @@ export function keepImageCenter(scroll, img, signal, onResize) {
     image > viewport ? (offset + viewport / 2) / image : 0.5;
   let x = center(left, size.width, size.imageWidth);
   let y = center(top, size.height, size.imageHeight);
+  const synced = {scrollLeft:left, scrollTop:top};
+  const tracker = {update, synced, align, center:axis => axis === "scrollLeft" ? x : y};
+
+  // Keep the requested image location even when the current pane is too
+  // small to center it. A later resize can make the position reachable.
+  function align(axis, position) {
+    if (axis === "scrollLeft") {
+      x = position;
+      scroll.scrollLeft = Math.round(x * size.imageWidth - size.width / 2);
+      left = scroll.scrollLeft;
+    } else {
+      y = position;
+      scroll.scrollTop = Math.round(y * size.imageHeight - size.height / 2);
+      top = scroll.scrollTop;
+    }
+    synced[axis] = scroll[axis];
+  }
 
   function update() {
-    const priorLeft = scroll.scrollLeft;
+    // Removing the width hold can shrink both dimensions and clamp a
+    // brand-new pan before its scroll event is delivered.
+    const priorLeft = scroll.scrollLeft, priorTop = scroll.scrollTop;
     const layout = size.zoomWidth !== img.style.width || size.width !== scroll.clientWidth ||
       size.height !== scroll.clientHeight;
     if (layout) img.style.minWidth = "";
     const next = measure();
     if (layout) holdWidth();
     if (!next.imageWidth || !next.imageHeight) return;
-    if (next.zoomWidth !== size.zoomWidth) {
-      // Magnification is an explicit action. Keep its normal starting position.
+    // Zoom normally keeps pixel offsets. Unequal linked panes can clamp
+    // different edges, so treat their zoom as a resize of the shared view.
+    const peer = tracker.peer;
+    if (next.zoomWidth !== size.zoomWidth && (!peer ||
+        (peer.clientWidth === next.width && peer.clientHeight === next.height))) {
       x = center(scroll.scrollLeft, next.width, next.imageWidth);
       y = center(scroll.scrollTop, next.height, next.imageHeight);
     } else if (next.width !== size.width || next.height !== size.height ||
@@ -180,8 +218,8 @@ export function keepImageCenter(scroll, img, signal, onResize) {
       // offsets the browser merely clamped to the new scrollable area.
       if (priorLeft !== Math.min(left, Math.max(0, size.imageWidth - next.width)))
         x = center(priorLeft, size.width, size.imageWidth);
-      if (scroll.scrollTop !== Math.min(top, scroll.scrollHeight - next.height))
-        y = center(scroll.scrollTop, size.height, size.imageHeight);
+      if (priorTop !== Math.min(top, Math.max(0, size.imageHeight - next.height)))
+        y = center(priorTop, size.height, size.imageHeight);
       scroll.scrollTo(Math.round(x * next.imageWidth - next.width / 2),
         Math.round(y * next.imageHeight - next.height / 2));
     } else {
@@ -189,6 +227,10 @@ export function keepImageCenter(scroll, img, signal, onResize) {
       if (scroll.scrollLeft !== left) x = center(scroll.scrollLeft, next.width, next.imageWidth);
       if (scroll.scrollTop !== top) y = center(scroll.scrollTop, next.height, next.imageHeight);
     }
+    // A resize can queue scroll events on both panes. If an axis had no
+    // pending pan, its recentered offset isn't input to mirror to the peer.
+    if (synced.scrollLeft === priorLeft) synced.scrollLeft = scroll.scrollLeft;
+    if (synced.scrollTop === priorTop) synced.scrollTop = scroll.scrollTop;
     size = next;
     onResize?.(next);
     left = scroll.scrollLeft;
@@ -198,50 +240,39 @@ export function keepImageCenter(scroll, img, signal, onResize) {
   observer.observe(scroll);
   observer.observe(img);
   onResize?.(size);
-  imageTrackers.set(img, update);
+  imageTrackers.set(img, tracker);
   scroll.addEventListener("scroll", update, {signal});
   signal.addEventListener("abort", () => observer.disconnect(), {once:true});
 }
 
-// Both linked mosaics show the same slice rows. Preserve their relative
-// scroll positions if window size or display scaling rounds them differently.
+// The same position in a scroll range can correspond to different slices
+// when panes have different widths. Link their centers in image coordinates.
 export function linkMosaicScroll(first, second, secondStart, signal) {
-  const axes = [
-    ["scrollLeft", "scrollWidth", "clientWidth"],
-    ["scrollTop", "scrollHeight", "clientHeight"],
-  ];
-  function followAxis(source, target, [offset, extent, viewport]) {
-    const from = source[extent] - source[viewport];
-    const to = target[extent] - target[viewport];
-    if (from <= 0 || to <= 0) return;
-    const next = Math.round(source[offset] * to / from);
-    if (Math.abs(target[offset] - next) > 1) target[offset] = next;
-  }
-  // The later pane can move after restoring its position but before the browser
-  // dispatches its scroll event. Preserve that movement when the link starts.
+  const axes = ["scrollLeft", "scrollTop"];
+  const a = imageTrackers.get(first.querySelector("img"));
+  const b = imageTrackers.get(second.querySelector("img"));
+  a.peer = second;
+  b.peer = first;
+  a.update();
+  b.update();
+  // A pan on the last pane to load may precede its first scroll event.
   for (const axis of axes) {
-    if (second[axis[0]] !== secondStart[axis[0]]) followAxis(second, first, axis);
-    else followAxis(first, second, axis);
+    if (second[axis] !== secondStart[axis]) a.align(axis, b.center(axis));
+    else b.align(axis, a.center(axis));
+    a.synced[axis] = first[axis];
+    b.synced[axis] = second[axis];
   }
-  let startingPositions = new Map([first, second].map(pane => [
-    pane, {scrollLeft:pane.scrollLeft, scrollTop:pane.scrollTop},
-  ]));
-  const firstPaint = requestAnimationFrame(() => { startingPositions = undefined; });
-  signal.addEventListener("abort", () => cancelAnimationFrame(firstPaint), {once:true});
-  function follow(source, target) {
-    const sourcePosition = startingPositions?.get(source), targetPosition = startingPositions?.get(target);
+  function follow(pane, source, target) {
+    // The peer's ResizeObserver may still be pending.
+    target.update();
     for (const axis of axes) {
-      const [offset] = axis;
-      // A still-queued restore or mirror event cannot become a new scroll.
-      if (sourcePosition && source[offset] === sourcePosition[offset]) continue;
-      if (sourcePosition) sourcePosition[offset] = source[offset];
-      const before = target[offset];
-      followAxis(source, target, axis);
-      if (targetPosition && target[offset] !== before) targetPosition[offset] = target[offset];
+      if (pane[axis] === source.synced[axis]) continue;
+      source.synced[axis] = pane[axis];
+      target.align(axis, source.center(axis));
     }
   }
-  first.addEventListener("scroll", () => follow(first, second), {signal});
-  second.addEventListener("scroll", () => follow(second, first), {signal});
+  first.addEventListener("scroll", () => follow(first, a, b), {signal});
+  second.addEventListener("scroll", () => follow(second, b, a), {signal});
 }
 
 // When side-by-side panes become stacked, the focused second scan can move

@@ -1,6 +1,6 @@
 const {test, expect} = require("@playwright/test");
 const {spawn} = require("node:child_process");
-const {mkdtempSync, rmSync, readFileSync, writeFileSync} = require("node:fs");
+const {mkdtempSync, rmSync, readFileSync, realpathSync, writeFileSync} = require("node:fs");
 const {tmpdir} = require("node:os");
 const {join} = require("node:path");
 const {once} = require("node:events");
@@ -483,12 +483,130 @@ async function roleWorkspace(page, mode, run) {
   try {
     const url = await start(["tests/serve_roles.py", root, mode]);
     await page.goto(url);
-    await run(url);
+    await run(url, root);
   } finally {
     await stop();
     rmSync(root, {recursive:true, force:true});
   }
 }
+
+test("a late discovery poll cannot switch the dataset to another setup tab's folder", async ({page}) => {
+  await roleWorkspace(page, "new", async (url, root) => {
+    const other = await page.context().newPage();
+    const waiting = Promise.withResolvers(), release = Promise.withResolvers();
+    const pattern = "**/api/builder/discovery";
+    const find = page.locator("#find-files");
+    const first = realpathSync(join(root, "raw")), second = realpathSync(join(root, "processed"));
+    await other.goto(url);
+    // Let the first scan finish on the server, but send the tab's actual
+    // status request only after the second tab has started its own scan.
+    const delay = async route => {
+      if (route.request().method() === "GET") {
+        const response = await route.fetch();
+        if ((await response.json()).state !== "done") return route.fulfill({response});
+        waiting.resolve();
+        await release.promise;
+      }
+      await route.continue();
+    };
+    await page.route(pattern, delay);
+    try {
+      await page.locator("#folder-path").fill(first);
+      await find.click();
+      await waiting.promise;
+      await expect(page.locator("#selected-root")).toHaveText(first);
+      await other.locator("#folder-path").fill(second);
+      await other.locator("#find-files").click();
+      await expect(other.locator("#scan-status")).toContainText("2 supported files");
+      release.resolve();
+      await expect(find).toBeEnabled();
+      await expect(page.locator("#selected-root")).toHaveText(first, {timeout:1000});
+      await expect(page.locator("#scan-status")).toContainText("another tab");
+      await expect(page.locator("#add-suggestion")).toBeDisabled();
+      await other.reload();
+      await expect(other.locator("#selected-root")).toHaveText(second);
+      await expect(other.locator("#folder-path")).toHaveValue(second);
+      await expect(other.locator("#scan-status")).toContainText("2 supported files");
+    } finally {
+      release.resolve();
+      await page.unroute(pattern, delay);
+      await other.close();
+    }
+    await find.click();
+    await expect(page.locator("#scan-status")).toContainText("2 supported files");
+    await page.locator("#add-suggestion").click();
+    await page.locator("#preview-workspace").click();
+    await expect(page.locator("#preview-table")).toContainText("sub-002/T1.nii");
+    await page.locator("#save-workspace").click();
+    await expect(page.locator("#pass-review")).toBeEnabled();
+    expect((await (await page.request.get(url + "/api/workspace")).json()).dataset_root).toBe(first);
+  });
+});
+
+test("manual MRI paths keep distinct names in preview, panels and missing-image notices", async ({page}) => {
+  await roleWorkspace(page, "new", async () => {
+    await page.locator("#find-files").click();
+    for (const [index, source] of ["raw", "processed"].entries()) {
+      await page.getByRole("button", {name:"Add MRI path"}).click();
+      await page.getByLabel(`MRI ${index + 1} path`).fill(source + "/sub-{subject}/T1.nii");
+    }
+    const names = await Promise.all([1, 2].map(i => page.getByLabel(`MRI ${i} name`).inputValue()));
+    expect(names[0]).not.toEqual(names[1]);
+    await page.locator("#preview-workspace").click();
+    const preview = page.locator("#preview-counts");
+    await expect(preview).toContainText("Required for Pass: " + names[0] + " ·");
+    for (const name of names) await expect(preview).toContainText(name + " 2/3 found");
+    await page.locator("#save-workspace").click();
+    // Saving navigates to the viewer. Wait for that document before
+    // evaluating the caption list in a browser execution context.
+    await expect(page.locator("#pass-review")).toBeEnabled();
+    const captions = page.locator("#scan-panes .image-frame > figcaption:first-child");
+    await expect.poll(() => captions.allInnerTexts()).toEqual(names);
+    const next = page.getByRole("button", {name:"Next case", exact:true});
+    await next.click();
+    await expect(page.locator("#view-notice")).toContainText(names[1] + " (Image missing)");
+    await expect.poll(() => captions.allInnerTexts()).toEqual([names[0]]);
+    await expect(page.locator("#pass-review")).toBeEnabled();
+    await next.click();
+    await expect(page.locator("#view-notice")).toContainText(
+      `${names[0]} is unavailable. Showing ${names[1]} as underlay.`);
+    await expect.poll(() => captions.allInnerTexts()).toEqual([names[1]]);
+    await expect(page.getByRole("button", {name:"Export image"})).toBeVisible();
+    await expect(page.locator("#pass-review")).toBeDisabled();
+  });
+});
+
+test("manual figure paths skip an explicitly named figure when assigning defaults", async ({page}) => {
+  await roleWorkspace(page, "new", async (_, root) => {
+    const sources = ["before", "after", "difference"];
+    for (const [index, name] of sources.entries())
+      writeFileSync(join(root, `001-${name}.svg`),
+        `<svg xmlns="http://www.w3.org/2000/svg" width="${10 + index}" height="10"><rect width="10" height="10"/></svg>`);
+    await page.locator("#find-files").click();
+    for (const [index, name] of sources.entries()) {
+      await page.getByRole("button", {name:"Add figure path"}).click();
+      await page.getByLabel(`Figure ${index + 1} path`).fill(`{subject}-${name}.svg`);
+      if (index === 0) await page.getByLabel("Figure 1 name").fill("Figure 2");
+    }
+    const names = await Promise.all([1, 2, 3].map(i => page.getByLabel(`Figure ${i} name`).inputValue()));
+    expect(names[0]).toBe("Figure 2");
+    expect(new Set(names).size).toBe(3);
+    await page.locator("#preview-workspace").click();
+    await page.locator("#save-workspace").click();
+    await page.getByRole("button", {name:"Side by side", exact:true}).click();
+    const first = page.getByLabel("First figure");
+    const second = page.getByLabel("Second figure");
+    await expect(first.locator("option")).toHaveText([names[0], names[2]]);
+    await expect(second.locator("option")).toHaveText([names[1], names[2]]);
+    const figures = () => page.locator("#scan-panes img").evaluateAll(images =>
+      images.map(image => [image.alt, image.naturalWidth]));
+    await expect.poll(figures).toEqual([[names[0], 10], [names[1], 11]]);
+    await expect(page.locator("#pass-review")).toBeEnabled();
+    await first.selectOption({label:names[2]});
+    await expect.poll(figures).toEqual([[names[2], 12], [names[1], 11]]);
+    await expect(page.locator("#pass-review")).toBeDisabled();
+  });
+});
 
 for (const layer of ["raw", "processed"]) {
   test("rechecking keeps required layer " + layer, async ({page}) => {

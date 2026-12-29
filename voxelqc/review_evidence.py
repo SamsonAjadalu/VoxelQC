@@ -98,7 +98,7 @@ def validate_named_evidence(evidence, task, paths):
     common = {"display", "frames", "sources", "mask", "settings", "layers", "zoom"}
     mosaic = isinstance(evidence, dict) and evidence.get("mode") == "mosaic"
     fields = ({"mode", "columns", "offsets", "prepared"} if mosaic else {"positions", "cameras"})
-    optional = {"resampling"} if mosaic else {"appearance", "grid_page", "resampling"}
+    optional = {"resampling", "centers"} if mosaic else {"appearance", "grid_page", "resampling"}
     if not isinstance(evidence, dict) or set(evidence) - optional != common | fields or evidence["mask"] is not False:
         raise ValueError("Invalid saved named image view")
     display = evidence["display"]
@@ -151,10 +151,8 @@ def validate_named_evidence(evidence, task, paths):
         raise ValueError("Invalid saved view layout")
     if mosaic:
         columns = evidence["columns"]
-        offsets = evidence["offsets"]
         if (type(columns) is not int or (columns != 0 and not 2 <= columns <= 10)
-                or evidence["prepared"] != [] or not isinstance(offsets, dict) or offsets.keys() != panes
-                or not all(valid_offset(offset) for offset in offsets.values())):
+                or evidence["prepared"] != [] or not valid_mosaic_pan(evidence, panes)):
             raise ValueError("Invalid saved Mosaic layout")
     else:
         positions, cameras = evidence["positions"], evidence["cameras"]
@@ -213,6 +211,16 @@ def valid_offset(offset):
             all(type(value) in (int, float) and 0 <= value <= 1 for value in offset.values()))
 
 
+def valid_mosaic_pan(evidence, panes):
+    # Older views stored only scroll-range offsets. New views also preserve
+    # the point in each image independently of the original viewport size.
+    def valid(positions):
+        return (isinstance(positions, dict) and positions.keys() == panes
+                and all(valid_offset(point) for point in positions.values()))
+
+    return valid(evidence["offsets"]) and ("centers" not in evidence or valid(evidence["centers"]))
+
+
 def valid_triplet(point):
     return isinstance(point, list) and len(point) == 3 and all(
         type(value) in (int, float) and -1e9 < value < 1e9 for value in point
@@ -239,7 +247,7 @@ def valid_camera(camera):
 
 def validate_mosaic_evidence(evidence, task, paths):
     required = {"mode", "display", "frames", "sources", "mask", "settings", "columns", "zoom", "offsets", "prepared"}
-    if set(evidence) - {"resampling"} != required:
+    if set(evidence) - {"resampling", "centers"} != required:
         raise ValueError("Invalid saved Mosaic view")
     display, sources, frames, settings, offsets, prepared = (
         evidence[key] for key in ("display", "sources", "frames", "settings", "offsets", "prepared")
@@ -252,7 +260,7 @@ def validate_mosaic_evidence(evidence, task, paths):
     columns, zoom = evidence["columns"], evidence["zoom"]
     if type(columns) is not int or (columns != 0 and not 2 <= columns <= 10) or type(zoom) not in (int, float) or not 1 <= zoom <= 4:
         raise ValueError("Invalid saved Mosaic layout")
-    if set(offsets) != panes or not all(valid_offset(offset) for offset in offsets.values()):
+    if not valid_mosaic_pan(evidence, panes):
         raise ValueError("Invalid saved Mosaic pan")
     current = geometry(paths)
     headers = current["headers"]

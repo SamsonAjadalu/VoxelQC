@@ -2,10 +2,11 @@ import csv
 import hashlib
 import io
 import json
+import os
 import re
 import sqlite3
 from collections import defaultdict
-from contextlib import closing
+from contextlib import closing, contextmanager
 from functools import lru_cache, wraps
 from pathlib import Path
 from urllib.parse import urlencode
@@ -383,6 +384,7 @@ def create_catalog_app(catalog, state, cache_dir, *, task_names=None):
     state.mkdir(parents=True, exist_ok=True)
     db = state / "reviews.sqlite"
     with closing(sqlite3.connect(db, timeout=10)) as con:
+        database_file = db.stat()
         # Concurrent launches share this state directory. Lock before
         # inspecting the schema so each upgrade and its backfill run once.
         con.execute("BEGIN IMMEDIATE")
@@ -432,7 +434,27 @@ def create_catalog_app(catalog, state, cache_dir, *, task_names=None):
         con.commit()
     app = Flask(__name__)
     app.config.update(TRUSTED_HOSTS=["127.0.0.1", "localhost", "[::1]"], MAX_CONTENT_LENGTH=65536)
-    app.extensions.update(catalog=catalog, render_cache=cache, metric_jobs=metrics)
+
+    def check_review_database():
+        # Normal saves change the file's timestamps. A replaced database can
+        # have all the same workspace keys, but a different review history.
+        try:
+            if os.path.samestat(database_file, db.stat()):
+                return
+        except FileNotFoundError:
+            pass
+        abort(409, "The review database was moved or replaced. Restart VoxelQC before continuing.")
+
+    @contextmanager
+    def review_connection(timeout=5):
+        check_review_database()
+        # Never recreate a missing database in an active session.
+        with closing(sqlite3.connect(db.as_uri() + "?mode=rw", uri=True, timeout=timeout)) as con:
+            check_review_database()
+            yield con
+
+    app.extensions.update(catalog=catalog, render_cache=cache, metric_jobs=metrics,
+                          check_review_database=check_review_database)
 
     def assert_current_source():
         if sources_changed():
@@ -463,7 +485,7 @@ def create_catalog_app(catalog, state, cache_dir, *, task_names=None):
                 abort(409, "The review cases changed in another running viewer. Restart this workspace.")
 
     def reviews(require_current=False):
-        with closing(sqlite3.connect(db)) as con:
+        with review_connection() as con:
             if require_current:
                 assert_current_source()
             con.execute("BEGIN")
@@ -486,7 +508,7 @@ def create_catalog_app(catalog, state, cache_dir, *, task_names=None):
             return output
 
     def has_review_history(saved):
-        with closing(sqlite3.connect(db)) as con:
+        with review_connection() as con:
             dataset = (catalog.namespace,)
             if standalone and con.execute("SELECT 1 FROM held_table_reviews WHERE dataset=? LIMIT 1", dataset).fetchone():
                 return True
@@ -810,7 +832,7 @@ def create_catalog_app(catalog, state, cache_dir, *, task_names=None):
                 abort(400, "Invalid review queue request.")
             if not isinstance(body, dict):
                 abort(400, "Invalid review queue request.")
-        with closing(sqlite3.connect(db, timeout=10)) as con, con:
+        with review_connection(timeout=10) as con, con:
             if request.method == "DELETE":
                 if not isinstance(body.get("token"), str) or not body["token"].isascii() or not body["token"]:
                     abort(400, "Specify which saved queue to forget.")
@@ -1119,7 +1141,7 @@ def create_catalog_app(catalog, state, cache_dir, *, task_names=None):
         if "queue_revision" in request.args and not current_queue_case(
                 request.args.get("queue_task") or None, request.args["queue_revision"], id):
             abort(409, "The queued scan or table changed. Return to Group QC to build a new review queue.")
-        with closing(sqlite3.connect(db)) as con:
+        with review_connection() as con:
             con.execute("BEGIN")
             assert_current_table(con)
             current = versioned_review(con, id, revision)
@@ -1150,7 +1172,7 @@ def create_catalog_app(catalog, state, cache_dir, *, task_names=None):
             writer.writerow(spreadsheet_row([id, *identity,
                                              revision, status, reason, notes, evidence or "", ratings or ""]))
 
-        with closing(sqlite3.connect(db)) as con:
+        with review_connection() as con:
             con.execute("BEGIN")
             assert_current_table(con)
             identities = {row[0]:row[1:] for row in con.execute(
@@ -1185,8 +1207,10 @@ def create_catalog_app(catalog, state, cache_dir, *, task_names=None):
         response.headers["X-VoxelQC-Review-Generation"] = str(review_generation(con, catalog.namespace))
         return response
 
+    @app.post("/api/review/<id>/dismiss")
     @app.put("/api/review/<id>")
     def review(id):
+        dismissing = request.method == "POST"
         task, paths = case(id)
         # Conditional writes include both the previous and proposed review.
         request.max_content_length = 2 * app.config["MAX_CONTENT_LENGTH"] + 1024
@@ -1194,7 +1218,8 @@ def create_catalog_app(catalog, state, cache_dir, *, task_names=None):
         if task["scope"] != "case" or not isinstance(row, dict):
             abort(400)
         operation = row.get("operation_id")
-        if "operation_id" in row and (not isinstance(operation, str) or not 1 <= len(operation) <= 128):
+        if (dismissing or "operation_id" in row) and (
+                not isinstance(operation, str) or not 1 <= len(operation) <= 128):
             abort(400, "Invalid review operation ID.")
         if "queue_revision" in row and (not isinstance(row["queue_revision"], str)
                                         or not isinstance(row.get("queue_task", ""), str)):
@@ -1222,7 +1247,7 @@ def create_catalog_app(catalog, state, cache_dir, *, task_names=None):
                 abort(400, f"Shorten the review {key} to {REVIEW_NOTE_LIMIT:,} characters or fewer.")
         if row.get("evidence") is not None:
             details["evidence"] = row["evidence"]
-        with closing(sqlite3.connect(db, timeout=10)) as con, con:
+        with review_connection(timeout=10) as con, con:
             # Status-only writes retain the latest flag details under the same lock.
             con.execute("BEGIN IMMEDIATE")
             assert_current_source()
@@ -1232,7 +1257,7 @@ def create_catalog_app(catalog, state, cache_dir, *, task_names=None):
             browser = (request.headers.get("Sec-Fetch-Site") == "same-origin" or
                        (request.referrer or "").startswith(request.host_url))
             binds_decision = row.get("status") == "Passed" or writes_ratings
-            if (browser or binds_decision or supplied_revision is not None) and supplied_revision != revision:
+            if (dismissing or browser or binds_decision or supplied_revision is not None) and supplied_revision != revision:
                 abort(409, "The review inputs changed. Reopen the case to review the current images.")
             if "queue_revision" in row and not current_queue_case(row.get("queue_task") or None, row["queue_revision"], id):
                 abort(409, "The data table changed. Reopen Group QC or leave the queue before saving.")
@@ -1250,9 +1275,21 @@ def create_catalog_app(catalog, state, cache_dir, *, task_names=None):
                     fingerprint = digest((id, revision, json.dumps(row, sort_keys=True)))
                 previous = con.execute("SELECT fingerprint FROM review_operations WHERE dataset=? AND operation=?",
                                        receipt).fetchone()
+                # Serialize Dismiss with the original PUT. If the PUT hasn't
+                # committed, reserve its exact operation so a late delivery
+                # cannot change the review after we report the saved state.
+                dismissed = "dismissed:" + fingerprint
+                if previous and previous[0] not in (fingerprint, dismissed):
+                    abort(409, "This operation ID already belongs to a different review change.")
+                if dismissing:
+                    if not previous:
+                        con.execute("INSERT INTO review_operations VALUES(?,?,?)", (*receipt, dismissed))
+                    return jsonify(committed=previous == (fingerprint,), record=current, revision=revision,
+                                   generation=review_generation(con, catalog.namespace))
+                if previous == (dismissed,):
+                    return jsonify(error="This change was dismissed.", current=current,
+                                   generation=review_generation(con, catalog.namespace)), 409
                 if previous:
-                    if previous != (fingerprint,):
-                        abort(409, "This operation ID already belongs to a different review change.")
                     return confirmed_review(con, current)
             status = row["status"] if writes_review else current["status"]
             desired = {**current, **details, "status": status}

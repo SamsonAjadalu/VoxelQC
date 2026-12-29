@@ -5,6 +5,7 @@ import re
 import shutil
 import sqlite3
 import time
+from contextlib import closing
 from threading import Event
 
 import numpy as np
@@ -482,6 +483,10 @@ def test_discovery_cancel_and_retry(tmp_path, monkeypatch):
     headers = {"X-VoxelQC-Builder":builder.token}
     assert client.post("/api/builder/discovery", json={"root":str(tmp_path)}, headers=headers).status_code == 200
     assert started.wait(5)
+    stale = {**headers, "X-VoxelQC-Discovery":"earlier-scan"}
+    assert client.post("/api/builder/discovery/cancel", json={}, headers=stale).status_code == 409
+    assert client.get("/api/builder/discovery", headers=stale).status_code == 409
+    assert client.get("/api/builder/discovery", headers=headers).json["state"] == "running"
     assert client.post("/api/builder/discovery/cancel", json={}, headers=headers).json["state"] == "cancelling"
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
@@ -548,6 +553,50 @@ def preview_edit(client, headers, draft):
     assert response.status_code == 200, response.text
     assert response.json["can_save"]
     return response.json
+
+
+@pytest.mark.parametrize("when", ["new", "before editor", "after preview"])
+def test_builder_keeps_launched_review_and_cache_roots_when_shortcut_moves(tmp_path, when):
+    root, config = tmp_path / "data", tmp_path / "workspace.yaml"
+    create_dataset(root)
+    first, second, link = tmp_path / "A", tmp_path / "B", tmp_path / "current"
+    first.mkdir()
+    second.mkdir()
+    link.symlink_to(first, target_is_directory=True)
+
+    def switch():
+        link.unlink()
+        link.symlink_to(second, target_is_directory=True)
+
+    if when == "new":
+        builder = WorkspaceBuilder(root, link / "state", link / "cache")
+        client = Client(builder, Response)
+        headers, draft = {"X-VoxelQC-Builder":builder.token}, definitions(root)
+        switch()
+    else:
+        config.write_text(yaml.safe_dump({"dataset":{"root":str(root)}, "tasks":{
+            "Anatomy":{"images":{"raw":{"name":"T1", "path":RAW}}}}}))
+        active = create_app(config, None, link / "state", link / "cache")
+        if when == "before editor":
+            switch()
+        builder = WorkspaceBuilder(root, link / "state", link / "cache", active=active)
+        client = Client(builder, Response)
+        headers, draft = open_editor(client)
+        draft["tasks"][0]["files"][0]["name"] = "Raw T1"
+    preview = preview_edit(client, headers, draft)
+    if when == "after preview":
+        switch()
+    saved = client.post("/api/builder/save", headers=headers, json={"token":preview["token"], "path":str(config)})
+    assert saved.status_code == 200, saved.text
+
+    case = client.get("/api/workspace").json["tasks"][0]["cases"][0]["id"]
+    revision = client.get(f"/api/review/{case}/context").json["revision"]
+    response = client.put(f"/api/review/{case}", json={"status":"Passed", "review_revision":revision})
+    assert response.status_code == 200, response.text
+    assert not list(second.iterdir())
+    assert builder.active.extensions["render_cache"].root == first.resolve() / "cache"
+    reopened = create_app(config, None, first / "state", first / "cache").test_client()
+    assert reopened.get(f"/api/review/{case}/context").json["record"]["status"] == "Passed"
 
 
 def test_edit_round_trip_preserves_advanced_yaml_reviews_and_group_links(editable_workspace):
@@ -1270,3 +1319,28 @@ def test_returning_to_an_earlier_dataset_respects_its_recorded_scale(tmp_path):
     reopened = create_app(config, None, state, cache).test_client()
     assert reopened.get("/api/workspace").json["tasks"][0]["options"]["ratings"][0]["name"] == "Head motion"
     assert next(csv.DictReader(io.StringIO(reopened.get("/api/export.csv").text)))["rating.quality.score"] == "1"
+
+
+@pytest.mark.parametrize("stage", ["before edit", "before preview", "before save"])
+def test_editor_refuses_replacement_review_database(editable_workspace, tmp_path, stage):
+    root, config, _, builder, client = editable_workspace
+    before = config.read_bytes()
+    db = builder.state / "reviews.sqlite"
+    other = tmp_path / "other.sqlite"
+    with closing(sqlite3.connect(db)) as con, closing(sqlite3.connect(other)) as dest:
+        con.backup(dest)
+    if stage != "before edit":
+        headers, draft = open_editor(client)
+        draft["tasks"][0]["files"][0]["name"] = "Changed"
+        if stage == "before save":
+            preview = preview_edit(client, headers, draft)
+    other.replace(db)
+    if stage == "before edit":
+        response = client.get("/workspace/edit")
+    elif stage == "before preview":
+        response = client.post("/api/builder/preview", headers=headers, json=draft)
+    else:
+        response = client.post("/api/builder/save", headers=headers, json={"token":preview["token"]})
+    assert response.status_code == 409
+    assert "database" in response.json["error"]
+    assert config.read_bytes() == before

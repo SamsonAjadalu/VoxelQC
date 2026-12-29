@@ -851,3 +851,240 @@ for (const field of ["notes", "reason"]) {
       expect(await exportedScoreRow(request)).toContain(field === "notes" ? ",Flagged,,Severe," : ",Flagged,Artifact,Local,");
     });
 }
+
+for (const edit of ["Pass", "rating", "note"]) {
+  reviewTest(`Dismiss reconciles a committed ${edit} after a lost reply without resubmitting`,
+    async ({page, scan, request}) => {
+      await scan.update({status:"Flagged", notes:"Before"});
+      await scan.open();
+      let writes = 0;
+      await page.route("**" + scan.url, async route => {
+        writes++;
+        expect((await route.fetch()).status()).toBe(200);
+        await route.abort("connectionreset");
+      });
+      if (edit === "Pass") await button(page, "Pass").click();
+      if (edit === "rating") {
+        await page.locator("#rating-settings summary").click();
+        await page.getByLabel("Confidence", {exact:true}).selectOption({label:"5"});
+      }
+      if (edit === "note") {
+        await page.locator("#flag-settings summary").click();
+        await page.getByLabel("Optional notes").fill("After");
+        await button(page, "Save details").click();
+      }
+      await button(page, "Dismiss").click();
+      await expect(page.locator("#review-errors")).toBeEmpty();
+      const saved = (await scan.context()).record;
+      if (edit === "Pass") {
+        expect(saved.status).toBe("Passed");
+        expect(await exportedScoreRow(request)).toContain(",Passed,");
+        await expect(status(page)).toHaveText("Passed");
+      } else if (edit === "rating") {
+        expect(saved.ratings.confidence.score).toBe(5);
+        await expect(page.getByLabel("Confidence", {exact:true}).locator("option:checked")).toHaveText("5");
+      } else {
+        expect(saved.notes).toBe("After");
+        await expect(page.locator("#csv-status")).not.toContainText("unsaved draft");
+      }
+      expect(writes).toBe(1);
+    });
+}
+
+reviewTest("an offline Dismiss keeps the unconfirmed review actionable until a read succeeds", async ({page, scan}) => {
+  await scan.open();
+  await page.route("**" + scan.url, route => route.abort(), {times:1});
+  await button(page, "Pass").click();
+  await page.route("**" + scan.url + "/dismiss", route => route.abort(), {times:1});
+  await button(page, "Dismiss").click();
+  await expect(page.locator("#review-errors")).toContainText("Could not verify the saved review");
+  await expect(button(page, "Retry save")).toBeEnabled();
+  await button(page, "Dismiss").click();
+  await expect(page.locator("#review-errors")).toBeEmpty();
+  await expect(status(page)).toHaveText("Unreviewed");
+});
+
+reviewTest("a delayed Pass cannot commit after Dismiss finishes", async ({page, scan, request}) => {
+  await scan.update({status:"Flagged", notes:"Keep this"});
+  await scan.open();
+  let body;
+  await page.route("**" + scan.url, route => {
+    body = route.request().postDataJSON();
+    return route.abort("connectionreset");
+  }, {times:1});
+  await button(page, "Pass").click();
+  await button(page, "Dismiss").click();
+  await expect(page.locator("#review-errors")).toBeEmpty();
+  expect((await request.put(scan.url, {data:body})).status()).toBe(409);
+  expect((await scan.context()).record.status).toBe("Flagged");
+  expect(await exportedScoreRow(request)).toContain(",Flagged,,Keep this,");
+  await expect(status(page)).toHaveText("Flagged");
+});
+
+for (const field of ["notes", "reason"]) {
+  reviewTest(`restoring the old ${field} while Dismiss checks a lost save keeps the new draft`,
+    async ({page, scan}) => {
+      await scan.update({status:"Flagged", reason:"Other", notes:"Initial"});
+      await scan.open();
+      await page.locator("#flag-settings summary").click();
+      const notes = page.getByLabel("Optional notes"), reason = page.getByLabel("Flag reason");
+      const edit = original => field === "notes" ? notes.fill(original ? "Initial" : "Severe") :
+        reason.selectOption(original ? "Other" : "");
+      await edit(false);
+      await page.route("**" + scan.url, async route => {
+        expect((await route.fetch()).status()).toBe(200);
+        await route.abort("connectionreset");
+      }, {times:1});
+      await button(page, "Save details").click();
+      await expect(button(page, "Dismiss")).toBeVisible();
+      const pending = Promise.withResolvers();
+      await page.route("**" + scan.url + "/dismiss", async route => {
+        const response = await route.fetch();
+        pending.resolve(() => route.fulfill({response}));
+      }, {times:1});
+      await button(page, "Dismiss").click();
+      const release = await pending.promise;
+      await edit(true);
+      await release();
+      await expect(page.locator("#review-errors")).toBeEmpty();
+      await page.reload();
+      await expect(button(page, "Pass")).toBeEnabled();
+      if (!await notes.isVisible()) await page.locator("#flag-settings summary").click();
+      expect(await (field === "notes" ? notes : reason).inputValue()).toBe(field === "notes" ? "Initial" : "Other");
+      await expect(page.locator("#csv-status")).toContainText("unsaved draft");
+      const write = scan.write();
+      await button(page, "Save details").click();
+      expect((await write).status()).toBe(200);
+      expect((await scan.context()).record[field]).toBe(field === "notes" ? "Initial" : "Other");
+    });
+}
+
+for (const [field, recovery] of [["notes", "Dismiss"], ["reason", "Retry save"], ["notes", "reload"]]) {
+  reviewTest(`a rating preserves reverted ${field} across an interrupted detail save and ${recovery}`,
+    async ({page, scan, request}) => {
+      await scan.update({status:"Flagged", reason:"Other", notes:"Initial"});
+      await scan.open();
+      const notes = page.getByLabel("Optional notes"), reason = page.getByLabel("Flag reason");
+      const edit = restore => field === "notes" ? notes.fill(restore ? "Initial" : "Severe") :
+        reason.selectOption(restore ? "Other" : "");
+      await page.locator("#flag-settings summary").click();
+      await edit(false);
+      let delayed;
+      await page.route("**" + scan.url, async route => {
+        if (recovery === "Retry save") delayed = route.request().postDataJSON();
+        else expect((await route.fetch()).status()).toBe(200);
+        await route.abort("connectionreset");
+      }, {times:1});
+      await button(page, "Save details").click();
+      await expect(button(page, "Dismiss")).toBeVisible();
+      await edit(true);
+      await expect(page.locator("#csv-drafts")).toContainText("unsaved draft");
+      if (recovery === "reload") {
+        await page.reload();
+        await expect(button(page, "Pass")).toBeEnabled();
+      } else await revisit(page);
+      await scan.rate("Partial");
+      // A rating response can contain either the outgoing value or the old
+      // value while the original request is still on its way to the server.
+      expect.soft(await notes.inputValue()).toBe("Initial");
+      expect.soft(await reason.inputValue()).toBe("Other");
+      expect.soft(await page.locator("#csv-drafts").textContent()).toContain("unsaved draft");
+      if (delayed) expect((await request.put(scan.url, {data:delayed})).status()).toBe(200);
+      if (recovery !== "reload") await button(page, recovery).click();
+      await expect(page.locator("#review-errors")).toBeEmpty();
+      await expect(page.locator("#review-pending")).toBeEmpty();
+      await page.reload();
+      await expect(button(page, "Pass")).toBeEnabled();
+      if (!await notes.isVisible()) await page.locator("#flag-settings summary").click();
+      expect(await notes.inputValue()).toBe("Initial");
+      expect(await reason.inputValue()).toBe("Other");
+      const write = scan.write();
+      await button(page, "Save details").click();
+      const reply = await write;
+      expect(reply.request().postDataJSON()[field]).toBe(field === "notes" ? "Initial" : "Other");
+      if (recovery === "reload") {
+        // The lost receipt cannot establish a new baseline across a reload.
+        expect(reply.status()).toBe(409);
+        const confirm = scan.write();
+        await button(page, "Save proposed review").click();
+        expect((await confirm).status()).toBe(200);
+      } else expect(reply.status()).toBe(200);
+      await expect(page.locator("#csv-drafts")).toBeEmpty();
+      expect((await scan.context()).record).toMatchObject({
+        notes:"Initial", reason:"Other", ratings:{coverage:{label:"Partial"}},
+      });
+      expect(await exportedScoreRow(request)).toContain(",Flagged,Other,Initial,");
+    });
+}
+
+for (const edit of ["decision", "rating", "note"]) {
+  for (const timing of edit === "decision" ? ["in flight"] : ["in flight", "after a disconnect"]) {
+    reviewTest(`a superseded ${edit} ${timing} cannot undo a correction after reaching the server late`,
+      async ({page, scan, request}) => {
+        await scan.update({status:edit === "decision" ? "Passed" : "Flagged", notes:"Initial"});
+        await scan.open();
+        const change = async restore => {
+          if (edit === "decision") return button(page, restore ? "Pass" : "Flag").click();
+          if (edit === "note") {
+            const notes = page.getByLabel("Optional notes");
+            if (!await notes.isVisible()) await page.locator("#flag-settings summary").click();
+            await notes.fill(restore ? "Initial" : "Correction");
+            return button(page, "Save details").click();
+          }
+          const coverage = page.getByLabel("Coverage", {exact:true});
+          if (!await coverage.isVisible()) await page.locator("#rating-settings summary").click();
+          await coverage.selectOption(restore ? "" : {label:"Complete"});
+        };
+        const held = Promise.withResolvers();
+        await page.route("**" + scan.url, route => held.resolve(route), {times:1});
+        await change(false);
+        const first = await held.promise;
+        if (timing === "after a disconnect") {
+          await first.abort("connectionreset");
+          await expect(button(page, "Dismiss")).toBeVisible();
+        }
+        const corrected = scan.write();
+        await change(true);
+        if (timing === "in flight") await first.abort("connectionreset");
+        expect((await corrected).status()).toBe(200);
+        await expect(page.locator("#review-pending")).toBeEmpty();
+        const before = (await scan.context()).record;
+        const exported = await exportedScoreRow(request);
+        const late = await request.put(scan.url, {data:first.request().postDataJSON()});
+        expect.soft(late.status()).toBe(409);
+        expect.soft((await scan.context()).record).toEqual(before);
+        expect(await exportedScoreRow(request)).toBe(exported);
+      });
+  }
+}
+
+reviewTest("a lost settlement reply cannot skip the check or send the correction twice", async ({page, scan, request}) => {
+  await scan.open();
+  let lost;
+  await page.route("**" + scan.url, route => {
+    lost = route.request().postDataJSON();
+    return route.abort("connectionreset");
+  }, {times:1});
+  await page.locator("#rating-settings summary").click();
+  const coverage = page.getByLabel("Coverage", {exact:true});
+  await coverage.selectOption({label:"Partial"});
+  await expect(button(page, "Dismiss")).toBeVisible();
+  const writes = [];
+  page.on("request", r => {
+    if (r.url().endsWith(scan.url) && r.method() === "PUT") writes.push(r.postDataJSON().ratings);
+  });
+  await page.route("**" + scan.url + "/dismiss", async route => {
+    const response = await route.fetch();
+    expect(response.status()).toBe(200);
+    expect((await response.json()).committed).toBe(false);
+    await route.abort("connectionreset");
+  }, {times:1});
+  await coverage.selectOption({label:"Complete"});
+  await expect(page.locator("#review-errors")).toContainText("Coverage · Complete");
+  expect(writes).toHaveLength(0);
+  await button(page, "Retry save").click();
+  await expect(page.locator("#review-pending")).toBeEmpty();
+  expect(writes).toEqual([{coverage:{label:"Complete"}}]);
+  expect((await request.put(scan.url, {data:lost})).status()).toBe(409);
+  expect((await scan.context()).record.ratings.coverage).toEqual({label:"Complete"});
+});

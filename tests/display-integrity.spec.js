@@ -257,6 +257,36 @@ test("high label IDs follow the numeric palette when parcels swap", async ({page
   expect((await exported(page)).equals(labels[1])).toBe(true);
 });
 
+test("Darkest compares scaled physical voxels before texture rounding across frames and contrast changes", async ({page}) => {
+  const shell = async (name, value) => {
+    await show(page, "Cutoff " + name);
+    await setCoordinates(page, [16, 24, 20]);
+    await expect(reading(page)).toContainText(" / " + value);
+  };
+  const blue = async () => (await pixels(page, await exported(page), 36)).blue;
+  await shell("exact", "1");
+  expect(await blue()).toBeGreaterThan(1000);
+
+  await shell("series", "0.999999977648");
+  expect(await blue()).toBe(0);
+  await page.getByRole("spinbutton", {name:"Map frame", exact:true}).press("ArrowUp");
+  await expect(reading(page)).toContainText(" / 1.009999");
+  expect(await blue()).toBeGreaterThan(1000);
+
+  await shell("scaled", "0.999999977648");
+  expect.soft((await pixels(page, await canvas(page).screenshot())).blue).toBe(0);
+  expect.soft(await blue()).toBe(0);
+  const darkest = page.getByRole("spinbutton", {name:"Darkest", exact:true});
+  await expect(darkest).toHaveValue("1");
+  for (const value of ["0.99", "1"]) {
+    await darkest.fill(value);
+    await button(page, "Apply settings").click();
+    await expect(darkest).toHaveAttribute("data-initial", value);
+    if (value === "1") expect(await blue()).toBe(0);
+    else expect(await blue()).toBeGreaterThan(1000);
+  }
+});
+
 test("a cropped label ends at its physical boundary even when the edge is active", async ({page}) => {
   await show(page, "Padded");
   const reference = await pixels(page, await exported(page), 36);

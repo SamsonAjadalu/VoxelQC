@@ -172,10 +172,12 @@ function calibratePhysicalWindow(image) {
   }
 }
 
-function exteriorPaddingMask(image) {
-  const {dims, scl_slope:slope, scl_inter:intercept} = image.hdr;
+function exteriorPaddingMask(image, source) {
+  // Classify the original physical samples against the displayed window.
+  // A scaled voxel just below Darkest can round up to it in the GPU texture.
+  const {dims, scl_slope:slope, scl_inter:intercept} = source.hdr;
   const [width, height, depth] = dims.slice(1, 4);
-  const plane = width * height, length = plane * depth, values = image.img;
+  const plane = width * height, length = plane * depth, values = source.img;
   if (values.length !== length) return null;
   // Acquisitions can have finite signal at the edge of the field of view.
   // A positive Darkest value already clips those colors to the palette's
@@ -218,8 +220,8 @@ function exteriorPaddingMask(image) {
   return mask;
 }
 
-function paddingMask(image) {
-  let mask = exteriorPaddingMask(image);
+function paddingMask(image, source) {
+  let mask = exteriorPaddingMask(image, source);
   const {img, nVox3D} = image;
   // Enclosed nonfinite voxels are missing too. A NaN texture lookup can
   // otherwise select either end of the palette depending on the GPU.
@@ -233,9 +235,9 @@ function paddingMask(image) {
   return mask;
 }
 
-function updatePadding(volumes, index, inRender) {
+function updatePadding(volumes, index, source, inRender) {
   const image = volumes[index];
-  const mask = paddingMask(image);
+  const mask = paddingMask(image, source);
   const existing = volumes[image.modulationImage];
   if (existing) {
     existing.img = mask ?? existing.img.fill(1);
@@ -785,7 +787,7 @@ export async function mountVolume(canvas, location, layers, settings, signal, ti
   }
   // Signed maps already control transparency through their threshold and palette.
   layers.forEach((layer, index) => {
-    if (!windowFor(layer, index).signed) updatePadding(displayVolumes, index, false);
+    if (!windowFor(layer, index).signed) updatePadding(displayVolumes, index, sourceVolumes[index], false);
   });
   // Install the complete list once so each padding volume does not trigger a full render.
   nv.volumes = displayVolumes;
@@ -793,7 +795,7 @@ export async function mountVolume(canvas, location, layers, settings, signal, ti
   nv.onIntensityChange = image => {
     const index = nv.volumes.indexOf(image);
     if (index < 0 || index >= layers.length || windowFor(layers[index], index).signed) return;
-    updatePadding(nv.volumes, index, is3D());
+    updatePadding(nv.volumes, index, sourceVolumes[index], is3D());
     describe();
   };
   function updateLayers() {
@@ -894,7 +896,7 @@ export async function mountVolume(canvas, location, layers, settings, signal, ti
             }
             [image.cal_min, image.cal_max] = limits[index];
             if (previouslyDarkest !== image.cal_min || previousBrightest !== image.cal_max)
-              updatePadding(nv.volumes, index, is3D());
+              updatePadding(nv.volumes, index, sourceVolumes[index], is3D());
           }
           if (!index) nv.fixedIntensityWindow = after.signed || after.low !== undefined || after.high !== undefined;
           layerOpacity[index] = displayOpacity(index, after, layerNotices[index], unavailableFrames[index], emptyFrames[index]);
@@ -946,7 +948,7 @@ export async function mountVolume(canvas, location, layers, settings, signal, ti
       }
       const {id, modulationImage, modulateAlpha} = current;
       Object.assign(current, image, {id, modulationImage, modulateAlpha});
-      if (!window.signed) updatePadding(nv.volumes, index, is3D());
+      if (!window.signed) updatePadding(nv.volumes, index, source, is3D());
       sourceVolumes[index] = source;
       layerNotices[index] = notice;
       unavailableFrames[index] = unavailable;

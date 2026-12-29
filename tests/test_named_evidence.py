@@ -174,6 +174,21 @@ def test_saved_grid_records_all_readable_checked_images_on_independent_grids(nam
         assert result.json["evidence"] == evidence
         assert client.get("/api/workspace").json["reviews"][case["id"]]["evidence"] == evidence
 
+        centers = {pane: {"x": .5, "y": (index + 1) / 4} for index, pane in enumerate(panes)}
+        centered = {**evidence, "centers": centers}
+        saved = client.put(url, json={"status": "Flagged", "evidence": centered})
+        if mosaic:
+            assert saved.status_code == 200, saved.json
+            assert saved.json["evidence"] == centered
+            for invalid in (None, {}, {panes[0]: centers[panes[0]]},
+                            {**centers, panes[0]: {"x": False, "y": .5}},
+                            {**centers, panes[1]: {"x": .5, "y": 1.01}}):
+                response = client.put(url, json={"status": "Flagged", "evidence": {**evidence, "centers": invalid}})
+                assert response.status_code == 422, response.json
+            assert client.get(url + "/context").json["record"]["evidence"] == centered
+        else:
+            assert saved.status_code == 422
+
         pane_field = "offsets" if mosaic else "cameras"
         invalid_pages = (0, 1) if mosaic else (-1, 1, True)
         for invalid in (

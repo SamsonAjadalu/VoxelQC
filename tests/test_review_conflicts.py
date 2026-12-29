@@ -350,3 +350,51 @@ def test_retry_receipt_survives_restart_clear_and_later_edit(tmp_path):
     history, = list(csv.DictReader(io.StringIO(removed.get("/api/review-history.csv").text)))
     assert (history["task"], history["subject"], history["session"], history["run"], history["notes"]) == (
         "Review images", "001", "02", "3", "Later decision")
+
+
+def test_dismiss_and_late_review_are_ordered_across_restarts(tmp_path):
+    client, url = standalone_review(tmp_path)
+    revision = client.get(url + "/context").json["revision"]
+    change = dict(status="Passed", review_revision=revision, operation_id="late")
+    dismiss = url + "/dismiss"
+    assert client.post(dismiss, json={"status": "Passed", "review_revision": revision}).status_code == 400
+    assert client.post(dismiss, json={**change, "review_revision": "stale"}).status_code == 409
+    dismissed = client.post(dismiss, json=change)
+    assert dismissed.status_code == 200
+    assert not dismissed.json["committed"]
+    assert dismissed.json["record"]["status"] == "Unreviewed"
+    reopened = create_app(tmp_path / "group.csv", None, tmp_path / "state", tmp_path / "cache").test_client()
+    assert reopened.put(url, json=change).status_code == 409
+    assert reopened.post(dismiss, json=change).json == dismissed.json
+    assert reopened.get(url + "/context").json["record"] is None
+    confirmed = {**change, "operation_id":"early"}
+    assert reopened.put(url, json=confirmed).status_code == 200
+    assert reopened.post(dismiss, json={**confirmed, "status":"Flagged"}).status_code == 409
+    assert reopened.put(url, json=dict(status="Flagged", notes="Newer note")).status_code == 200
+    settled = reopened.post(dismiss, json=confirmed).json
+    assert settled["committed"]
+    assert settled["record"]["notes"] == "Newer note"
+    assert settled["generation"] == reopened.get(url + "/context").json["generation"]
+
+
+def test_open_viewer_rejects_replaced_or_missing_review_database(tmp_path):
+    client, url = standalone_review(tmp_path)
+    db = tmp_path / "state" / "reviews.sqlite"
+    backup = tmp_path / "backup.sqlite"
+    with closing(sqlite3.connect(db)) as con, closing(sqlite3.connect(backup)) as dest:
+        con.backup(dest)
+    assert client.put(url, json={"status":"Flagged", "notes":"current"}).status_code == 200
+    original = db.rename(tmp_path / "original.sqlite")
+    backup.replace(db)
+    # The backup has the same workspace, cases and schema as the active file.
+    for response in (client.get("/api/export.csv"), client.get(url + "/context"),
+                     client.put(url, json={"status":"Flagged", "notes":"wrong history"})):
+        assert response.status_code == 409
+        assert "database" in response.json["error"]
+    with closing(sqlite3.connect(db)) as con:
+        assert con.execute("SELECT count(*) FROM review_versions").fetchone() == (0,)
+    db.unlink()
+    assert client.get("/api/workspace").status_code == 409
+    assert not db.exists()
+    original.replace(db)
+    assert client.get(url + "/context").json["record"]["notes"] == "current"
