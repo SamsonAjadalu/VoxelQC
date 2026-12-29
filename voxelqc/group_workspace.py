@@ -366,8 +366,18 @@ class GroupExplorer:
         self.linked_cases = None
         self.summary = {}
         self._queue_inputs = ()
+        self._bindings = {}
+        if plan:
+            # Identically named measurements can refer to different roles or
+            # files. Bind the recipe even before the user clicks Calculate.
+            task = plan.task
+            inputs = {role: (task["paths"].get(role), task.get("references", {}).get(role))
+                      for role in plan.roles}
+            self._bindings["measurement"] = (task["name"], {m["name"]: m for m in plan.specs},
+                                             inputs, plan.columns)
         if source := getattr(catalog, "named_tables", {}).get(name):
             self.name = name
+            self._bindings["join"] = (source.dimensions, source.columns, sorted(source.tasks))
             observations = self.observations = ObservationTable(catalog, source, plan, generated)
             self.table = observations.table
             self.field_sources = observations.field_sources
@@ -440,6 +450,7 @@ class GroupExplorer:
             target_names = [other for other, source in sources.items()
                             if catalog.tasks[other]["scope"] == "case" and legacy_table_key(source) == table_key]
         columns = [(i, spec[key + "_column"]) for i, key in enumerate(IDS) if key + "_column" in spec]
+        self._bindings["join"] = (columns, sorted(target_names))
         if any(c not in self.table.fields for _, c in columns):
             raise ValueError("Configured identifier column missing from the table")
         key_fields = {col for _, col in columns}
@@ -509,7 +520,7 @@ class GroupExplorer:
         # Use the same role as review saves and the cache-independent table key.
         required = {cid: required_review_role(self.catalog.cases[cid][0], assets)
                     for cid, assets in self.case_assets.items()}
-        signature = (self.table_key, self.table.fields, self.table.rows, self.links, self.case_assets, required)
+        signature = (self.snapshot_key, self.table.fields, self.table.rows, self.links, self.case_assets, required)
         if self.linked_cases is not None:
             signature += (self.linked_cases, self.row_keys)
         if self.observations is not None:
@@ -520,6 +531,13 @@ class GroupExplorer:
 
     @cached_property
     def table_key(self):
+        # Bookmarks replay a selection on new rows. They must never apply it
+        # to a different join or metric just because the header still matches.
+        return digest((self.snapshot_key, self._bindings))[:24] if self._bindings else self.snapshot_key
+
+    @cached_property
+    def snapshot_key(self):
+        # Preserve the on-disk format for queues with an exact row/scan snapshot.
         # Relocating the calculation cache does not make a new QC table.
         source = "generated" if self.generated_revision and not self.observations else str(self.table.path.resolve())
         key = (workspace_key(self.catalog), source, self.name)

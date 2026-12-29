@@ -524,3 +524,34 @@ test("overlapping scatter references never obscure the matching site on screen o
     await expect(page.locator("#overlap-select option")).toHaveCount(24);
   }
 });
+
+test("a bookmarked filter cannot follow a measurement to another image or a replacement CSV", async ({page, cohort}) => {
+  const first = await openMasks(cohort);
+  await page.goto(first + "/group?task=Sites");
+  await compute(page);
+  await page.locator("#x-field").selectOption("Signal / mean");
+  await apply(page, "Signal / mean", "range", {max:"3"});
+  const bookmark = new URL(page.url());
+  const selected = async () => csvRows(await download(page, "#queue-export")).map(row => row.review_subject);
+  expect(await selected()).toEqual(["A1", "A2", "A3"]);
+  const blocked = async () => {
+    await expect(page.locator("#queue-message")).toContainText("another table");
+    await expect(page.locator("#queue-open")).toBeDisabled();
+    await expect(page.locator("#queue-export")).toBeDisabled();
+    await expect(page.locator("#x-field")).toHaveValue("");
+  };
+  const config = await readFile(join(cohort.directory, "workspace.yaml"), "utf8");
+  const switched = await cohort.start("workspace.yaml", config.replace("image: raw", "image: mask"));
+  await page.goto(switched + bookmark.pathname + bookmark.search);
+  await blocked();
+  await compute(page);
+  await blocked();
+
+  const rows = subjects.map((id, i) => `${id},${9-i},${i%3},${9-i}`);
+  await writeFile(join(cohort.directory, "sites.csv"), ["id,pipeline_mean,snr,Signal / mean", ...rows].join("\n"));
+  const imported = await cohort.start("workspace.yaml", config.split("    metrics:")[0]);
+  await page.goto(imported + bookmark.pathname + bookmark.search);
+  await blocked();
+  await apply(page, "Signal / mean", "range", {max:"3"});
+  expect(await selected()).toEqual(["C1", "C2", "C3"]);
+});

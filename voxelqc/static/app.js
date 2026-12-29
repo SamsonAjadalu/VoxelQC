@@ -42,9 +42,13 @@ function panel(title, ...nodes) {
 async function json(url, opts) {
   return (await fetchForWorkspace(url, opts)).json();
 }
+// A tab can survive a worker restart. Never treat an older backup as a
+// merely delayed response to a request made after a confirmed decision.
+let latestReviewGeneration = 0;
 function fetchForWorkspace(url, options) {
   const scoped = workspaceOptions(model?.workspace_key, options, model?.workspace_instance);
   if (model?.source_snapshot) scoped.headers.set("X-VoxelQC-Source-Snapshot", model.source_snapshot);
+  if (latestReviewGeneration) scoped.headers.set("X-VoxelQC-Review-Generation", latestReviewGeneration);
   return fetchOk(url, scoped);
 }
 function reviewHistoryURL() {
@@ -201,10 +205,15 @@ function layerChoices() {
   return taskLayers.get(task.name);
 }
 
+function separateLayout() {
+  return task.options.default_display === "side_by_side" ? "prefer-pair" : "grid";
+}
+
 function redrawLayers(menu, focusId) {
   mosaicReplay = undefined;
   rememberImageOffsets();
-  if (usesNamedLayers() && preferredDisplay !== "grid") preferredDisplay = "stack";
+  if (usesNamedLayers())
+    preferredDisplay = ["side_by_side", "prefer-pair", "grid"].includes(preferredDisplay) ? separateLayout() : "stack";
   display = preferredDisplay;
   void showView(new Map(), true);
   const dropdown = $("display-options-" + menu);
@@ -275,12 +284,15 @@ function resetView() {
   gridPage = 0;
   readingRole = undefined;
   mode = preferredMode ?? task.options.default_mode ?? "mosaic";
-  preferredDisplay = usesNamedLayers() && task.options.default_display === "side_by_side" ? "grid" : task.options.default_display;
+  preferredDisplay = task.options.default_display;
   figurePair = [];
   resetCaseView();
 }
 function resetCaseView() {
   pending?.abort();
+  // Saved pairs describe the captured case. Resolve the current selection
+  // again on navigation, when either image may be unavailable.
+  if (usesNamedLayers() && ["side_by_side", "grid"].includes(preferredDisplay)) preferredDisplay = separateLayout();
   volumes = [];
   volumePositions.clear();
   savedGridPositions.clear();
@@ -773,6 +785,7 @@ function beginReviewView(c, signal, geometryLoaded) {
       context = current;
     view.context = context;
     c.reviewContext = context;
+    latestReviewGeneration = Math.max(latestReviewGeneration, context.generation);
     if (!current || current.revision !== context.revision) {
       if (current) {
         // Keep drafts under the old input revision, never rebind a retry,
@@ -1028,7 +1041,10 @@ function showReviewConflict(c, taskName, record, expected, current) {
 function confirmedRecord(c, record, generation) {
   const context = c.reviewContext;
   if (generation != null && Number(generation) < context.generation) return context.record ?? emptyReview();
-  if (generation != null) context.generation = Number(generation);
+  if (generation != null) {
+    context.generation = Number(generation);
+    latestReviewGeneration = Math.max(latestReviewGeneration, context.generation);
+  }
   context.record = record;
   return record;
 }
@@ -1514,6 +1530,11 @@ async function openEvidence(c, evidence, output) {
         for (const id of overlays) checked.add(id);
       }
       const next = {underlay, overlays:checked, comparison:comparison ?? choices.comparison, selected};
+      // A fallback is evidence of what was visible here, not a new choice
+      // for later cases. Keep the requested base if it resolves identically.
+      if (choices.underlay && !Object.hasOwn(fresh.headers, choices.underlay) &&
+          resolveNamedLayers(task.images, fresh, choices).underlay === underlay)
+        next.underlay = choices.underlay;
       const effective = resolveNamedLayers(task.images, fresh, next);
       const panes = viewPanes(evidence.display, effective);
       const rendered = (evidence.grid_page === undefined ? panes : pagePanes(panes, evidence.grid_page))
@@ -2217,6 +2238,17 @@ function displayedLayers() {
 function namedDisplay() {
   if (!namedView.base) return "empty";
   if (preferredDisplay === "grid") return "grid";
+  if (preferredDisplay === "prefer-pair") {
+    // Link only the two requested images. A missing image must never cause
+    // an unchecked fallback to stand in for either member of a pair.
+    const {underlay, overlays} = layerChoices();
+    // A promoted overlay keeps its check for when it stops being the base.
+    const peerCount = overlays.size - Number(overlays.has(underlay));
+    if (!underlay || underlay !== namedView.underlay || peerCount !== 1 ||
+        namedView.selected.length !== 2) return "grid";
+    namedView.comparison = namedView.selected[1];
+    return "side_by_side";
+  }
   // Previously saved overlay-only and pair views still reopen as captured.
   if (["side_by_side", "overlay"].includes(preferredDisplay) && namedView.underlay && namedView.comparison)
     return preferredDisplay;
@@ -2353,9 +2385,10 @@ function showNamedLayerDisplays(signal, changeDisplay) {
     overlays.append(row);
   }
   if (!overlays.childElementCount) overlays.append(el("small", "No other images in this task."));
-  const separate = preferredDisplay === "grid" || ["side_by_side", "overlay"].includes(display);
+  const separate = ["grid", "side_by_side", "overlay"].includes(display) ||
+    ["grid", "prefer-pair"].includes(preferredDisplay);
   const layout = button(separate ? "Back to stack" : "View separately", () => {
-    changeDisplay(separate ? "stack" : "grid");
+    changeDisplay(separate ? "stack" : separateLayout());
     $("separate-layout")?.focus({preventScroll:true});
   });
   layout.id = "separate-layout";
@@ -4133,7 +4166,7 @@ async function start() {
   });
   // Keep the loading pane's space until a click on the fields beneath it
   // completes, even if the first image finishes decoding during the press.
-  $("metadata").addEventListener("pointerdown", event => {
+  function holdViewerDuringPress(event) {
     const viewer = $("viewer");
     if (!event.isPrimary || event.button !== 0 || (!caseViewport && !viewer.querySelector(".empty"))) return;
     const pressed = new AbortController();
@@ -4159,7 +4192,9 @@ async function start() {
     window.addEventListener("blur", release, {signal:pressed.signal});
     for (const type of ["pointerup", "pointercancel"])
       window.addEventListener(type, release, {capture:true, signal:pressed.signal});
-  });
+  }
+  $("metadata").addEventListener("pointerdown", holdViewerDuringPress);
+  $("supporting-figures").addEventListener("pointerdown", holdViewerDuringPress);
   bindToolbarMenus($("case-toolbar"));
   keepFocusedScanVisible($("viewer"), $("case-toolbar"), sidebar);
   new ResizeObserver(refreshMosaicLayout).observe($("viewer"));

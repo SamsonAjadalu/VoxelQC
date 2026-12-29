@@ -4,7 +4,7 @@ const {once} = require("node:events");
 const {mkdtemp, readFile, rm} = require("node:fs/promises");
 const {tmpdir} = require("node:os");
 const {join} = require("node:path");
-const {setCoordinates} = require("./viewer-controls.cjs");
+const {openViewer, setCoordinates} = require("./viewer-controls.cjs");
 
 let directory, server, tasks;
 const origins = {};
@@ -129,6 +129,96 @@ test("isolated finite samples are visible across gaps in TSV and voxel timelines
   await expect(page.getByRole("slider", {name:"signal frame", exact:true}))
     .toHaveAttribute("aria-valuetext", "Frame 9 · 6.4 s · 15");
   await expect(page.locator(".timeline-markers")).toHaveAttribute("d", /^M300,5V39$/);
+});
+
+function sliceReferences(page) {
+  const refs = [];
+  page.on("request", request => {
+    const url = new URL(request.url());
+    if (url.pathname.startsWith("/api/mosaic/")) refs.push(url.searchParams.get("reference"));
+  });
+  return refs;
+}
+
+test("named side-by-side panes share slices, evidence and Interactive locations", async ({page}) => {
+  const refs = sliceReferences(page);
+  await show(page, "Named pair");
+  const panes = page.locator("#viewer .image-scroll");
+  expect(refs.slice(-2)).toEqual(["t1", "t1"]);
+  await openViewer(page);
+  await page.getByLabel("View zoom").press("End");
+  await panes.first().evaluate(pane => { pane.scrollTop = 512; });
+  await expect.poll(() => panes.last().evaluate(pane => pane.scrollTop)).toBeGreaterThan(400);
+  expect(await flag(page)).toMatchObject({display:"side_by_side", layers:{underlay:"t1", comparison:"map"}});
+  await page.reload();
+  refs.length = 0;
+  await reopen(page);
+  await expect(page.locator("#feedback")).toContainText("linked scrolling");
+  expect(refs.slice(-2)).toEqual(["t1", "t1"]);
+  await button(page, "Interactive").click();
+  await expect(canvas(page)).toHaveCount(2);
+  await expect(page.locator("#feedback")).toContainText("Linked positions");
+  await setCoordinates(page, [32, 24, 24]);
+  await expect(reading(page).first()).toContainText(/Z 24\.0 mm · Value 80\b/);
+  await expect(reading(page).last()).toContainText(/Z 24\.0 mm · Value 1\b/);
+  // A restored pair must not select another readable, unchecked image on 02.
+  await button(page, "Next case").click();
+  await expect(canvas(page)).toHaveCount(1);
+  await expect(canvas(page)).toHaveAttribute("aria-label", /T1 orthogonal/);
+});
+
+test("named side-by-side never substitutes an unchecked peer or hides a third image", async ({page}) => {
+  await show(page, "Named pair", 1);
+  const images = page.locator("#viewer .image-scroll img");
+  await expect(images).toHaveCount(1);
+  await expect(images).toHaveAttribute("alt", "T1");
+  const refs = sliceReferences(page);
+  await show(page, "Independent grid");
+  await expect(images).toHaveCount(2);
+  expect(refs.slice(-2)).toEqual([null, null]);
+  await show(page, "Named pair");
+  await page.getByLabel("Choose overlays", {exact:true}).click();
+  await page.getByLabel("Show Extra", {exact:true}).check();
+  await expect(images).toHaveCount(3);
+  await expect(button(page, "Back to stack")).toBeVisible();
+  await page.getByLabel("Show Extra", {exact:true}).uncheck();
+  await expect(page.locator("#feedback")).toContainText("linked scrolling");
+});
+
+test("a restored partial grid returns to the configured pair when both scans are present", async ({page}) => {
+  await show(page, "Named pair", 1, "explicit");
+  expect(await flag(page)).toMatchObject({display:"grid", layers:{checked:["map"]}});
+  await page.reload();
+  await reopen(page);
+  await expect(page.locator("#viewer .image-scroll img")).toHaveCount(1);
+  await button(page, "Previous case").click();
+  await expect(page.locator("#feedback")).toContainText("linked scrolling");
+});
+
+test("making the checked overlay the base links the visible pair to the new base", async ({page}) => {
+  const refs = sliceReferences(page);
+  await show(page, "Named pair");
+  await page.getByLabel("Choose underlay", {exact:true}).click();
+  await page.getByRole("radio", {name:"Map", exact:true}).click();
+  await expect(page.locator("#viewer .image-scroll img")).toHaveCount(1);
+  await page.getByLabel("Choose overlays", {exact:true}).click();
+  await page.getByLabel("Show T1", {exact:true}).check();
+  await expect(page.locator("#viewer .image-scroll img")).toHaveCount(2);
+  expect(refs.slice(-2)).toEqual(["map", "map"]);
+});
+
+test("opening a flag on a fallback image keeps the requested base for the next complete pair", async ({page}) => {
+  await show(page, "Missing base", 1);
+  await expect(button(page, "Pass")).toBeDisabled();
+  expect(await flag(page)).toMatchObject({display:"grid", layers:{underlay:"t1", checked:["map"]}});
+  await page.reload();
+  await reopen(page);
+  const images = page.locator("#viewer .image-scroll img");
+  await expect(images.first()).toHaveAttribute("alt", "T1");
+  await expect(button(page, "Pass")).toBeDisabled();
+  await button(page, "Previous case").click();
+  await expect(images.first()).toHaveAttribute("alt", "Required");
+  await expect(button(page, "Pass")).toBeEnabled();
 });
 
 test("clicking a plotted 1201-frame peak selects and saves the visible sample", async ({page}) => {

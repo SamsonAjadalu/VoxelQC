@@ -398,3 +398,91 @@ def test_open_viewer_rejects_replaced_or_missing_review_database(tmp_path):
     assert not db.exists()
     original.replace(db)
     assert client.get(url + "/context").json["record"]["notes"] == "current"
+
+
+def test_save_cannot_confirm_a_commit_in_a_displaced_database(tmp_path, monkeypatch):
+    client, url = standalone_review(tmp_path)
+    db = tmp_path / "state" / "reviews.sqlite"
+    backup, original = tmp_path / "backup.sqlite", tmp_path / "original.sqlite"
+    connect = sqlite3.connect
+    with closing(connect(db)) as con, closing(connect(backup)) as dest:
+        con.backup(dest)
+
+    class ReplaceDuringSave(sqlite3.Connection):
+        def close(self):
+            wrote = self.total_changes
+            super().close()
+            # Displace the committed file before the request can confirm it.
+            # Doing this on close also works where open files cannot be moved.
+            if wrote:
+                db.rename(original)
+                backup.replace(db)
+
+    monkeypatch.setattr(sqlite3, "connect", lambda *a, **kw: connect(*a, factory=ReplaceDuringSave, **kw))
+    response = client.put(url, json={"status":"Flagged", "notes":"original only"})
+    for path, count in ((original, 1), (db, 0)):
+        assert path.is_file()
+        with closing(connect(path)) as con:
+            assert con.execute("SELECT count(*) FROM review_versions").fetchone() == (count,)
+    assert response.status_code == 409
+    assert "database" in response.json["error"]
+
+
+def test_old_tab_cannot_use_a_restarted_worker_with_different_review_history(tmp_path):
+    client, url = standalone_review(tmp_path)
+    state = tmp_path / "state"
+    db = state / "reviews.sqlite"
+    backup = tmp_path / "before.sqlite"
+    with closing(sqlite3.connect(db)) as con, closing(sqlite3.connect(backup)) as dest:
+        con.backup(dest)
+    model = client.get("/api/workspace").json
+    headers = {"X-VoxelQC-Workspace": model["workspace_key"],
+               "X-VoxelQC-Source-Snapshot": model["source_snapshot"], "Sec-Fetch-Site": "same-origin"}
+    revision = client.get(url + "/context", headers=headers).json["revision"]
+    edit = dict(status="Flagged", notes="original", review_revision=revision)
+    assert client.put(url, headers=headers, json=edit).status_code == 200
+
+    def restart():
+        return create_app(tmp_path / "group.csv", None, state, tmp_path / "other-cache").test_client()
+
+    # An ordinary restart after a save must still accept this tab.
+    assert restart().get(url + "/context", headers=headers).json["record"]["notes"] == "original"
+    original = db.rename(tmp_path / "original.sqlite")
+    backup.replace(db)
+    for name in ("restored", "fresh"):
+        if name == "fresh":
+            # Reuse the original file identity for a new empty history.
+            original.replace(db)
+            db.write_bytes(b"")
+        reopened = restart()
+        assert reopened.get(url + "/context").json["record"] is None
+        assert reopened.get(url + "/context", headers=headers).status_code == 409
+        assert reopened.put(url, headers=headers, json=edit).status_code == 409
+        assert reopened.get(url + "/context").json["record"] is None
+
+
+def test_in_place_review_restore_refuses_a_tab_that_saw_later_decisions(tmp_path):
+    client, url = standalone_review(tmp_path)
+    db = tmp_path / "state" / "reviews.sqlite"
+    backup = tmp_path / "before.sqlite"
+    with closing(sqlite3.connect(db)) as con, closing(sqlite3.connect(backup)) as dest:
+        con.backup(dest)
+    model = client.get("/api/workspace").json
+    assert client.put(url, json={"status":"Flagged"}).status_code == 200
+    context = client.get(url + "/context").json
+    headers = {"X-VoxelQC-Workspace": model["workspace_key"],
+               "X-VoxelQC-Source-Snapshot": model["source_snapshot"],
+               "X-VoxelQC-Review-Generation": str(context["generation"])}
+    assert client.get(url + "/context", headers=headers).status_code == 200
+    inode = db.stat().st_ino
+    with closing(sqlite3.connect(backup)) as source, closing(sqlite3.connect(db)) as dest:
+        source.backup(dest)
+    assert db.stat().st_ino == inode
+    restored = create_app(tmp_path / "group.csv", None, db.parent, tmp_path / "cache").test_client()
+    assert restored.get("/api/workspace").json["source_snapshot"] == model["source_snapshot"]
+    assert restored.get(url + "/context", headers=headers).status_code == 409
+    change = dict(status="Passed", operation_id="stale", review_revision=context["revision"])
+    assert restored.put(url, headers=headers, json=change).status_code == 409
+    assert restored.post(url + "/dismiss", headers=headers, json=change).status_code == 409
+    assert restored.get(url + "/context").json["record"] is None
+    assert restored.put(url, json=change).status_code == 200

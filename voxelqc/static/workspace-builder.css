@@ -5,6 +5,8 @@
 .builder-actions { display: flex; align-items: end; gap: .55rem; flex-wrap: wrap; }
 .builder-actions .grow { flex: 1 1 16rem; min-width: 0; }
 .builder-actions > span { align-self: center; }
+/* Clearing the folder progress message must not move the task controls mid-click. */
+#folder-status { min-height: 1lh; }
 .builder-section input, .builder-section select, .builder-section textarea { width: 100%; }
 .builder-section select[size] { padding: .2rem; }
 .builder-suggestions { display: grid; gap: .5rem; }

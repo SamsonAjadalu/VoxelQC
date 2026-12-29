@@ -72,29 +72,39 @@ def test_simultaneous_launches_upgrade_task_history_once(tmp_path, monkeypatch):
 
 def test_cli_passes_custom_state_without_default_migration(monkeypatch, tmp_path, capsys):
     custom = tmp_path / "custom"
-    app = SimpleNamespace(config={}, extensions={"catalog": SimpleNamespace(root=tmp_path, warnings=["Missing reference"])})
+    cache_dir = tmp_path / "cache"
+    app = None
 
-    def create_app(config, root, state, cache, *, progress):
+    def create_with_warning(config, root, state, cache, *, progress):
+        nonlocal app
         assert config == Path("workspace.yaml")
         assert state == custom
-        progress("Finding files for Example (1/1)…")
+        assert cache == cache_dir
+        app = create_app(config, root, state, cache, progress=progress)
+        app.extensions["catalog"].warnings.append("Missing reference")
         return app
 
     def make_server(host, port, application, *, threaded):
         assert host == "127.0.0.1" and port == 0 and threaded
         assert isinstance(application, WorkspaceBuilder) and application.active is app
         assert application.state == custom
+        assert application.cache == cache_dir
+        assert (custom / "reviews.sqlite").is_file()
         return nullcontext(SimpleNamespace(port=49999, serve_forever=lambda: None))
 
     def unexpected_migration(home):
         raise AssertionError("Explicit --state should skip default migration")
 
     monkeypatch.setattr(cli, "default_state", unexpected_migration)
-    monkeypatch.setattr("voxelqc.server.create_app", create_app)
+    monkeypatch.setattr("voxelqc.server.create_app", create_with_warning)
     monkeypatch.setattr("werkzeug.serving.make_server", make_server)
     monkeypatch.chdir(tmp_path)
-    (tmp_path / "workspace.yaml").write_text("tasks: {}\n")
-    monkeypatch.setattr("sys.argv", ["voxelqc", "workspace.yaml", "--state", str(custom), "--port", "0"])
+    Image.new("L", (8, 8)).save(tmp_path / "001.png")
+    (tmp_path / "workspace.yaml").write_text(
+        'tasks:\n  Example:\n    figures: [{name: Report, path: "{subject}.png"}]\n'
+    )
+    monkeypatch.setattr("sys.argv", ["voxelqc", "workspace.yaml", "--state", str(custom),
+                                     "--cache", str(cache_dir), "--port", "0"])
     cli.main()
     stdout, stderr = capsys.readouterr()
     assert stdout.splitlines()[:2] == ["Finding workspace files…", "Finding files for Example (1/1)…"]

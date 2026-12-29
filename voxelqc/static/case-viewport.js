@@ -116,7 +116,8 @@ export function holdCaseViewport(viewer, preferredPane) {
         node.style.removeProperty("--case-height");
       });
       // Preserve the control currently being pressed over the outgoing scan's position.
-      if (nav.matches(":active") || document.querySelector("#flag-settings:active, #metadata:active"))
+      if (nav.matches(":active") ||
+          document.querySelector("#flag-settings:active, #metadata:active, #supporting-figures:active"))
         restore = false;
       if (restore && startY > 0 && stillHere && paneTop !== undefined && target)
         window.scrollBy(0, target.getBoundingClientRect().top - paneTop);

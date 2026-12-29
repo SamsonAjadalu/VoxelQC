@@ -7,6 +7,18 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 
+def review_store_id(con):
+    """Identify this history independently of the path and its reusable inode."""
+    con.execute("""CREATE TABLE IF NOT EXISTS review_store
+                (id INTEGER PRIMARY KEY CHECK(id=1), identity TEXT NOT NULL)""")
+    row = con.execute("SELECT identity FROM review_store WHERE id=1").fetchone()
+    if row:
+        return row[0]
+    identity = secrets.token_hex(16)
+    con.execute("INSERT INTO review_store VALUES(1, ?)", (identity,))
+    return identity
+
+
 def create_review_versions(con):
     # Keep receipts even when a later clear removes the entire review.
     con.execute("""CREATE TABLE IF NOT EXISTS review_operations

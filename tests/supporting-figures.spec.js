@@ -113,3 +113,60 @@ test("a changed supporting figure can be reviewed again before saving a flag", a
     writeFileSync(file, original);
   }
 });
+
+test("opening supporting figures survives the first Mosaic arriving during the click", async ({page, request}) => {
+  const model = await (await request.get("/api/workspace")).json();
+  const [first] = model.tasks.find(task => task.name === "MRI with supporting figures").cases;
+  const started = Promise.withResolvers(), paint = Promise.withResolvers();
+  await page.route("**/api/mosaic/**", async route => {
+    started.resolve();
+    await paint.promise;
+    await route.continue();
+  });
+  await page.goto("/?case=" + first.id);
+  await started.promise;
+  const panel = page.locator("#supporting-figures details");
+  const toggle = panel.locator("summary");
+  await toggle.hover();
+  await page.mouse.down();
+  const before = await toggle.boundingBox();
+  paint.resolve();
+  await expect(page.locator("#pass-review")).toBeEnabled();
+  const after = await toggle.boundingBox();
+  await page.mouse.up();
+  expect(await panel.evaluate(node => node.open), JSON.stringify({before, after})).toBe(true);
+  await expect(panel).toContainText("001-carpet.png");
+  await expect(page.locator("#viewer")).toHaveCSS("overflow", "visible");
+});
+
+test("a scrolled case change keeps supporting figures under the pointer until release", async ({page, request}) => {
+  await page.setViewportSize({width:1230, height:640});
+  const model = await (await request.get("/api/workspace")).json();
+  const [first] = model.tasks.find(task => task.name === "MRI with supporting figures").cases;
+  await page.goto("/?case=" + first.id);
+  await expect(page.locator("#pass-review")).toBeEnabled();
+  await page.evaluate(() => window.scrollTo(0, 70));
+  const started = Promise.withResolvers(), paint = Promise.withResolvers();
+  await page.route("**/api/mosaic/**", async route => {
+    started.resolve();
+    await paint.promise;
+    await route.continue();
+  });
+  await page.getByRole("button", {name:"Next case"}).click();
+  await started.promise;
+  await expect(page.locator("#identity")).toHaveText("002");
+  const panel = page.locator("#supporting-figures details");
+  const toggle = panel.locator("summary");
+  await toggle.hover();
+  const scroll = await page.evaluate(() => scrollY);
+  expect(scroll).toBeGreaterThan(0);
+  await page.mouse.down();
+  const before = await toggle.boundingBox();
+  paint.resolve();
+  await expect(page.locator("#pass-review")).toBeEnabled();
+  await expect(page.locator("html")).not.toHaveClass(/changing-case/);
+  const after = await toggle.boundingBox();
+  await page.mouse.up();
+  expect(await panel.evaluate(node => node.open), JSON.stringify({scroll, before, after})).toBe(true);
+  await expect(panel).toContainText("002-carpet.png");
+});

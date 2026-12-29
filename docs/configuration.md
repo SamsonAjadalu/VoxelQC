@@ -167,7 +167,7 @@ The MRI images determine which cases exist. Supporting figures follow their decl
 | Setting | Behavior |
 | --- | --- |
 | `default_mode` | `mosaic` (default) or `interactive`. An explicit Mosaic or Interactive choice follows the reviewer across MRI tasks for the current workspace session. |
-| `default_display` | `underlay`, `overlay`, `combined`, or `side_by_side`. Named layers also accept `grid` to start in **View separately**. VoxelQC can combine compatible pairs. Differing grids can be viewed separately. |
+| `default_display` | `underlay`, `overlay`, `combined`, or `side_by_side`. With one underlay and one checked overlay, `side_by_side` links navigation when their grids match. Other selections open in independent panes. Use `grid` for named images to keep the panes independent even when the grids match. |
 | `n_slices`, `min_active_percent`, `min_active_voxels` | Named images use the base or linked reference image for stable axial positions (10 requested slices, 1% minimum relative activity). If all selected slices miss an overlay, choose a manual position. Only legacy pairs use overlay activity or an explicit selection mask with a minimum voxel count (default 10). |
 | `sagittal_mm`, `coronal_mm`, `axial_mm` | Lists of manual positions in millimetres. Labels give the world coordinates of slice centres. An oblique Mosaic follows acquisition planes after canonical orientation. |
 | `underlay_cmap`, `overlay_cmap`, `overlay_alpha` | Default to gray, jet, and 0.5 opacity. Matplotlib colormaps and the renderer's `dark_to_bright_red` colormap are supported. |

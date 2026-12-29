@@ -409,3 +409,25 @@ def test_joined_metric_export_and_provenance_use_one_source_map(tmp_path, order)
     assert set(motions) == {"Cohort", "Runs"}
     assert motions["Runs"] == "motion"
     assert [row[motions["Cohort"]] for row in rows] == ["0.1", "0.9"]
+
+
+def test_table_bookmark_tracks_the_identifier_mapping_even_in_one_file(tmp_path):
+    config = create_workspace(tmp_path)
+    people = tmp_path / "participants.csv"
+    people.write_text("participant_id,other_id,age\n001,010,31\n010,001,42\n")
+    original = table(open_workspace(tmp_path, config), "Participants")
+    config.write_text(config.read_text().replace("subject_column: participant_id", "subject_column: other_id", 1))
+    remapped = table(open_workspace(tmp_path, config), "Participants")
+    assert remapped["table_key"] != original["table_key"]
+
+
+def test_generated_bookmark_tracks_the_input_pattern_not_the_display_label(tmp_path):
+    config = create_workspace(tmp_path)
+    original = measure(open_workspace(tmp_path, config), "Anatomy")
+    config.write_text(config.read_text().replace("name: Brain mask", "name: Extracted brain"))
+    assert measure(open_workspace(tmp_path, config), "Anatomy")["table_key"] == original["table_key"]
+    for mask in tmp_path.glob("*/*/anat/*/mask.nii.gz"):
+        mask.with_name("processed.nii.gz").write_bytes(mask.read_bytes())
+    config.write_text(config.read_text().replace("/mask.nii.gz", "/processed.nii.gz"))
+    changed = measure(open_workspace(tmp_path, config), "Anatomy")
+    assert changed["table_key"] != original["table_key"]

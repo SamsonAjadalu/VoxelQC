@@ -32,7 +32,7 @@ from .ratings import rating_export_columns, rating_export_values
 from .ratings import apply_rating_updates
 from .review_evidence import INTERACTIVE_GRID_PAGE_SIZE, validate_evidence
 from .state import (create_review_versions, mark_reviewed_tasks, remember_review_identities,
-                    remember_workspace_tasks, review_generation, save_review_version)
+                    remember_workspace_tasks, review_generation, review_store_id, save_review_version)
 from .timeline import load_timeline
 
 
@@ -429,6 +429,11 @@ def create_catalog_app(catalog, state, cache_dir, *, task_names=None):
                         ON CONFLICT(workspace) DO UPDATE SET revision=excluded.revision, generation=generation+1
                         WHERE revision != excluded.revision""", (scope, manifest_revision))
             generation, = con.execute("SELECT generation FROM workspace_review_sources WHERE workspace=?", (scope,)).fetchone()
+        # A backup carries the same store ID but occupies another file. A
+        # freshly created database can reuse the inode but has a new ID. Bind
+        # browser decisions to both, without changing durable queue keys or
+        # retiring a worker on another mount of the same shared storage.
+        snapshot = digest((snapshot, review_store_id(con), database_file.st_ino))
         if sources_changed() or (standalone and catalog.bindings_changed()):
             raise ValueError(source_message)
         con.commit()
@@ -452,6 +457,9 @@ def create_catalog_app(catalog, state, cache_dir, *, task_names=None):
         with closing(sqlite3.connect(db.as_uri() + "?mode=rw", uri=True, timeout=timeout)) as con:
             check_review_database()
             yield con
+        # A writer can wait for a reader while the path is replaced. Check
+        # after commit and close, before confirming a save or returning data.
+        check_review_database()
 
     app.extensions.update(catalog=catalog, render_cache=cache, metric_jobs=metrics,
                           check_review_database=check_review_database)
@@ -474,6 +482,14 @@ def create_catalog_app(catalog, state, cache_dir, *, task_names=None):
         return explorer(task_name).current_queue_case(case_id, revision)
 
     def assert_current_table(con):
+        # Restoring a backup in place can keep both the original file and
+        # store ID. Check the tab's last observation inside the transaction.
+        seen = request.headers.get("X-VoxelQC-Review-Generation")
+        if seen is not None:
+            if not (len(seen) <= 19 and seen.isascii() and seen.isdecimal()):
+                abort(400, "Invalid review generation.")
+            if review_generation(con, catalog.namespace) < int(seen):
+                abort(409, "The review history was rolled back. Reload this workspace before continuing.")
         if standalone:
             result = con.execute("SELECT generation FROM table_review_sources WHERE dataset=?",
                                  (catalog.namespace,)).fetchone()
@@ -866,7 +882,10 @@ def create_catalog_app(catalog, state, cache_dir, *, task_names=None):
             source = table_explorer(task)
             images = None
             if source is not None and (starting or valid_queue_entries(entries)):
-                images = source.queued_images(key, revision, entries)
+                # Only a stored queue with a matching full fingerprint can
+                # resume under the old key. Never accept it on a new selection.
+                legacy = not starting and key == source.snapshot_key
+                images = source.queued_images(source.table_key if legacy else key, revision, entries)
             versions = {cid: review_revision(catalog.cases[cid][0], roles) for cid, roles in (images or {}).items()}
             current = digest((task, key, revision, entries, versions)) if versions else None
             con.execute("BEGIN IMMEDIATE" if starting else "BEGIN")
@@ -900,7 +919,7 @@ def create_catalog_app(catalog, state, cache_dir, *, task_names=None):
                     abort(422, "Some selected scans were just reviewed. Refresh the decisions and try again.")
                 con.execute("""INSERT OR REPLACE INTO saved_review_queues VALUES(?,?,?,?,?,?,?)""",
                             (scope, token, task, key, revision, json.dumps(entries), current))
-            return jsonify(queue={"token": token, "name": name, "task": task, "table_key": key,
+            return jsonify(queue={"token": token, "name": name, "task": task, "table_key": source.table_key,
                                   "table_revision": revision, "entries": entries, "reviews": statuses})
 
     @app.get("/api/workspace")

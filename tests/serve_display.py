@@ -78,6 +78,18 @@ def fixtures(root):
     save("brain", anatomy)
     save("mask", (inside & (x > 10) & (x < 54) & (y > 9) & (y < 39) & (z > 6) & (z < 34)).astype(np.uint8))
     task("Brain", "brain", **limits)
+    # A smaller support than the anatomy gives the mask a different automatic
+    # slice schedule unless both panes explicitly share a reference.
+    save("small-01", (core & (z > 20)).astype(np.uint8))
+    save("paired-01", anatomy)
+    save("paired-02", anatomy)
+    for name, display in (("Named pair", "side_by_side"), ("Independent grid", "grid")):
+        task(name, "paired-{subject}", "small-{subject}", default_display=display,
+             default_mode="mosaic", n_slices=27, **limits)
+        tasks[name]["images"]["extra"] = dict(name="Extra", path="mask.nii")
+    task("Missing base", "paired-{subject}", "mask", default_display="side_by_side",
+         default_mode="mosaic", default_underlay="required")
+    tasks["Missing base"]["images"]["required"] = dict(name="Required", path="small-{subject}.nii")
     # NIfTI-1 stores the slope as float32. 100 * float32(.01) is below
     # one in physical units but rounds to one in a float32 display texture.
     shell = np.where(core, 200, np.where(inside, 100, 0)).astype(np.int16)

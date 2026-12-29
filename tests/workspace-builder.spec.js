@@ -653,3 +653,113 @@ test("pipeline flags show distinct session and run scopes", async ({page}) => {
     await expect(panel.locator("p")).toHaveText(["Subject 001 · Session (any) · Run 01 · Marker"]);
   });
 });
+
+test("finishing the folder listing does not move starting overlays during a click", async ({page}) => {
+  await page.setViewportSize({width:1280, height:1350});
+  await roleWorkspace(page, "processed", async url => {
+    const release = Promise.withResolvers();
+    const pattern = "**/api/builder/folders?*";
+    await page.route(pattern, async route => {
+      await release.promise;
+      await route.continue();
+    });
+    try {
+      await page.goto(url + "/workspace/edit", {waitUntil:"domcontentloaded"});
+      await expect(page.locator("#folder-status")).toContainText("Opening folder");
+      const overlay = name => page.locator("#starting-overlays").getByRole("checkbox", {name});
+      const box = overlay("processed");
+      await expect(box).toBeChecked();
+      await box.hover();
+      await page.mouse.down();
+      release.resolve();
+      await expect(page.locator("#folder-list option")).toHaveText(["cache", "processed", "raw", "state"]);
+      await expect(page.locator("#folder-status")).toBeEmpty();
+      await page.mouse.up();
+      await expect(box).not.toBeChecked();
+      await expect(overlay("raw")).toBeChecked();
+    } finally {
+      release.resolve();
+      await page.unroute(pattern);
+    }
+  });
+});
+
+test("discovery uses the requested child or parent even before its listing returns", async ({page}) => {
+  await roleWorkspace(page, "new", async () => {
+    const path = page.locator("#folder-path");
+    const folders = page.locator("#folder-list");
+    await expect(folders.locator("option", {hasText:"processed"})).toHaveCount(1);
+    const parent = await path.inputValue();
+    const child = join(parent, "processed");
+    const find = page.locator("#find-files");
+    async function navigateAndFind(button, expected) {
+      const listing = Promise.withResolvers(), release = Promise.withResolvers();
+      const pattern = "**/api/builder/folders?*";
+      await page.route(pattern, async route => {
+        listing.resolve();
+        await release.promise;
+        await route.continue();
+      });
+      try {
+        await button.click();
+        await listing.promise;
+        const start = page.waitForRequest(r => r.url().endsWith("/api/builder/discovery") && r.method() === "POST");
+        await find.click();
+        const request = await start;
+        release.resolve();
+        await expect(path).toHaveValue(expected);
+        expect(request.postDataJSON().root).toBe(expected);
+        await expect(page.locator("#selected-root")).toHaveText(expected);
+        await expect(find).toBeEnabled();
+      } finally {
+        release.resolve();
+        await page.unroute(pattern);
+      }
+    }
+    await folders.selectOption("processed");
+    await navigateAndFind(page.locator("#open-folder"), child);
+    await expect(folders.locator("option", {hasText:"sub-001"})).toHaveCount(1);
+    await navigateAndFind(page.locator("#parent-folder"), parent);
+  });
+});
+
+test("a pending folder change retires the old preview before discovery responds", async ({page}) => {
+  await roleWorkspace(page, "new", async (_, root) => {
+    const find = page.locator("#find-files"), preview = page.locator("#preview-workspace");
+    const folder = page.locator("#folder-path"), save = page.locator("#save-workspace");
+    const rawRoot = realpathSync(join(root, "raw")), newRoot = realpathSync(join(root, "processed"));
+    await folder.fill(rawRoot);
+    await find.click();
+    await page.getByRole("button", {name:"Add MRI path"}).click();
+    await page.getByLabel("MRI 1 path").fill("sub-{subject}/T1.nii");
+    await preview.click();
+    await expect(save).toBeVisible();
+    await expect(save).toBeEnabled();
+
+    const started = Promise.withResolvers(), release = Promise.withResolvers();
+    await page.route("**/api/builder/discovery", async route => {
+      if (route.request().method() !== "POST") return route.continue();
+      const response = await route.fetch();
+      started.resolve();
+      await release.promise;
+      await route.fulfill({response});
+    });
+    try {
+      await folder.fill(newRoot);
+      await find.click();
+      await started.promise;
+      expect(await save.isVisible()).toBe(false);
+      expect(await preview.isDisabled()).toBe(true);
+    } finally {
+      release.resolve();
+    }
+    await expect(page.locator("#selected-root")).toHaveText(newRoot);
+    await preview.click();
+    await expect(save).toBeEnabled();
+    await expect(page.locator("#workspace-yaml")).toHaveValue(new RegExp("processed"));
+    await save.click();
+    await expect(page.locator("#identity")).toHaveText("001");
+    await page.getByRole("button", {name:"Next case", exact:true}).click();
+    await expect(page.locator("#identity")).toHaveText("003");
+  });
+});

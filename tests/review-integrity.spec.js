@@ -50,6 +50,20 @@ const reviewTest = test.extend({
   },
 });
 
+reviewTest("review requests remember the latest confirmed generation across decisions", async ({page, scan}) => {
+  await scan.update({status:"Flagged", notes:"Saved"});
+  await scan.open();
+  for (const decision of ["Pass", "Flag"]) {
+    const {generation} = await scan.context();
+    const pending = scan.write();
+    await button(page, decision).click();
+    const response = await pending;
+    expect(response.status()).toBe(200);
+    expect(await response.request().headerValue("X-VoxelQC-Review-Generation")).toBe(String(generation));
+    await expect(status(page)).toHaveText(decision === "Pass" ? "Passed" : "Flagged");
+  }
+});
+
 reviewTest("reloading a replaced scan retires the rejected Pass and keeps the old draft readable", async ({page, scan}) => {
   await scan.update({status:"Flagged", notes:"Saved"});
   await scan.open();

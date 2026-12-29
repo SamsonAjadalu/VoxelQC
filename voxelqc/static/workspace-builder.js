@@ -16,7 +16,7 @@ let legacyMetadata;
 let current, chosenRoot, browsedRoot, parentFolder, suggestions = [], discovered = [], scanTimer;
 // Resume this history entry's scan on reload, never another tab's latest scan.
 let discoveryId = history.state?.discoveryId;
-let browseRevision = 0, scanRevision = 0;
+let browseRevision = 0, scanRevision = 0, selectingRoot = false;
 let nextId = 0, preview, revision = 0, page = 0, pageRequest = 0, previewing = false, previousSavePath;
 
 async function api(path, body, scanId) {
@@ -45,6 +45,9 @@ function warnings(id, messages) {
   $(id).replaceChildren(...messages.map(message => node("li", message)));
   $(id).hidden = !messages.length;
 }
+function updatePreviewButton() {
+  $("preview-workspace").disabled = selectingRoot || previewing || $("add-table").disabled;
+}
 function invalidatePreview() {
   revision++;
   preview = undefined;
@@ -54,6 +57,14 @@ function invalidatePreview() {
 
 async function browse(path) {
   const attempt = ++browseRevision;
+  // Discovery reads this field. A slow listing must not leave the previous
+  // dataset active after Open folder or Parent folder.
+  $("folder-path").value = path;
+  if (path !== browsedRoot) {
+    $("folder-list").replaceChildren();
+    $("open-folder").disabled = true;
+    $("parent-folder").disabled = true;
+  }
   status("folder-status", "Opening folder…");
   try {
     const result = await api("folders?" + new URLSearchParams({path}));
@@ -136,6 +147,12 @@ function pollScan(attempt) {
 }
 $("find-files").onclick = async () => {
   const attempt = ++scanRevision;
+  // Retire any existing or in-flight preview before the first response.
+  // Manual setup can resume once the server confirms the root, even if
+  // discovery is still walking the dataset.
+  selectingRoot = true;
+  invalidatePreview();
+  updatePreviewButton();
   clearTimeout(scanTimer);
   $("find-files").disabled = true;
   try {
@@ -149,6 +166,11 @@ $("find-files").onclick = async () => {
     if (attempt !== scanRevision) return;
     status("scan-status", error.message);
     $("find-files").disabled = false;
+  } finally {
+    if (attempt === scanRevision) {
+      selectingRoot = false;
+      updatePreviewButton();
+    }
   }
 };
 $("cancel-scan").onclick = async () => {
@@ -471,7 +493,7 @@ $("add-table").onclick = async () => {
   const root = chosenRoot, file = $("metadata-path").value;
   invalidatePreview();
   $("add-table").disabled = true;
-  $("preview-workspace").disabled = true;
+  updatePreviewButton();
   status("metadata-status", "Reading table headers…");
   let message = "";
   try {
@@ -489,7 +511,7 @@ $("add-table").onclick = async () => {
     if (root === chosenRoot && file === $("metadata-path").value) message = error.message;
   } finally {
     $("add-table").disabled = false;
-    $("preview-workspace").disabled = previewing;
+    updatePreviewButton();
     status("metadata-status", message);
   }
 };
@@ -667,7 +689,7 @@ $("preview-workspace").onclick = async () => {
   previewing = true;
   invalidatePreview();
   const start = revision;
-  $("preview-workspace").disabled = true;
+  updatePreviewButton();
   status("preview-status", "Matching files…");
   try {
     const result = await api("preview", {root:chosenRoot, tasks, metadata, legacy_metadata:legacyMetadata});
@@ -691,7 +713,7 @@ $("preview-workspace").onclick = async () => {
     if (revision === start) status("preview-status", error.message);
   } finally {
     previewing = false;
-    $("preview-workspace").disabled = $("add-table").disabled;
+    updatePreviewButton();
   }
 };
 $("download-yaml").onclick = () => {

@@ -262,3 +262,23 @@ def test_malformed_requests_do_not_overwrite_queue(tmp_path):
             assert result.status_code == status
     assert client.delete(URL, headers=headers(view), json={"token": "\ud800"}).status_code == 400
     assert load(client, view) == queue
+
+
+def test_only_an_existing_fingerprinted_queue_can_use_the_previous_table_key(tmp_path, monkeypatch):
+    from voxelqc.group_workspace import GroupExplorer
+
+    config = create_workspace(tmp_path)
+    with monkeypatch.context() as patch:
+        patch.setattr(GroupExplorer, "table_key", property(lambda source: source.snapshot_key))
+        client = open_workspace(tmp_path, config)
+        old = table(client, "Participants")
+        entries = [entry(old, 0)]
+        saved = start(client, old, entries).json["queue"]
+    client = open_workspace(tmp_path, config)
+    view = table(client, "Participants")
+    assert view["table_key"] != old["table_key"]
+    assert start(client, old, entries).status_code == 409
+    assert load(client, view) == {**saved, "table_key": view["table_key"]}
+    people = tmp_path / "participants.csv"
+    people.write_text(people.read_text().replace("North,31", "North,41"))
+    assert load(open_workspace(tmp_path, config), view)["stale"]
