@@ -30,6 +30,9 @@ def resolve_path(path):
     # Path.resolve follows symlinks but retains a caller's case and Unicode
     # spelling on APFS. Only adopt an actual directory entry for the same
     # file; never case-fold workspace IDs on case-sensitive filesystems.
+    if os.name == "nt":
+        # Windows resolve() already returns the stored spelling.
+        return resolved
     parent = Path(resolved.anchor)
     for part in resolved.parts[1:]:
         child = parent / part
@@ -61,7 +64,26 @@ def digest(value):
 
 def version(path):
     s = path.stat()
-    return str(path), s.st_size, s.st_mtime_ns, s.st_ctime_ns, s.st_ino
+    changed, identity = s.st_ctime_ns, s.st_ino
+    if os.name == "nt":
+        from .windows_files import file_revision
+        changed, identity = file_revision(path, s)
+    return str(path), s.st_size, s.st_mtime_ns, changed, identity
+
+
+def newer_than(output, source):
+    """Require newer mtime and independent evidence that the output came last."""
+    if output[2] <= source[2]:
+        return False
+    saved, original = max(output[2:4]), max(source[2:4])
+    if saved != original:
+        return saved > original
+    if os.name == "nt" and isinstance(output[4], str) and isinstance(source[4], str):
+        # A USN orders tied writes only within one volume's change journal.
+        device, _, sequence = output[4].split(":")
+        other, _, previous = source[4].split(":")
+        return device == other and int(sequence) > int(previous)
+    return False
 
 
 def source_stamp(path):
@@ -79,9 +101,13 @@ def directory_names(stamp):
 stored_names = lru_cache(maxsize=32)(directory_names)
 
 
-def exact_spelling(root, path):
+def exact_spelling(root, path, names=stored_names):
     for part in path.relative_to(root).parts:
-        if part not in stored_names(version(root)):
+        if os.name == "nt":
+            from .windows_files import exact_name
+            if not exact_name(root / part):
+                return False
+        elif part not in names(version(root)):
             return False
         root = root / part
     return True
@@ -197,7 +223,7 @@ def discover(root, pattern, legacy_reference=False, inventory=None, candidate=No
                 raise ValueError(f"Pattern {pattern!r} has ambiguous case identifiers for {name!r}. "
                                  "Add a literal directory or an identifier repeated in the path to disambiguate the case.")
             key = tuple(values.get(field, "") for field in IDS)
-            if key in found and found[key] != path:
+            if key in found and str(found[key]) != str(path):
                 raise ValueError(f"Ambiguous path for {key} in {pattern}")
             found[key] = path
     return found
@@ -214,13 +240,16 @@ def discover_slot(scan, patterns, task_name, slot, legacy_reference=False, warni
     identities = {}
     for pattern in patterns:
         for key, path in scan(pattern, legacy_reference).items():
-            if key in found and found[key] != path:
+            if key in found and str(found[key]) != str(path):
                 raise ValueError(f"[{task_name}] {slot} collision for {key}: {found[key]} and {path}")
-            if path in identities and identities[path] != key:
+            # WindowsPath equality folds case, but inventories can declare
+            # separate case IDs before the files exist. Validate spelling on access.
+            spelling = str(path)
+            if spelling in identities and identities[spelling] != key:
                 raise ValueError(f"[{task_name}] {slot}: alternate patterns assign {path} to different case identifiers "
-                                 f"{identities[path]} and {key}. Make the patterns unambiguous.")
+                                 f"{identities[spelling]} and {key}. Make the patterns unambiguous.")
             found[key] = path
-            identities[path] = key
+            identities[spelling] = key
     fixed_paths = [p for p in patterns if not TOKEN.search(p)]
     if not found and fixed_paths and warnings is not None:
         paths = ", ".join(map(repr, fixed_paths))
@@ -233,12 +262,12 @@ def slot_identity_conflicts(slots, task_name, exact=False):
     identities = {}
     for role, found in slots.items():
         for key, path in found.items():
-            for previous, previous_role in identities.get(path, ()):
+            for previous, previous_role in identities.get(str(path), ()):
                 compatible = previous == key if exact else previous in subset_keys(key) or key in subset_keys(previous)
                 if not compatible:
                     yield previous_role, role, (f"[{task_name}] {previous_role} and {role} assign {path} to different case "
                                                 f"identifiers {previous} and {key}. Make the paths unambiguous.")
-            identities.setdefault(path, []).append((key, role))
+            identities.setdefault(str(path), []).append((key, role))
 
 
 def check_slot_identities(slots, task_name):
@@ -249,7 +278,7 @@ def check_slot_identities(slots, task_name):
 def case_anchors(task, slots, warnings, inventory=None):
     """Use actual matched identifiers to distinguish cases from shared inputs."""
     fixed_key = ("", "", "")
-    fixed = {found[fixed_key] for found in slots.values() if fixed_key in found}
+    fixed = {str(found[fixed_key]) for found in slots.values() if fixed_key in found}
     # A case-insensitive or Unicode-normalizing volume can return a different
     # spelling from the configured literal. Confirm only likely aliases on
     # disk, keeping distinct files and inventory-only lookups independent.
@@ -259,7 +288,7 @@ def case_anchors(task, slots, warnings, inventory=None):
             spellings[normalize("NFC", str(path)).casefold()].append(path)
 
     def is_fixed(path):
-        if path in fixed:
+        if str(path) in fixed:
             return True
         candidates = spellings.get(normalize("NFC", str(path)).casefold(), ())
         return any(path.samefile(other) for other in candidates)
@@ -273,7 +302,7 @@ def case_anchors(task, slots, warnings, inventory=None):
             overlaps = [key for key, path in found.items() if key != fixed_key and is_fixed(path)]
             for key in overlaps:
                 path = found.pop(key)
-                warnings.append(f"[{task['name']}] The fixed reference {path} also matched {role} for {key!r}. "
+                warnings.append(f"[{task['name']}] The fixed reference {path.as_posix()} also matched {role} for {key!r}. "
                                 "It will be used only as a reference. To review it as a case, remove the fixed path.")
         if role == "mask" and not task.get("images"):
             continue
@@ -616,12 +645,7 @@ class Catalog(WorkspaceCatalog):
     def _exact_timeline_spelling(self, path):
         # A successful stat can match another ID on case-insensitive or
         # Unicode-normalizing volumes. Check the stored names, including folders.
-        parent = self.root
-        for part in path.relative_to(self.root).parts:
-            if part not in self._timeline_names(version(parent)):
-                return False
-            parent = parent / part
-        return True
+        return exact_spelling(self.root, path, self._timeline_names)
 
     def timeline_source(self, task, item, role):
         if role in self.ambiguous_timelines[task["name"]]:

@@ -226,8 +226,8 @@ def test_changed_yaml_and_missing_required_image_do_not_accept_a_pass(data, tmp_
     alternate.write_bytes(first.read_bytes())
     # Use the known test subject directory and an independent named companion.
     subject = first.relative_to(dataset).parts[0]
-    first_path = str(first.relative_to(dataset)).replace(subject, "{subject}", 1)
-    second_path = str(alternate.relative_to(dataset)).replace(subject, "{subject}", 1)
+    first_path = first.relative_to(dataset).as_posix().replace(subject, "{subject}", 1)
+    second_path = alternate.relative_to(dataset).as_posix().replace(subject, "{subject}", 1)
     source = f'''tasks:
   Anatomy:
     images:

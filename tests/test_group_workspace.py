@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from voxelqc.catalog import digest
+from voxelqc.catalog import digest, version
 from voxelqc.group_table import GroupTable
 from voxelqc.group_workspace import observation_keys
 from voxelqc.server import create_app, review_source
@@ -304,8 +304,9 @@ def test_standalone_preserves_literal_paths_and_distinct_whitespace_observation_
 def test_workspace_metadata_flags_and_group_links_preserve_exact_identifier_whitespace(tmp_path):
     keys = [("Study X", "Visit A", "01"), ("Study X ", "Visit A", "01"),
             ("Study X", "Visit A ", "01"), ("Study X", "Visit A", "01 ")]
-    for key in keys:
-        scan = tmp_path.joinpath(*key, "scan.nii")
+    # Keep whitespace inside the ID without ending a Windows folder in a space.
+    for subject, session, run in keys:
+        scan = tmp_path / f"{subject}_id" / f"{session}_visit" / f"{run}_run" / "scan.nii"
         scan.parent.mkdir(parents=True, exist_ok=True)
         nib.save(nib.Nifti1Image(np.ones((3, 3, 3)), np.eye(4)), scan)
     metadata = ["subject", "session", "run", "score"]
@@ -320,7 +321,7 @@ def test_workspace_metadata_flags_and_group_links_preserve_exact_identifier_whit
 tasks:
   Review:
     images:
-      scan: {name: Scan, path: "{subject}/{session}/{run}/scan.nii"}
+      scan: {name: Scan, path: "{subject}_id/{session}_visit/{run}_run/scan.nii"}
     flag_list: flags.csv
 ''')
     client = client_for(config)
@@ -591,8 +592,8 @@ def test_sparse_table_figure_upgrade_requires_the_original_inputs(tmp_path):
         con.execute("UPDATE table_review_sources SET revision=? WHERE dataset=?", (old_manifest, namespace))
         for row, name in zip(rows, ("a.png", "b.png")):
             source = tmp_path / name
-            stat = source.stat()
-            stamp = (str(source), stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_ino)
+            # Simulate the old column numbering using this platform's file stamp.
+            stamp = version(source)
             old = digest(("figure_2", [("figure_2", stamp)]))
             con.execute("INSERT INTO review_versions VALUES(?,?,?,?)", (namespace, row["case_id"], old,
                         json.dumps(dict(status="Flagged", reason="Other", notes=name))))

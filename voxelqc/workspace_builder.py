@@ -1,7 +1,6 @@
 """Discover local asset paths and create an ordinary YAML review workspace."""
 
 import errno
-import fcntl
 import os
 import re
 import secrets
@@ -25,6 +24,7 @@ from .builder_options import (metadata_draft, metric_definitions, rating_definit
                               update_legacy_table, update_metadata)
 from .catalog import Catalog, digest, resolve_path, source_stamp
 from .config import FIGURE_SUFFIXES, IDS, TOKEN, VOLUME_SUFFIXES
+from .file_locks import try_workspace_lock
 from .group_workspace import GroupExplorer, required_review_role, workspace_key
 from .pipeline_flags import workspace_flags
 from .server import create_catalog_app
@@ -846,15 +846,10 @@ class WorkspaceBuilder:
         # Keep a stable lock through the final comparison, atomic replacement,
         # activation and any rollback. Locking the YAML inode loses protection
         # as soon as the first writer replaces it.
-        fd = os.open(self.edit.catalog.config.parent, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
+        with try_workspace_lock(self.edit.catalog.config.parent) as acquired:
+            if not acquired:
                 abort(409, "Another editor is saving this workspace. Reopen the current YAML before editing.")
             return self._save_locked(document, root, signature, names)
-        finally:
-            os.close(fd)
 
     def _save_locked(self, document, root, signature, names):
         edit = self.edit
@@ -960,7 +955,8 @@ class WorkspaceBuilder:
                             children.append(entry.name)
                     except OSError as exc:
                         # An inaccessible link must not hide its siblings.
-                        if exc.errno not in (errno.ELOOP, errno.EACCES, errno.EPERM, errno.ENOENT):
+                        if (exc.errno not in (errno.ELOOP, errno.EACCES, errno.EPERM, errno.ENOENT)
+                                and getattr(exc, "winerror", None) != 1921):  # ERROR_CANT_RESOLVE_FILENAME
                             raise
             return jsonify(path=str(root), parent=str(root.parent), names=sorted(children, key=str.casefold)[:2000],
                            count=len(children))

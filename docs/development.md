@@ -27,6 +27,15 @@ npx playwright install chromium
 npm test
 ```
 
+For Windows local review, use a disposable checkout and activate a Python 3.12+ environment in Command Prompt. Install the built wheel and pytest. The three excluded modules test the macOS/Linux Slurm launcher.
+
+```bat
+python -m pip install dist\voxelqc-0.2.0-py3-none-any.whl pytest
+python -m pip check
+python -I tests\check_installed_wheel.py
+python -m pytest -q tests --ignore=tests/test_remote.py --ignore=tests/test_remote_install.py --ignore=tests/test_remote_integrity.py
+```
+
 The browser suite starts a loopback server with a temporary dataset and review database. Set `VOXELQC_TEST_PORT` if its port is occupied. Run `npm run build` after changing the NiiVue integration.
 
 The remote tests require Bash, the OpenSSH client (`ssh`) and `openssl` on your PATH. They simulate SSH and Slurm commands and exercise the viewer over a local, mutually authenticated TLS relay. Run `.venv/bin/python -m pytest -q tests/test_remote.py` and `npx playwright test tests/remote-transport.spec.js` to check startup, an offline save, a lost reply after a committed save and recovery in a fresh viewer process.

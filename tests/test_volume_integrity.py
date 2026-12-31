@@ -151,6 +151,25 @@ def test_oversized_figure_blocks_pass_but_allows_flag(tmp_path, monkeypatch, ext
     assert client.put(url, json={"status": "Flagged", "review_revision": revision}).status_code == 200
 
 
+@pytest.mark.skipif(os.name != "nt", reason="NTFS change sequence")
+def test_same_size_writes_with_restored_mtime_change_scan_revision(tmp_path):
+    from voxelqc.catalog import version
+
+    path = tmp_path / "case with spaces.nii"
+    path.write_bytes(b"first")
+    saved = path.stat()
+    previous = version(path)
+    if isinstance(previous[-1], int):
+        pytest.skip("This volume does not expose NTFS file update sequences")
+    for number in range(20):
+        path.write_bytes(f"{number:05}".encode())
+        os.utime(path, ns=(saved.st_atime_ns, saved.st_mtime_ns))
+        current = version(path)
+        assert current[:3] == previous[:3]
+        assert current != previous
+        previous = current
+
+
 def test_prepared_mosaic_revalidation_uses_png_and_source_change_times(tmp_path):
     folder = tmp_path / "001"
     folder.mkdir()

@@ -280,6 +280,48 @@ default_display=combined"""
     assert client.get("/api/mosaic/"+c["id"]+"/underlay.png").status_code==200
 
 
+def test_workspace_lock_survives_replacement_and_releases_after_crash(tmp_path):
+    from voxelqc.file_locks import try_workspace_lock
+
+    folder = tmp_path / "QC study with spaces"
+    folder.mkdir()
+    config = folder / "workspace.yaml"
+    config.write_text("first")
+    worker = """
+import os, sys
+from pathlib import Path
+from voxelqc.file_locks import try_workspace_lock
+with try_workspace_lock(Path(sys.argv[1])) as acquired:
+    if not acquired:
+        sys.exit(4)
+    if sys.argv[2] == "crash":
+        os._exit(7)
+"""
+    args = [sys.executable, "-c", worker, str(folder)]
+    with try_workspace_lock(folder) as acquired:
+        assert acquired
+        replacement = folder / "new.yaml"
+        replacement.write_text("second")
+        replacement.replace(config)
+        assert subprocess.run([*args, "save"], timeout=15).returncode == 4
+    assert subprocess.run([*args, "crash"], timeout=15).returncode == 7
+    with try_workspace_lock(folder) as acquired:
+        assert acquired
+        assert config.read_text() == "second"
+
+
+def test_trace_releases_both_input_and_uncompressed_cache(tmp_path):
+    volume = tmp_path / "scan.nii.gz"
+    data = np.arange(120, dtype=np.float32).reshape(2, 3, 4, 5)
+    cache = Cache(tmp_path / "cache")
+    for path in [volume, tmp_path / "scan.nii"]:
+        nib.save(nib.Nifti1Image(data, np.eye(4)), path)
+        assert cache.voxel_trace(path, (1, 2, 3))["values"] == data[1, 2, 3].tolist()
+        path.unlink()
+        for cached in cache.root.glob("*.nii"):
+            cached.unlink()
+
+
 def test_cross_process_cache_lock_and_interruption(data,tmp_path):
     cache=tmp_path/"shared"
     worker="""

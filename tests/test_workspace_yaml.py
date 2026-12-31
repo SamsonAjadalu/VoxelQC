@@ -1,3 +1,4 @@
+import re
 from importlib.resources import files
 from pathlib import Path
 
@@ -82,7 +83,11 @@ tasks:
 """)
     subject = tmp_path / "001"
     subject.mkdir()
-    (subject / "a|b.nii").touch()
+    # Test YAML parsing independently of the filenames the OS permits.
+    tasks, _ = load_config(config)
+    assert tasks["Review"]["paths"]["scan"] == ["{subject}/a|b.nii"]
+    config.write_text(config.read_text().replace("a|b.nii", "a,b.nii"))
+    (subject / "a,b.nii").touch()
     (tmp_path / "table.csv").write_text('id,"signal, mean"\n001,2\n')
     catalog = Catalog(config)
     review = catalog.tasks["Review"]
@@ -205,5 +210,5 @@ def test_oversized_render_integer_is_a_workspace_error(tmp_path, key):
 def test_missing_root_reports_resolved_path(tmp_path):
     config = tmp_path / "workspace.yaml"
     config.write_text("dataset: {root: missing}\ntasks: {Anatomy: {images: {scan: {name: Scan, path: scan.nii}}}}")
-    with pytest.raises(ValueError, match=str(tmp_path / "missing")):
+    with pytest.raises(ValueError, match=re.escape(str(tmp_path / "missing"))):
         Catalog(config)

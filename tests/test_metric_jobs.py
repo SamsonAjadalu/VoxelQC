@@ -4,6 +4,7 @@ import io
 import json
 import shutil
 import time
+from pathlib import Path
 from threading import Event
 
 import nibabel as nib
@@ -156,7 +157,7 @@ def test_metrics_link_exact_cases_cache_and_export(metric_workspace, monkeypatch
     exported = list(csv.DictReader(io.StringIO(client.get("/api/metrics/export.csv", query_string=query).text)))
     assert exported[0]["case_id"] == cases[0]["id"]
     provenance = client.get("/api/metrics/provenance.json", query_string=query).json
-    assert provenance["inputs"][0]["sources"]["raw"][0].endswith("001/A/01/raw.nii.gz")
+    assert Path(provenance["inputs"][0]["sources"]["raw"][0]).as_posix().endswith("001/A/01/raw.nii.gz")
     assert provenance["rows"][0]["source_revision"] == exported[0]["source_revision"]
     queue_query = {**query, "table_key":table["table_key"], "table_revision":table["table_revision"]}
     assert client.get("/api/group/queue", query_string=queue_query).status_code == 200

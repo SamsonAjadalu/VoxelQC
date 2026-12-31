@@ -31,15 +31,15 @@ def main():
     assert set(metadata.get_all("License-File") or ()) == {
         "LICENSE", "THIRD-PARTY-NOTICES.txt", "voxelqc/references/LICENSE-MNI152.txt",
     }
-    cli = Path(sys.executable).with_name("voxelqc")
+    cli = Path(sys.executable).with_name("voxelqc.exe" if sys.platform == "win32" else "voxelqc")
     with TemporaryDirectory() as directory:
         root = Path(directory)
         subprocess.run([cli, "--help"], cwd=root, check=True, stdout=subprocess.DEVNULL)
-        guide = files("voxelqc").joinpath("docs", "review.md")
+        guide = files("voxelqc").joinpath("docs", "review.md").resolve()
         lines = subprocess.check_output([cli, "--docs"], cwd=root, text=True).splitlines()
         assert lines == ["Documentation: https://voxelqc.readthedocs.io/", f"Offline review guide: {guide}"]
         doc_root = Path(guide).parent
-        assert doc_root.is_relative_to(Path(sys.prefix))
+        assert doc_root.is_relative_to(Path(sys.prefix).resolve())
         assert all((doc_root / name).is_file() for name in
                    ("configuration.md", "workspace-builder.md", "review.md", "development.md"))
         assert (doc_root / "images" / "overlay-review.png").is_file()
@@ -60,10 +60,11 @@ def main():
         case, = task["cases"]
         assert case["key"] == ["001", "", ""]
         response = client.get(f"/api/mosaic/{case['id']}/underlay.png", query_string={"layers": '["t1"]'})
-        assert response.status_code == 200, response.data
-        with Image.open(io.BytesIO(response.data)) as png:
-            assert png.format == "PNG"
-            png.verify()
+        with response:
+            assert response.status_code == 200, response.data
+            with Image.open(io.BytesIO(response.data)) as png:
+                assert png.format == "PNG"
+                png.verify()
         series = nib.Nifti1Image(np.stack([np.asanyarray(volume.dataobj)] * 3, axis=-1), np.eye(4))
         series.header.set_xyzt_units("mm", "sec")
         nib.save(series, subject / "bold.nii.gz")

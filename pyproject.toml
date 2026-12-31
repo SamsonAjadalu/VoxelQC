@@ -13,6 +13,7 @@ dynamic = ["license"]
 license-files = ["LICENSE", "THIRD-PARTY-NOTICES.txt", "voxelqc/references/LICENSE-MNI152.txt"]
 classifiers = [
     "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
     "Operating System :: POSIX",
 ]
 dependencies = [

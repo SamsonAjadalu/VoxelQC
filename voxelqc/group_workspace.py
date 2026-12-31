@@ -1,4 +1,5 @@
 """Connect metadata rows to local review assets and existing workspace cases."""
+import os
 from collections import Counter, defaultdict
 from functools import cached_property, lru_cache
 from pathlib import Path
@@ -26,7 +27,12 @@ def image_path(root, value):
     if not value.lower().endswith(FIGURE_SUFFIXES + VOLUME_SUFFIXES):
         return None
     try:
-        path = (root / value).resolve()
+        original = root / value
+        # Windows resolve() silently substitutes the actual spelling, which
+        # could turn a missing participant into another participant's scan.
+        if os.name == "nt" and original.is_relative_to(root) and not exact_spelling(root, original):
+            return None
+        path = original.resolve()
         if path.is_relative_to(root) and path.is_file() and exact_spelling(root, path):
             return path
     except (ValueError, OSError, RuntimeError):

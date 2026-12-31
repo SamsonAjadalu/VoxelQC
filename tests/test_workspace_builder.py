@@ -17,6 +17,7 @@ from werkzeug.test import Client
 from werkzeug.wrappers import Response
 
 from voxelqc.catalog import Catalog
+from voxelqc.file_locks import try_workspace_lock
 from voxelqc.server import create_app
 from voxelqc.workspace_builder import WorkspaceBuilder, preview_catalog, preview_scope_warnings, preview_signature, suggested_paths
 
@@ -684,6 +685,23 @@ def test_edit_round_trip_preserves_advanced_yaml_reviews_and_group_links(editabl
     assert client.get("/api/workspace").json["reviews"][case]["notes"] == "original review"
 
 
+def test_save_while_another_editor_holds_the_lock(editable_workspace):
+    _, config, _, builder, client = editable_workspace
+    original = config.read_bytes()
+    headers, draft = open_editor(client)
+    draft["tasks"][0]["files"][1]["name"] = "Updated mask"
+    preview = preview_edit(client, headers, draft)
+    with try_workspace_lock(config.parent) as acquired:
+        assert acquired
+        result = client.post("/api/builder/save", headers=headers, json={"token": preview["token"]})
+        assert result.status_code == 409
+        assert "Another editor" in result.text
+        assert config.read_bytes() == original
+    preview = preview_edit(client, headers, draft)
+    assert client.post("/api/builder/save", headers=headers, json={"token": preview["token"]}).status_code == 200
+    assert "Updated mask" in config.read_text()
+
+
 def test_edit_cancel_and_conflicts_do_not_overwrite_workspace(editable_workspace):
     root, config, document, builder, client = editable_workspace
     before = config.read_bytes()
@@ -872,7 +890,7 @@ def test_table_quoting_preserves_multiline_values_and_stops_broken_records(tmp_p
     with pytest.raises(ValueError, match=f"{path.name}, line 2"):
         preview_catalog(legacy)
 
-    path.write_text(body.replace("North", 'North\n""A"" wing"').replace(",", delimiter))
+    path.write_text(body.replace("North", 'North\n""A"" wing"').replace(",", delimiter), newline="")
     preview = preview_edit(client, headers, draft)
     assert preview["metadata"]["Visits"]["matched"] == 3
     config = tmp_path / "configured.yaml"

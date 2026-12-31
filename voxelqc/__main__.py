@@ -54,6 +54,9 @@ def main():
         if remote is not None:
             if args.state is not None or args.cache is not None:
                 parser.error("remote workspaces use remote.work_dir for review state and cache")
+            if sys.platform == "win32":
+                parser.exit(2, "VoxelQC: Launch remote workspaces from macOS or Linux. "
+                               "For local review on Windows, use a workspace with local paths and remote disabled.\n")
             from .remote import RemoteError, launch_remote, recovery_command
             try:
                 program = [sys.argv[0]]

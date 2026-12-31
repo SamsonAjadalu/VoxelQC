@@ -1,5 +1,4 @@
 """Header-only geometry checks, lazy pixel reads, and atomic render caching."""
-import fcntl
 import gzip
 import hashlib
 import math
@@ -17,7 +16,8 @@ import nibabel as nib
 import numpy as np
 from PIL import Image
 
-from .catalog import digest, version
+from .catalog import digest, newer_than, version
+from .file_locks import cache_lock
 from .config import RENDER, mosaic, render_settings
 from .reference_data import reference_id
 
@@ -357,7 +357,9 @@ def named_window(settings, overrides, overlay=False, stacked=False):
 def series_image(stamp):
     # Reuse the file proxy so forward reads on compressed runs can continue
     # from the current position. The proxy serializes seeks and reads.
-    return mosaic.load_volume(stamp[0], keep_file_open=True)
+    # On Windows a retained handle would prevent replacing or removing the
+    # source and the decompressed trace cache after the request finishes.
+    return mosaic.load_volume(stamp[0], keep_file_open=os.name != "nt")
 
 
 def series_frame(path, index, mask=None, interactive=False):
@@ -682,8 +684,7 @@ class Cache:
         if matches():
             return dest, "hit"
         # Bounded lock files and OS-released locks survive worker interruption.
-        with (self.root / (key[:2] + ".lock")).open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+        with cache_lock(self.root / (key[:2] + ".lock")):
             if matches():
                 return dest, "hit"
             for stale in self.root.glob(key + ".tmp.*"):
@@ -781,10 +782,7 @@ class Cache:
             # Ties on coarse filesystems are insufficient evidence of freshness.
             saved_stamp = version(saved)
             inputs = (version(path) for path in (config, *sources.values()))
-            if not sources or all(
-                saved_stamp[2] > source[2] and max(saved_stamp[2:4]) > max(source[2:4])
-                for source in inputs
-            ):
+            if not sources or all(newer_than(saved_stamp, source) for source in inputs):
                 return saved, "prepared"
         if role not in geom["headers"]:
             raise ValueError(geom["errors"].get(role, f"Missing {role}"))

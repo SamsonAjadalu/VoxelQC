@@ -10,6 +10,17 @@ from voxelqc import __main__ as cli
 from voxelqc.server import create_app
 
 
+def test_windows_local_review_reports_remote_requirement(tmp_path, monkeypatch, capsys):
+    config = tmp_path / "cluster.yaml"
+    config.write_text("remote: {host: user@cluster, version: 0.2.0, work_dir: /scratch/user/qc}")
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(sys, "argv", ["voxelqc", str(config)])
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+    assert exc.value.code == 2
+    assert "Launch remote workspaces from macOS or Linux" in capsys.readouterr().err
+
+
 def test_cli_checks_missing_builder_folder_before_loading_plotting_fonts(tmp_path):
     # A first-time font scan can take many seconds on a workstation. Check the
     # import boundary in a fresh interpreter instead of timing the machine.
