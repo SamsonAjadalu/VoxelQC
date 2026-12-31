@@ -27,7 +27,7 @@ npx playwright install chromium
 npm test
 ```
 
-For Windows local review, use a disposable checkout and activate a Python 3.12+ environment in Command Prompt. Install the built wheel and pytest. The three excluded modules test the macOS/Linux Slurm launcher.
+For Windows local review, use a disposable checkout and activate a Python 3.12+ environment in Command Prompt. Install the built wheel and pytest. The three excluded modules use Unix fixtures for Slurm. The Windows transport tests run in the standard suite. For a live Windows review, verify the default WSL 2 distribution can reach the cluster using OpenSSH and has OpenSSL installed.
 
 ```bat
 python -m pip install dist\voxelqc-0.2.0-py3-none-any.whl pytest

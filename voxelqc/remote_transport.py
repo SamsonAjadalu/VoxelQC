@@ -4,7 +4,9 @@ import asyncio
 import socket
 import ssl
 import subprocess
+import sys
 from contextlib import suppress
+from pathlib import Path
 
 
 def make_credentials(directory):
@@ -39,7 +41,13 @@ authorityKeyIdentifier = keyid, issuer
 """, encoding="utf-8")
 
     def openssl(*args):
-        result = subprocess.run(["openssl", *map(str, args)], capture_output=True, text=True, check=False)
+        command = ["openssl", *map(str, args)]
+        if sys.platform == "win32":
+            # WSL inherits the Windows working directory, including paths with spaces.
+            command = ["wsl.exe", "--exec", "openssl",
+                       *(arg.name if isinstance(arg, Path) else arg for arg in args)]
+        result = subprocess.run(command, cwd=directory if sys.platform == "win32" else None,
+                                capture_output=True, text=True, encoding="utf-8", check=False)
         if result.returncode:
             raise ValueError("Could not create the remote session credentials: " + result.stderr.strip())
 

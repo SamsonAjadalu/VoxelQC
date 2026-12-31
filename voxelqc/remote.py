@@ -48,7 +48,9 @@ def stop_signals():
         raise KeyboardInterrupt
 
     if threading.current_thread() is threading.main_thread():
-        for signum in (signal.SIGTERM, signal.SIGHUP):
+        for signum in (signal.SIGTERM, getattr(signal, "SIGHUP", None)):
+            if signum is None:
+                continue
             previous[signum] = signal.signal(signum, stop)
     try:
         yield
@@ -65,14 +67,52 @@ def command_error(result):
     return (result.stderr or result.stdout or f"exit status {result.returncode}").strip()
 
 
+def check_tools():
+    if sys.platform == "win32":
+        if shutil.which("wsl.exe"):
+            probe = subprocess.run(["wsl.exe", "--exec", "sh", "-c",
+                                    "command -v ssh && command -v openssl && command -v mktemp"],
+                                   capture_output=True, timeout=25, check=False)
+            if probe.returncode == 0:
+                return
+        raise RemoteError("Remote review on Windows requires WSL 2 with OpenSSH and OpenSSL. "
+                          "Check your default distribution with wsl ssh -V and wsl openssl version.")
+    if not shutil.which("ssh") or not shutil.which("openssl"):
+        raise RemoteError("Remote workspaces require the OpenSSH and OpenSSL command-line tools.")
+
+
 class SSHConnection:
     """One dedicated OpenSSH master; the user's SSH configuration handles sign-in."""
 
     def __init__(self, host, control_path):
         self.host, self.control_path = host, control_path
+        self.local_control_path = control_path
+        self.client = ["ssh"]
+        self.wsl_dir = None
+
+    def _prepare_windows(self):
+        # A multiplexing socket needs a Linux filesystem. Only use the default
+        # WSL distribution for OpenSSH. The CLI, browser and state stay native.
+        prefix = ["wsl.exe", "--exec"]
+        allocated = subprocess.run([*prefix, "mktemp", "-d", "/tmp/vq-ssh-XXXXXXXXXX"],
+                                   capture_output=True, text=True, encoding="utf-8", timeout=30, check=True)
+        directory = allocated.stdout.strip()
+        if not re.fullmatch(r"/tmp/vq-ssh-[a-zA-Z0-9]{10}", directory):
+            raise RemoteError("WSL could not create a private SSH control directory.")
+        self.wsl_dir = directory
+        self.control_path = PurePosixPath(directory) / "control"
+        self.client = [*prefix, "ssh"]
+
+    def _has_control(self):
+        if self.wsl_dir:
+            return subprocess.run(["wsl.exe", "--exec", "test", "-S", str(self.control_path)],
+                                  timeout=15, check=False).returncode == 0
+        return self.control_path.exists()
 
     def start(self):
-        result = subprocess.run(["ssh", "-M", "-N", "-f", "-S", str(self.control_path),
+        if sys.platform == "win32":
+            self._prepare_windows()
+        result = subprocess.run([*self.client, "-M", "-N", "-f", "-S", str(self.control_path),
                                  "-o", "ControlMaster=yes", "-o", "ControlPersist=no",
                                  "-o", "ClearAllForwardings=yes", "-o", "ServerAliveInterval=15",
                                  "-o", "ServerAliveCountMax=3", self.host], check=False)
@@ -80,12 +120,17 @@ class SSHConnection:
             raise RemoteError(f"SSH sign-in to {self.host} failed (exit {result.returncode}).")
 
     def run(self, arguments, *, data=None, timeout=45, allow_failure=False, live=False):
-        command = ["ssh", "-S", str(self.control_path), "-o", "ControlMaster=no",
+        command = [*self.client, "-S", str(self.control_path), "-o", "ControlMaster=no",
                    "-o", "BatchMode=yes", "-T", self.host, shlex.join(map(str, arguments))]
         try:
-            result = subprocess.run(command, input=data, stdin=subprocess.DEVNULL if data is None else None,
-                                    text=True, capture_output=not live,
-                                    timeout=timeout, check=False)
+            # Text mode converts script input to CRLF on Windows, corrupting
+            # the staged Linux worker and its session certificates.
+            result = subprocess.run(command, input=data.encode("utf-8") if data is not None else None,
+                                    stdin=subprocess.DEVNULL if data is None else None,
+                                    capture_output=not live, timeout=timeout, check=False)
+            if not live:
+                result.stdout = result.stdout.decode("utf-8")
+                result.stderr = result.stderr.decode("utf-8")
         except subprocess.TimeoutExpired as exc:
             raise RemoteError(f"SSH command timed out: {arguments[0]}") from exc
         except UnicodeError as exc:
@@ -100,9 +145,9 @@ class SSHConnection:
         return self.run(["bash", "-lc", script], **kwargs)
 
     def control(self, action, *arguments):
-        return subprocess.run(["ssh", "-S", str(self.control_path), "-o", "ControlMaster=no",
+        return subprocess.run([*self.client, "-S", str(self.control_path), "-o", "ControlMaster=no",
                                "-o", "ExitOnForwardFailure=yes", "-O", action, *arguments, self.host],
-                              text=True, errors="replace", capture_output=True, timeout=30, check=False)
+                              text=True, encoding="utf-8", errors="replace", capture_output=True, timeout=30, check=False)
 
     def forward(self, address, remote_port):
         for _ in range(3):
@@ -114,16 +159,30 @@ class SSHConnection:
         raise RemoteError("SSH could not establish the private port forward: " + command_error(result))
 
     def alive(self):
-        return self.control_path.exists() and self.control("check").returncode == 0
+        return self._has_control() and self.control("check").returncode == 0
 
     def close(self):
-        if self.control_path.exists():
-            try:
+        try:
+            if self._has_control():
                 result = self.control("exit")
-                if result.returncode and self.control_path.exists():
+                if result.returncode and self._has_control():
                     print(f"Could not close the SSH control connection: {command_error(result)}", file=sys.stderr)
-            except (OSError, subprocess.SubprocessError) as exc:
-                print(f"Could not close the SSH control connection: {exc}", file=sys.stderr)
+        except (OSError, subprocess.SubprocessError) as exc:
+            print(f"Could not close the SSH control connection: {exc}", file=sys.stderr)
+        finally:
+            if self.wsl_dir:
+                # Remove only our empty directory. Never unlink an active master.
+                directory = self.wsl_dir
+                self.wsl_dir = None
+                self.control_path = self.local_control_path
+                self.client = ["ssh"]
+                try:
+                    result = subprocess.run(["wsl.exe", "--exec", "rmdir", "--", directory],
+                                            check=False, timeout=15, capture_output=True)
+                    if result.returncode:
+                        print(f"Could not remove the SSH control directory {directory}.", file=sys.stderr)
+                except (OSError, subprocess.SubprocessError) as exc:
+                    print(f"Could not remove the SSH control directory: {exc}", file=sys.stderr)
 
 
 def marked_value(output, key):
@@ -679,7 +738,8 @@ def recovery_instruction(source, command, settings, root, staged):
         return f"Restore the original workspace YAML at {source} before relaunching."
     if source.suffix.lower() not in {".yaml", ".yml"}:
         return f"Use a .yaml or .yml shortcut pointing to the original workspace {source}."
-    return f"From the same local directory, run\n  {shlex.join(command)}"
+    invocation = subprocess.list2cmdline(command) if sys.platform == "win32" else shlex.join(command)
+    return f"From the same local directory, run\n  {invocation}"
 
 
 def launch_remote(settings, document, source, *, root=None, port=None, ask=input, command=None):
@@ -691,10 +751,9 @@ def launch_remote(settings, document, source, *, root=None, port=None, ask=input
     elif resolve_path(source) != source:
         raise RemoteError(f"The workspace path changed after opening the YAML. Restore the original path: {source}")
     dataset, contents = staged_workspace(document, root)
-    if not shutil.which("ssh") or not shutil.which("openssl"):
-        raise RemoteError("Remote workspaces require the OpenSSH and OpenSSL command-line tools.")
+    check_tools()
     port = settings.local_port if port is None else port
-    with stop_signals(), tempfile.TemporaryDirectory(prefix="vq-remote-", dir="/tmp") as folder, loopback_listener(port) as listener:
+    with stop_signals(), tempfile.TemporaryDirectory(prefix="vq-remote-", dir=None if sys.platform == "win32" else "/tmp") as folder, loopback_listener(port) as listener:
         local = Path(folder)
         checked = local / "workspace.yaml"
         checked.write_text(contents, encoding="utf-8")

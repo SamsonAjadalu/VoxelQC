@@ -4,7 +4,7 @@ VoxelQC runs a local browser workspace for reviewing MRI, saved figures, and QC 
 
 ## Install
 
-Local review requires Python 3.12 or later on Windows, macOS, or Linux. For remote Slurm review, launch VoxelQC from macOS or Linux.
+Use Python 3.12 or later on Windows, macOS, or Linux. For [remote Slurm review](docs/configuration.md#remote-workspace-on-narval), Windows also requires WSL 2.
 
 **macOS or Linux**
 

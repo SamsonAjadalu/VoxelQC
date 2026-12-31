@@ -79,7 +79,9 @@ def test_remote_configuration_disabled_and_backend_paths(tmp_path):
         read_workspace_options(path)
 
 
-def test_cli_remote_dispatches_before_touching_local_state(tmp_path, monkeypatch):
+@pytest.mark.parametrize("platform", [sys.platform, "win32"])
+def test_cli_remote_dispatches_before_touching_local_state(tmp_path, monkeypatch, platform):
+    monkeypatch.setattr(sys, "platform", platform)
     path = tmp_path / "workspace.yaml"
     path.write_text(yaml.safe_dump(workspace()))
     calls = []
@@ -830,7 +832,7 @@ def test_unreadable_remote_diagnostics_keep_terminal_status_and_cleanup(tmp_path
         commands.append(arguments)
         if arguments[0] in {"scancel", "bash"}:
             raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
-        return subprocess.CompletedProcess(command, 0, "", "")
+        return subprocess.CompletedProcess(command, 0, b"", b"")
 
     monkeypatch.setattr(remote.subprocess, "run", run)
     failure = remote.job_failure(connection, "555", layout, "FAILED")
@@ -848,7 +850,7 @@ def test_openssh_commands_keep_authentication_and_forwarding_local(tmp_path, mon
 
     def run(command, **kwargs):
         commands.append(command)
-        return subprocess.CompletedProcess(command, 0, "", "")
+        return subprocess.CompletedProcess(command, 0, b"", b"")
 
     monkeypatch.setattr(remote.subprocess, "run", run)
     connection = remote.SSHConnection("user@narval.alliancecan.ca", control)

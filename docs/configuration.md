@@ -21,7 +21,15 @@ The editor preserves settings outside the form, including pipeline flags, timeli
 
 ## Remote workspace on Narval
 
-Launch remote workspaces from macOS or Linux. For local review on Windows, use a local dataset root such as `root: 'D:\study\scans'` and forward slashes in image patterns.
+You can launch remote reviews from Windows, macOS, or Linux. On Windows, run VoxelQC in Command Prompt or PowerShell. It uses the default WSL 2 distribution for SSH and OpenSSL. Check the tools and test your usual cluster sign-in once, replacing the example username and host.
+
+```bat
+wsl ssh -V
+wsl openssl version
+wsl ssh your-username@narval.alliancecan.ca
+```
+
+After signing in, type `exit` to return to Windows. Use the same host in the YAML. For local review on Windows, use a local dataset root such as `root: 'D:\study\scans'` and forward slashes in image patterns.
 
 To open a workspace whose scans live on Narval, run `voxelqc workspace.yaml` from your review computer. Use an approved cluster account, OpenSSH and OpenSSL on your review computer, and access to Slurm and the dataset. Configure your usual SSH authentication, including multifactor authentication, before starting.
 
