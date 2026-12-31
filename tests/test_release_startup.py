@@ -57,15 +57,21 @@ def test_cli_reports_invalid_port_before_discovery(monkeypatch, capsys, port):
     assert "port must be an integer from 0 to 65535" in stderr
 
 
-def test_docs_prints_one_copyable_path_even_under_a_long_prefix(tmp_path, monkeypatch, capsys):
-    docs = tmp_path / ("long install path " * 5).strip() / "voxelqc" / "docs"
+@pytest.mark.parametrize("installed", [True, False])
+def test_docs_points_to_the_review_guide_even_under_a_long_prefix(tmp_path, monkeypatch, capsys, installed):
+    prefix = tmp_path / ("long install path " * 5).strip()
+    docs = prefix / "voxelqc" / "docs" if installed else prefix / "docs"
     docs.mkdir(parents=True)
-    monkeypatch.setattr(cli, "__file__", str(docs.parent / "__main__.py"))
+    guide = docs / "review.md"
+    guide.write_text("# Review guide")
+    monkeypatch.setattr(cli, "__file__", str(prefix / "voxelqc" / "__main__.py"))
     monkeypatch.setattr("sys.argv", ["voxelqc", "--docs"])
     with pytest.raises(SystemExit) as exc:
         cli.main()
     assert exc.value.code == 0
-    assert capsys.readouterr().out.strip() == str(docs.resolve())
+    stdout, stderr = capsys.readouterr()
+    assert stdout.splitlines() == ["Documentation: https://voxelqc.readthedocs.io/", f"Offline review guide: {guide.resolve()}"]
+    assert stderr == ""
 
 
 def test_relative_cache_serves_mosaic_and_masked_volume(data, tmp_path, monkeypatch):

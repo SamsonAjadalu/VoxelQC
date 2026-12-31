@@ -82,6 +82,12 @@ python3.12 -m venv .venv
 
 The smoke test checks the installed CLI, viewer assets, Mosaic, 4D signal and timeline, flag evidence, and Group QC.
 
+## Preview the website
+
+Open `website/index.html` in a browser. The guide includes its images and practice downloads, so you can review it offline. Public study scans are linked separately.
+
+Read the Docs copies this file to its HTML output using `.readthedocs.yaml`. Keep the website outside `docs/` so the wheel includes only the offline guides and their images.
+
 ## Renderer and viewer
 
 The interactive viewer uses [NiiVue](https://github.com/niivue/niivue). `voxelqc/static/volume.js` handles image layers, crosshairs, and world coordinates. The npm manifest and lockfile pin the bundled dependency versions.

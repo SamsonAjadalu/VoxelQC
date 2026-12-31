@@ -48,7 +48,7 @@ Leave the command running. When the terminal prints **Running on**, open <http:/
 
 ## Review MRI
 
-To create a workspace in your browser, run `voxelqc` and open <http://127.0.0.1:8842>. Choose a local dataset folder, review the suggested scan paths, and save the YAML. See the [workspace setup guide](docs/configuration.md#create-a-workspace-from-a-folder).
+To create a workspace in your browser, run `voxelqc` and open <http://127.0.0.1:8842>. Choose a local dataset folder, review the suggested scan paths, and save the YAML. See the [workspace setup guide](https://voxelqc.readthedocs.io/en/latest/#folder).
 
 Save this as `workspace.yaml`.
 
@@ -95,7 +95,7 @@ Open <http://127.0.0.1:8896> for that command. If you choose another port, use t
 
 ## Documentation
 
-Run `voxelqc --docs` to find the installed guides. They are also in `docs/` in the source tree.
+Open the [illustrated VoxelQC guide](https://voxelqc.readthedocs.io/) for step-by-step examples. Run `voxelqc --docs` to print the website address and the path to the offline review guide.
 
 - `workspace-builder.md` shows how to add tables, ratings and measurements in the browser.
 - `configuration.md` covers workspace YAML, image layers, metadata, Group QC and pipeline flags.

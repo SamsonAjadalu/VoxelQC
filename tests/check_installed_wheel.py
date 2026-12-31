@@ -23,6 +23,7 @@ from voxelqc.server import create_app
 def main():
     assert Path(mosaic.__file__).is_relative_to(Path(sys.prefix))
     metadata = distribution("voxelqc").metadata
+    assert "Documentation, https://voxelqc.readthedocs.io/" in metadata.get_all("Project-URL", [])
     assert metadata["License-Expression"] == (
         "Apache-2.0 AND (Apache-2.0 WITH LLVM-exception) AND BSD-2-Clause "
         "AND BSD-3-Clause AND ISC AND LicenseRef-HPND-MNI AND MIT AND Zlib"
@@ -34,7 +35,10 @@ def main():
     with TemporaryDirectory() as directory:
         root = Path(directory)
         subprocess.run([cli, "--help"], cwd=root, check=True, stdout=subprocess.DEVNULL)
-        doc_root = Path(subprocess.check_output([cli, "--docs"], cwd=root, text=True).strip())
+        guide = files("voxelqc").joinpath("docs", "review.md")
+        lines = subprocess.check_output([cli, "--docs"], cwd=root, text=True).splitlines()
+        assert lines == ["Documentation: https://voxelqc.readthedocs.io/", f"Offline review guide: {guide}"]
+        doc_root = Path(guide).parent
         assert doc_root.is_relative_to(Path(sys.prefix))
         assert all((doc_root / name).is_file() for name in
                    ("configuration.md", "workspace-builder.md", "review.md", "development.md"))

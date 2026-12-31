@@ -1,6 +1,6 @@
 # Workspace configuration
 
-Save a plain-text file with a `.yaml` or `.yml` extension. Use spaces for indentation and quote paths containing placeholders. Start with the MRI example in the README. The [development guide](development.md) shows how to generate a synthetic workspace with additional examples.
+Save a plain-text file with a `.yaml` or `.yml` extension. Use spaces for indentation and quote paths containing placeholders. For a first workspace, follow the folder exercise below. The [development guide](development.md) shows how to generate a synthetic workspace with additional examples.
 
 ## Create a workspace from a folder
 

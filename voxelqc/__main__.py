@@ -33,7 +33,11 @@ def main():
     docs = Path(__file__).resolve().parent / "docs"
     if not docs.is_dir():
         docs = docs.parent.parent / "docs"
-    parser.add_argument("--docs", action="version", version=str(docs), help="show the documentation directory and exit")
+    parser.add_argument(
+        "--docs", action="version",
+        version=f"Documentation: https://voxelqc.readthedocs.io/\nOffline review guide: {docs / 'review.md'}",
+        help="show the documentation URL and offline guide path and exit",
+    )
     args = parser.parse_args()
     if args.demo and (args.config is not None or args.root is not None):
         parser.error("--demo uses its bundled workspace and asset directory")

@@ -25,6 +25,9 @@ dependencies = [
     "numpy>=1.26,<3",
 ]
 
+[project.urls]
+Documentation = "https://voxelqc.readthedocs.io/"
+
 [project.scripts]
 voxelqc = "voxelqc.__main__:main"
 

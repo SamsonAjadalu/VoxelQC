@@ -1,5 +1,15 @@
 # Review guide
 
+## Try your first review
+
+1. Run `voxelqc --demo` and open the address printed in your terminal. Keep the terminal open.
+2. Choose **Synthetic anatomy review** under **QC task**. Select **demo-02** in **Cases**.
+3. Choose **Interactive** and inspect the red mask. If the case is **Unreviewed**, choose **Flag** once. Clicking the active decision again clears it.
+4. Expand **Flag details**, choose **Other** and enter a practice note. Choose **Save details** and wait for confirmation.
+5. Use **Export QC results** to check your note in the CSV. Press **Ctrl+C** in the terminal when you finish.
+
+To review your own scans, [create a workspace from a folder](configuration.md#create-a-workspace-from-a-folder). For rating scales and tables, see [workspace builder settings](workspace-builder.md).
+
 ## Find and inspect a scan
 
 Choose a task, then use **Cases** to find an identifier, filter by review status, or sort by a metric. Choose a visit or run if the case has several. Click a case row, focus the previous or next case button, or click an empty workspace area outside the scan to use **← / →** for case navigation. Reloading restores the selected task and case. Expand **Config** to see the configuration, dataset root, and how many cases had the required review image at startup. The viewer checks the image when you open each case.
