@@ -2,6 +2,8 @@
 
 Review MRI scans, compare QC measurements across a cohort, and save decisions in a local browser workspace. Try the bundled demo, open a CSV or TSV table, or point VoxelQC at your scan folder.
 
+[Documentation](https://voxelqc.readthedocs.io/) · [Quickstart](https://voxelqc.readthedocs.io/en/latest/#first)
+
 ## Install
 
 Use Python 3.12 or later on Windows, macOS, or Linux.
