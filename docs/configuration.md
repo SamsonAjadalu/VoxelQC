@@ -21,7 +21,11 @@ The editor preserves settings outside the form, including pipeline flags, timeli
 
 ## Remote workspace on Narval
 
-You can launch remote reviews from Windows, macOS, or Linux. On Windows, run VoxelQC in Command Prompt or PowerShell. It uses the default WSL 2 distribution for SSH and OpenSSL. Check the tools and test your usual cluster sign-in once, replacing the example username and host.
+Run VoxelQC on your computer. The viewer runs in a Slurm job on the cluster. You’ll need access to the scans and a cluster account that can submit jobs.
+
+**macOS and Linux.** Check that OpenSSH and OpenSSL are installed. Try `ssh your-username@narval.alliancecan.ca` with your own username and host. Type `exit` to return to your computer.
+
+**Windows.** Run VoxelQC from Command Prompt or PowerShell. It uses OpenSSH and OpenSSL in your default WSL 2 distribution. Check both tools and sign in with your own username and host.
 
 ```bat
 wsl ssh -V
@@ -29,9 +33,9 @@ wsl openssl version
 wsl ssh your-username@narval.alliancecan.ca
 ```
 
-After signing in, type `exit` to return to Windows. Use the same host in the YAML. For local review on Windows, use a local dataset root such as `root: 'D:\study\scans'` and forward slashes in image patterns.
+After signing in, type `exit` to return to Windows.
 
-To open a workspace whose scans live on Narval, run `voxelqc workspace.yaml` from your review computer. Use an approved cluster account, OpenSSH and OpenSSL on your review computer, and access to Slurm and the dataset. Configure your usual SSH authentication, including multifactor authentication, before starting.
+**Workspace file.** Save the example below as `workspace.yaml`. Use the host you signed in to and replace the example paths and allocation with your own.
 
 ```yaml
 dataset:
@@ -48,9 +52,9 @@ tasks:
       t1: {name: T1, path: "{subject}/anat.nii.gz"}
 ```
 
-Run `voxelqc workspace.yaml` from your computer. OpenSSH handles sign-in and MFA. Keep credentials out of the YAML. The launcher checks for the pinned release in a dedicated environment under your cluster home. If it is missing, the launcher shows the version and destination and asks before installing. Declining leaves the cluster unchanged. Subsequent launches reuse the verified environment. Choose a release that supports your workspace settings and viewer features.
+Run `voxelqc workspace.yaml` on your computer. OpenSSH handles sign-in and MFA. Keep credentials out of the YAML.
 
-The pinned cluster package supplies the viewer. To use the features in this guide, choose the same version on your computer and in the YAML. Changing the local installation alone leaves the cluster viewer unchanged. If verification finds an incomplete installation, VoxelQC asks before rebuilding it. Reviews stay in the workspace directory.
+Set `remote.version` to the VoxelQC release you want on the cluster. Use the same version locally to match the features in this guide. The launcher checks the installation under your cluster home and asks before installing or repairing it. Saved reviews stay in `work_dir`.
 
 The job runs on a Slurm compute node. After discovery finishes, VoxelQC opens a local browser URL through SSH and a mutually authenticated, encrypted connection. The dataset stays in its original directory. Your browser receives the requested images, which can include a full 3D scan in Interactive mode. Use a computer approved for viewing those data. The remote worker requests that browsers avoid caching responses. Exports you download are local files.
 
@@ -84,6 +88,8 @@ Adding or removing a trailing slash on the dataset root reuses the same review h
 ## Dataset paths and case IDs
 
 Set `dataset.root` to an absolute path or a path relative to the YAML file. Its default is the YAML file's directory. `voxelqc workspace.yaml --root /path/to/scans` overrides the configured root. A relative `--root` is resolved from the directory where you run the command. Task file paths are relative to the dataset root. An MRI image can also use a bundled reference. Restart VoxelQC after changing the YAML or the dataset's files.
+
+For local review on Windows, use a local dataset root such as `root: 'D:\study\scans'` and forward slashes in image patterns.
 
 Each key under `tasks` is a task name shown in the viewer. Path placeholders `{subject}`, `{session}`, and `{run}` capture identifiers from the matching file and folder names. For example, `"sub-{subject}/ses-{session}/anat.nii.gz"` captures subject `001` and session `01` from `sub-001/ses-01/anat.nii.gz`. With `"{subject}/{session}/anat.nii.gz"` the captures include `sub-` and `ses-`. Repeating a placeholder in the same pattern requires the same identifier in each position. A YAML list gives alternate paths for the same image. Each task discovers cases from its files, and matching two files to the same role and identifiers is an error.
 

@@ -1,10 +1,10 @@
 # VoxelQC
 
-VoxelQC runs a local browser workspace for reviewing MRI, saved figures, and QC measurements. Open a CSV or TSV to explore a cohort, or use a YAML file to review scans by subject, session, and run.
+Review MRI scans, compare QC measurements across a cohort, and save decisions in a local browser workspace. Try the bundled demo, open a CSV or TSV table, or point VoxelQC at your scan folder.
 
 ## Install
 
-Use Python 3.12 or later on Windows, macOS, or Linux. For [remote Slurm review](docs/configuration.md#remote-workspace-on-narval), Windows also requires WSL 2.
+Use Python 3.12 or later on Windows, macOS, or Linux.
 
 **macOS or Linux**
 
@@ -22,25 +22,29 @@ py -3 -m venv .venv
 python -m pip install voxelqc
 ```
 
-The package includes the NiiVue viewer. Interactive MRI requires a browser with WebGL2.
-
-To upgrade in the same environment, run `python -m pip install --upgrade voxelqc`.
+To upgrade an existing installation, run `python -m pip install --upgrade voxelqc` in the same environment.
 
 ## Try the MRI demo
+
+The demo includes a reference scan, a brain mask, and synthetic cases.
 
 ```sh
 voxelqc --demo
 ```
 
-Open <http://127.0.0.1:8842> when the terminal prints **Running on**. The demo opens the bundled MNI152 2009c asymmetric T1 template at 2 mm with its brain mask. Choose **Synthetic anatomy review** to practice flagging and reopening a saved view. Open **Group QC** to jump from a chart point to its case.
+Leave the terminal open. Follow the address printed after **Running on**, usually <http://127.0.0.1:8842>.
 
 ![VoxelQC showing the bundled MNI152 T1 template and brain mask](https://raw.githubusercontent.com/SamsonAjadalu/VoxelQC/v0.2.0/docs/images/bundled-demo.png)
 
-The template and mask come from TemplateFlow and include the original MNI license and copyright notice. [Template source and license](https://www.templateflow.org/templates/MNI152NLin2009cAsym/)
+The demo shows the 2 mm MNI152 T1 template and brain mask from [TemplateFlow](https://www.templateflow.org/templates/MNI152NLin2009cAsym/). The original MNI license is included in the package.
+
+Choose **Synthetic anatomy review** to flag a case and reopen the saved view. In **Group QC**, click a point on a chart to open its case. [Complete your first review](https://voxelqc.readthedocs.io/en/latest/#first).
+
+Press **Ctrl+C** in the terminal to stop the workspace before starting another one on the same port.
 
 ## Try Group QC
 
-Stop the demo with Ctrl+C before opening the table on port 8842. Save this as `measurements.csv`.
+Save the following table as `measurements.csv`.
 
 ```csv
 subject,site,mean_signal,motion
@@ -54,13 +58,13 @@ subject,site,mean_signal,motion
 voxelqc measurements.csv
 ```
 
-Leave the command running. When the terminal prints **Running on**, open <http://127.0.0.1:8842> in your browser. Try **Distribution** for one metric, or **Scatter** with `mean_signal` and `motion` to compare them.
+Open the address printed in the terminal. Try **Distribution** for one metric, or **Scatter** with `mean_signal` and `motion` to compare them.
 
-## Review MRI
+## Review your own MRI scans
 
-To create a workspace in your browser, run `voxelqc` and open <http://127.0.0.1:8842>. Choose a local dataset folder, review the suggested scan paths, and save the YAML. See the [workspace setup guide](https://voxelqc.readthedocs.io/en/latest/#folder).
+**From a folder.** Run `voxelqc` and open the address it prints. [Choose your dataset folder](https://voxelqc.readthedocs.io/en/latest/#folder), check the suggested paths, and save the workspace.
 
-Save this as `workspace.yaml`.
+**From a YAML file.** If you already know the scan paths, save this as `workspace.yaml`.
 
 ```yaml
 dataset:
@@ -87,35 +91,32 @@ scans/
     anat.nii.gz
 ```
 
-Stop the table workspace with Ctrl+C before starting the scan workspace.
-
 ```sh
 voxelqc workspace.yaml
 ```
 
-Open <http://127.0.0.1:8842> once the workspace is ready. Use **Cases** to choose a scan, **Mosaic** or **Interactive** to inspect it, and **Pass** or **Flag** to record a review. Reopen the same workspace to resume.
+Open the printed address and choose a scan under **Cases**. Use **Mosaic** for a slice overview or **Interactive** to explore the volume in a browser with WebGL2. Choose **Pass** or **Flag** to record a decision. Reopen the same workspace to resume.
 
-To keep both workspaces open, start the second one in another terminal on a different port.
+To keep the table and scans open together, activate the environment in a second terminal and start the scan workspace on another port.
 
 ```sh
 voxelqc workspace.yaml --port 8896
 ```
 
-Open <http://127.0.0.1:8896> for that command. If you choose another port, use the exact address printed in the terminal.
+Open <http://127.0.0.1:8896> for this example.
 
 ## Documentation
 
-Open the [illustrated VoxelQC guide](https://voxelqc.readthedocs.io/) for step-by-step examples. Run `voxelqc --docs` to print the website address and the path to the offline review guide.
+The [illustrated guide](https://voxelqc.readthedocs.io/en/latest/) walks you through a complete review. For data on a Slurm cluster, see [Review on a remote cluster](https://voxelqc.readthedocs.io/en/latest/#remote). Run `voxelqc --docs` to find the offline review guide.
 
-- `workspace-builder.md` shows how to add tables, ratings and measurements in the browser.
-- `configuration.md` covers workspace YAML, image layers, metadata, Group QC and pipeline flags.
-- `review.md` covers scan controls, saved reviews, and Group QC with screenshots.
-- `development.md` covers the synthetic demo, tests, and wheel builds.
+- [Workspace builder](https://github.com/SamsonAjadalu/VoxelQC/blob/v0.2.0/docs/workspace-builder.md) — Add tables, ratings, and measurements in the browser.
+- [Workspace configuration](https://github.com/SamsonAjadalu/VoxelQC/blob/v0.2.0/docs/configuration.md) — Define scan paths, image layers, metadata, and pipeline flags in YAML.
+- [Review guide](https://github.com/SamsonAjadalu/VoxelQC/blob/v0.2.0/docs/review.md) — Inspect scans, save decisions, and explore Group QC.
 
 ## Contributing
 
+See the [development guide](https://github.com/SamsonAjadalu/VoxelQC/blob/v0.2.0/docs/development.md) for setup, tests, and wheel builds.
 Report bugs through [GitHub Issues](https://github.com/SamsonAjadalu/VoxelQC/issues) and include steps to reproduce them.
-For code changes, see the [development guide](https://github.com/SamsonAjadalu/VoxelQC/blob/v0.2.0/docs/development.md) for setup and tests.
 
 ## License
 

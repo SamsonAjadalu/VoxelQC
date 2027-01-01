@@ -40,8 +40,12 @@ def main():
         assert lines == ["Documentation: https://voxelqc.readthedocs.io/", f"Offline review guide: {guide}"]
         doc_root = Path(guide).parent
         assert doc_root.is_relative_to(Path(sys.prefix).resolve())
-        assert all((doc_root / name).is_file() for name in
-                   ("configuration.md", "workspace-builder.md", "review.md", "development.md"))
+        # PyPI renders the wheel description without a repository base for relative links.
+        readme = metadata.get_payload()
+        for name in ("configuration.md", "workspace-builder.md", "review.md", "development.md"):
+            assert (doc_root / name).is_file()
+            link = f"https://github.com/SamsonAjadalu/VoxelQC/blob/v{metadata['Version']}/docs/{name}"
+            assert f"]({link})" in readme, f"Missing release guide link: {link}"
         assert (doc_root / "images" / "overlay-review.png").is_file()
         assert (doc_root / "images" / "bundled-demo.png").is_file()
         config = root / "workspace.yaml"
